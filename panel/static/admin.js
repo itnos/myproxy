@@ -983,7 +983,7 @@
     }else fields.append(bt('Готово',close))
   }
   window.addEventListener('pagehide',()=>fields.replaceChildren())
-  function domainEditor({pageState,saved=''}={}){
+  function domainEditor({rulesPage=0,saved=''}={}){
     const d=JSON.parse(JSON.stringify(db.domainRouting||{enabled:false,default:'client',confirmed:'client',unknown:'client',lists:[],rules:[]}))
     const initial=JSON.stringify(d)
     const modes=[['client','Основной маршрут клиента'],['direct','Напрямую с вашего сервера'],['block','Блокировать']]
@@ -1003,7 +1003,7 @@
     const savedConsent=directEnabled()
     let approved=savedConsent
     const expanded=new Set()
-    const pageSize=6,pages=pageState||{lists:0,rules:0}
+    const pageSize=6
     const pageOf=index=>Math.max(0,Math.floor(index/pageSize))
     const ordered=()=>[...d.rules.filter(r=>r.client),...d.rules.filter(r=>!r.client)]
     let position=0
@@ -1054,7 +1054,7 @@
         const id=g?.id||crypto.randomUUID().replaceAll('-','')
         const entry={id,name:label,domains,subdomains:sub.checked}
         if(g)Object.assign(g,entry)
-        else {d.lists.push(entry);pages.lists=pageOf(d.lists.length-1)}
+        else d.lists.push(entry)
         home()
       })
       if(g&&!used)fields.append(bt('Удалить список',()=>{d.lists=d.lists.filter(x=>x!==g);home()},'mp-danger'))
@@ -1196,7 +1196,7 @@
           if(r)d.rules=d.rules.filter(v=>v!==r)
           d.rules.push(...entries)
         }
-        pages.rules=pageOf(ordered().indexOf(original?r:entries[0]))
+        rulesPage=pageOf(ordered().indexOf(original?r:entries[0]))
         home()
       },'mp-mainbtn')
       fields.append(submit)
@@ -1371,17 +1371,17 @@
       fields.append(dialog)
       dialog.showModal()
     }
-    function showPage(section,items,render){
-      const key=section.wrap.dataset.route,last=pageOf(items.length-1)
-      const page=pages[key]=Math.min(last,pages[key])
+    function showRulePage(section,items,render){
+      const last=pageOf(items.length-1)
+      const page=rulesPage=Math.min(last,rulesPage)
       const start=page*pageSize,end=Math.min(start+pageSize,items.length)
       for(let i=start;i<end;i++)render(items[i],i)
       if(!last)return
       const bar=make('div','mp-page')
       for(const step of [-1,1]){
         const btn=bt(step<0?'←':'→',()=>{
-          pages[key]+=step;home()
-          fields.querySelector('details[data-route="'+key+'"] summary').focus()
+          rulesPage+=step;home()
+          fields.querySelector('details[data-route="rules"] summary').focus()
         },'mp-switch')
         btn.disabled=step<0?page===0:page===last
         btn.setAttribute('aria-label',step<0?'Предыдущая страница':'Следующая страница')
@@ -1391,15 +1391,30 @@
       section.body.append(bar)
     }
     function displayLists(section){
+      const plurals=new Intl.PluralRules('ru')
+      const countLabel=(n,one,few,many)=>n+' '+({one,few,many}[plurals.select(n)]||many)
+      const addresses=n=>countLabel(n,'адрес','адреса','адресов')
       const count=d.lists.reduce((sum,g)=>sum+g.domains.length,0)
       const bar=make('div','mp-route-tools')
-      bar.append(make('b','',count?'Адресов — '+count:'Пока нет списков'),bt('+ Список',()=>editList()))
+      bar.append(make('b','',count?'Всего '+addresses(count):'Пока нет списков'),bt('+ Список',()=>editList()))
+      section.body.append(bar)
+      if(!d.lists.length)return
       const grid=make('div','mp-list-grid')
-      section.body.append(bar,grid)
-      showPage(section,d.lists,g=>{
-        const uses=d.rules.filter(r=>r.list===g.id).length
-        option(g.name,'Адресов — '+g.domains.length+' · Правил — '+uses,()=>editList(g),false,grid)
-      })
+      const uses=new Map()
+      for(const r of d.rules)uses.set(r.list,(uses.get(r.list)||0)+1)
+      for(const g of d.lists){
+        const item=bt('',()=>editList(g),'mp-list-card')
+        const stats=make('small')
+        stats.id='mp-list-stats-'+g.id
+        stats.append(make('span','',addresses(g.domains.length)),
+          make('span','',countLabel(uses.get(g.id)||0,'правило','правила','правил')))
+        item.title=g.name
+        item.setAttribute('aria-label',g.name)
+        item.setAttribute('aria-describedby',stats.id)
+        item.append(make('b','',g.name),stats)
+        grid.append(item)
+      }
+      section.body.append(grid)
     }
     function displayRules(section){
       const body=section.body,rows=ordered()
@@ -1415,7 +1430,7 @@
         return
       }
       let table,personal
-      showPage(section,rows,r=>{
+      showRulePage(section,rows,r=>{
         if(personal!==!!r.client){
           personal=!!r.client
           const title=personal?'Персональные правила':'Общие правила'
@@ -1535,7 +1550,7 @@
             if(actions.firstChild!==save)actions.firstChild.hidden=true
             return
           }
-          domainEditor({pageState:{...pages},saved:message})
+          domainEditor({rulesPage,saved:message})
         }
         await reloadEditor()
       },'Проверяю и сохраняю настройки. При первом включении загрузка с GitHub может занять до трёх минут…'),'mp-mainbtn')
