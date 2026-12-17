@@ -5,7 +5,7 @@ export PATH
 exec python3 "$0" "$@"
 ":"""
 """Self-contained macOS installer for an existing Amnezia ingress or a clean Debian server."""
-import argparse, base64, hashlib, ipaddress, os, secrets, shlex, subprocess as sp, sys, tempfile
+import argparse, base64, getpass, hashlib, ipaddress, os, secrets, shlex, subprocess as sp, sys, tempfile, warnings
 from pathlib import Path
 ARCHIVE='__PACK__'
 DIGEST='__HASH__'
@@ -13,11 +13,26 @@ DEFAULT=''
 KEY=None
 os.umask(0o077)
 def info(*args): print(*args,flush=True)
+def new_password(ip):
+    info(f'Новый пароль для admin на {ip} заменит прежний. При вводе символы не видны.')
+    with warnings.catch_warnings():
+        warnings.simplefilter('error',getpass.GetPassWarning)
+        try:
+            while True:
+                pw=getpass.getpass('Новый пароль (от 15 до 192 символов) ')
+                if not pw: raise SystemExit('Отменено. Пароль не изменён.')
+                if not 15<=len(pw)<=192 or not pw.strip() or any(c in pw for c in '\r\n\0'):
+                    info('Введите от 15 до 192 символов. Пароль не может состоять из одних пробелов.')
+                    continue
+                if pw==getpass.getpass('Повторите новый пароль '):return pw
+                info('Пароли не совпадают. Попробуйте ещё раз.')
+        except (EOFError,KeyboardInterrupt,getpass.GetPassWarning):
+            raise SystemExit('Пароль не изменён. Для скрытого ввода используйте Терминал.')
 def deliver(ip,password,folder):
     # Only an explicitly requested private copy may be written to disk.
-    details=(f'Откройте в браузере https://{ip}/ и нажмите на логотип «ОБЪЁМ».\n'
+    details=(f'После завершения установки откройте https://{ip}/#login\n'
              f'Логин   admin\nВременный пароль   {password}\n'
-             'В течение 24 часов войдите и задайте свой пароль от 15 символов.')
+             'Действует только последний выданный пароль. В течение 24 часов войдите и задайте свой пароль от 15 символов.')
     if folder:
         folder.mkdir(mode=0o700,parents=True,exist_ok=True)
         dest=folder/('first-login-'+ip+'.txt')
@@ -48,7 +63,7 @@ def main(args=None):
     p.add_argument('--vpn-port',type=int,default=0)
     a=p.parse_args(args)
     if not a.mode:
-        info('1 · Установить или обновить панель\n2 · Установить панель на новый сервер\n3 · Проверить работающую панель\n4 · Получить новый временный пароль\n5 · Проверить AmneziaWG и порты без установки')
+        info('1 · Установить или обновить панель\n2 · Установить панель на новый сервер\n3 · Проверить работающую панель\n4 · Задать новый пароль администратора\n5 · Проверить AmneziaWG и порты без установки')
         mode=input('Номер действия [3] ').strip() or '3'
         if mode not in ['1','2','3','4','5']: return
         a.mode={'1':'install','2':'install','3':'status','4':'reset','5':'ports'}[mode]
@@ -56,7 +71,6 @@ def main(args=None):
             a.ip=input('Публичный IPv4 ['+DEFAULT+'] ').strip() or DEFAULT
             a.port=int(input('Порт SSH [22] ').strip() or '22')
             if a.ip!=DEFAULT: a.key=input('Путь к ключу SSH или Enter для пароля ').strip()
-        if a.mode=='reset' and input('Сбросить доступ на '+a.ip+'? Введите RESET ')!='RESET':return
         if a.mode=='install':
             info('Сначала установите AmneziaWG на этот сервер через приложение AmneziaVPN. Остальное я проверю сам. Для сайта будет выпущен сертификат с принятием условий Let’s Encrypt.')
             if input('Начать установку? Введите YES ')!='YES':return
@@ -79,13 +93,14 @@ def main(args=None):
             with open('/dev/tty','w'): pass
         except OSError:
             raise SystemExit('Для выдачи пароля запустите установщик в Терминале или укажите --access-dir.')
-    password=str(1_000_000_000+secrets.randbelow(9_000_000_000))
+    password=new_password(ip) if a.mode=='reset' else str(1_000_000_000+secrets.randbelow(9_000_000_000))
     # SSH stdin carries one password line followed by the verified tarball.
     # No password or derived value appears in argv, environment or remote output.
     command=('set -eu; umask 077; IFS= read -r initial; '
              'dir=$(mktemp -d /root/mpbuild.XXXXXXXX); trap \'rm -rf -- "$dir"\' EXIT; '
              'cd "$dir"; cat > data.tgz; echo "'+DIGEST+'  data.tgz" | sha256sum -c -; '
              'tar xzf data.tgz; printf "%s\\n" "$initial" | bash install.sh '+ip+' '+a.mode)
+    info('Подключаюсь к серверу и передаю установщик по SSH…')
     proc=sp.Popen(cmd+[command+' '+str(a.vpn_port)],stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.STDOUT)
     try:
         proc.stdin.write(password.encode()+b'\n'+payload)
@@ -93,12 +108,20 @@ def main(args=None):
     except BrokenPipeError:
         pass
     log=''
-    issued=False
+    issued=preserved=existing=changed=False
     for line in proc.stdout:
         msg=line.decode(errors='replace')
         if msg.strip()=='PASSWORD-READY':
+            if a.mode=='reset':raise SystemExit('Получен неожиданный ответ установщика.')
+            if not issued:deliver(ip,password,a.access_dir)
             issued=True
             continue
+        if msg.strip()=='PASSWORD-CHANGED':
+            changed=True
+            info('Пароль admin изменён. Дождитесь проверки сайта.')
+            continue
+        if msg.strip()=='ACCOUNT-PRESERVED':preserved=True
+        if msg.startswith('MyProxy · Нашёл настройки сайта MyProxy'):existing=True
         log=(log+msg)[-5000:]
         if msg.startswith('MyProxy · '): info(msg.strip())
     proc.wait()
@@ -110,19 +133,22 @@ def main(args=None):
         if key:repeat+=['--key',str(key)]
         if a.access_dir:repeat+=['--access-dir',str(a.access_dir)]
         return main(repeat)
-    if issued:
-        deliver(ip,password,a.access_dir)
     if proc.returncode:
         if not log.rstrip().split('\n')[-1].startswith('MyProxy · '):info(log[-1600:])
-        info('Проверка остановлена.' if a.mode=='ports' else 'Установка остановлена. После исправления повторите запуск.')
+        if a.mode=='reset':
+            info('Новый пароль сохранён, но сайт не прошёл проверку. Проверьте, запущена ли служба myproxy-web.' if changed else 'Не удалось подтвердить смену пароля. После исправления повторите запуск.')
+        else:info('Проверка остановлена.' if a.mode=='ports' else 'Установка остановлена. После исправления повторите запуск.')
+        if issued:info('Если вы ещё не задали свой пароль, при следующей установке получите новый временный.')
         raise SystemExit(proc.returncode)
     if a.mode=='ports':
-        if 'Сайт MyProxy уже установлен' in log:check_site(ip)
+        if existing:check_site(ip)
         return
-    if not issued:
-        if 'ACCOUNT-PRESERVED' not in log: raise SystemExit('Не удалось подтвердить состояние входа.')
-        info('Действующий пароль сохранён.')
-        info('Откройте в браузере https://'+ip+'/ и нажмите на логотип «ОБЪЁМ».')
+    if a.mode=='reset' and changed:info('Войдите с новым паролем. Менять его ещё раз не нужно.')
+    elif preserved:info('Вы уже задали свой пароль. Он сохранён.')
+    elif issued:
+        if not a.access_dir:info('Временный пароль показан выше. Если вы его пропустили, повторите установку до смены пароля.')
+    else:raise SystemExit('Не удалось подтвердить состояние входа. Повторите установку.')
+    info('Откройте https://'+ip+'/#login и войдите как admin.')
     check_site(ip)
 if __name__=='__main__':
     try: main()

@@ -25,13 +25,24 @@ def store(s):
 def init(initial,rotate=False):
     if (DB/'auth.json').exists() and not rotate:
         current=read()
-        if current.get('version')==2 and 'hash' in current: return False
-        if 'enrollment' not in current or 'hash' in current:
+        if current.get('version')==2 and 'hash' in current:
+            # An interrupted installation can commit the hash before the
+            # operator sees the password. Only renew an explicit first login.
+            if current.get('must_change') is not True:return False
+        elif 'enrollment' not in current or 'hash' in current:
             raise SystemExit('Доступ уже настроен в прежней версии. Для замены используйте пункт 4.')
     if not re.fullmatch('[0-9]{10}',initial): raise ValueError('initial password format')
     store(dict(version=2,hash=ph.hash(initial),must_change=True,until=int(time.time())+86400))
     sessions.clear()
     return True
+def valid_password(password):
+    return isinstance(password,str) and 15<=len(password)<=192 and bool(password.strip())
+def set_password(password):
+    if not valid_password(password):raise ValueError('invalid password length')
+    db=dict(version=2,hash=ph.hash(password),must_change=False)
+    store(db)
+    sessions.clear()
+    return db
 def err(text='Нет доступа.',code=403):
     return jsonify(error=text),code
 def login_id(): return digest(request.host+'|'+request.cookies.get(admin,''))
@@ -110,12 +121,10 @@ def login():
             pending=sessions.get(login_id())
             if not db['must_change'] or not pending or pending['scope']!='change' or now>=db['until']:
                 return err('Сеанс смены пароля завершён. Войдите снова.',401)
-            if not isinstance(password,str) or not 15<=len(password)<=192 or not password.strip():
+            if not valid_password(password):
                 return err('Введите новый пароль длиной от 15 до 192 символов.',400)
             if password!=q.get('confirm'): return err('Пароли не совпадают.',400)
-            db=dict(version=2,hash=ph.hash(password),must_change=False)
-            store(db)
-            sessions.clear()
+            db=set_password(password)
         elif action=='login':
             if q.get('username')!='admin' or not isinstance(password,str) or not 10<=len(password)<=192:
                 return failed()
@@ -189,3 +198,9 @@ if __name__=='__main__':
     import sys
     if sys.argv[1]=='init':
         print('PASSWORD-READY' if init(sys.stdin.readline().strip(),'--reset' in sys.argv) else 'ACCOUNT-PRESERVED')
+    elif sys.argv[1]=='set-password':
+        line=sys.stdin.readline(194)
+        if not line.endswith('\n') or not valid_password(line[:-1]):
+            raise SystemExit('MyProxy · Пароль не изменён. Введите от 15 до 192 символов.')
+        set_password(line[:-1])
+        print('PASSWORD-CHANGED')

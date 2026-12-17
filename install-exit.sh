@@ -1,16 +1,52 @@
 #!/bin/bash
-# MyProxy v1.3.2. Only verified regular files are materialized.
+# MyProxy v1.3.3. Only verified regular files are materialized.
 set -euo pipefail
 umask 077
 if [[ ${1:-} != --check ]]; then export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; fi
 export LC_ALL=C.UTF-8
+# Sourced by the server installer and embedded in both download scripts.
+# A private pipe wakes the timer between stages. It never reads the password,
+# inherits the installation lock or needs a separate sleep process.
+mp_timing=
+mp_started=$SECONDS
+mp_stop_timer() {
+  if [[ -n "$mp_timing" ]]; then
+    (printf '\n' >&8) 2>/dev/null || :
+    exec 8>&-
+    mp_timing=
+  fi
+}
+mp_stage() {
+  mp_stop_timer
+  local label=$1 owner=${BASHPID:-$$} since=$SECONDS
+  printf 'MyProxy · %s\n' "$label"
+  exec 8> >(
+    trap - EXIT
+    exec 9>&-
+    while kill -0 "$owner" 2>/dev/null; do
+      tick=$SECONDS
+      if IFS= read -r -t 10; then break; fi
+      # End of input also stops the timer if the installer exits early.
+      if ((SECONDS-tick < 10)); then break; fi
+      elapsed=$((SECONDS-since))
+      printf 'MyProxy · %s · прошло %02d:%02d\n' "$label" "$((elapsed/60))" "$((elapsed%60))"
+    done
+  )
+  mp_timing=1
+}
+mp_done() {
+  mp_stop_timer
+  local elapsed=$((SECONDS-mp_started))
+  printf 'MyProxy · %s за %02d:%02d\n' "$1" "$((elapsed/60))" "$((elapsed%60))"
+}
+trap 'mp_stop_timer' EXIT
 
 if [[ ${1:-} != --check ]]; then
   [[ "$(id -u)" = 0 ]] || { echo 'Войдите в консоль сервера как root и повторите команду.'; exit 1; }
   [[ "$(uname -s)" = Linux && "$(uname -m)" = x86_64 && -c /dev/net/tun && -d /run/systemd/system ]] || { echo 'Сервер не подходит. Нужен VPS с Debian 13 на Intel или AMD. Попросите хостинг проверить поддержку TUN и systemd.'; exit 1; }
   if ! command -v python3 >/dev/null || ! command -v curl >/dev/null || ! command -v ip >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
     export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
-    echo 'MyProxy · Устанавливаю недостающие программы для загрузки и проверки файлов.'
+    mp_stage 'Устанавливаю программы для загрузки и проверки файлов'
     if ! apt-get -qq update || ! apt-get -y --no-remove --no-install-recommends install python3 curl iproute2 ca-certificates; then
       echo 'Не удалось установить нужные программы. Проверьте доступ сервера к репозиториям Debian и повторите запуск.' >&2
       exit 1
@@ -20,9 +56,10 @@ if [[ ${1:-} != --check ]]; then
 else
   dir=$(mktemp -d)
 fi
-trap 'rm -rf -- "$dir"' EXIT
+trap 'mp_stop_timer; rm -rf -- "$dir"' EXIT
 cd "$dir"
-archive='https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.3.2'
+mp_stage 'Загружаю файлы MyProxy с GitHub и проверяю их целостность'
+archive='https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.3.3'
 if command -v curl >/dev/null; then
   curl -q --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 --max-filesize 4194304 -fsSL "$archive" -o source.tar.gz
 else
@@ -49,8 +86,9 @@ with tarfile.open('source.tar.gz','r:gz') as arc:
         path.parent.mkdir(parents=True,exist_ok=True)
         path.write_bytes(data)
 if files:raise SystemExit('Missing files: '+str(list(files)))
-print('PASS MyProxy v1.3.2 SHA-256')
+print('PASS MyProxy v1.3.3 SHA-256')
 PY
+mp_stop_timer
 if [[ ${1:-} = --check ]]; then exit 0; fi
 [[ "$#" -ge 3 && -t 0 ]] || { echo 'Используйте команду из панели в интерактивной консоли выходного VPS.'; exit 1; }
 python3 -B reverse_exit.py "$@"

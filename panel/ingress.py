@@ -103,7 +103,7 @@ def check_listeners(address):
         if port in ('80','443') and processes=={'nginx'} and (own or (port=='80' and stock())):continue
         taken.append(port+' ('+(', '.join(sorted(processes)) or 'другая программа')+')')
     if taken:raise Stop('Занят порт '+', '.join(sorted(set(taken)))+'. На сервере уже работает сайт или другая программа. Ничего не отключал. Выберите другой VPS или попросите администратора освободить указанный порт.')
-    if own:say('Сайт MyProxy уже установлен. Действующий пароль будет сохранён.')
+    if own:say('Нашёл настройки сайта MyProxy для этого IP.')
     else:say('Место для сайта свободно. Конфликтов на портах 80 и 443 не найдено.')
 def firewall(udp):
     policy=set();rules=set()

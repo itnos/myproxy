@@ -1,13 +1,49 @@
 #!/bin/bash
-# MyProxy v1.3.2. Parse the whole function before running anything.
+# MyProxy v1.3.3. Parse the whole function before running anything.
 myproxy_setup() (
   set -euo pipefail
   umask 077
-  local file=install.sh expected='c6b40bd8aa83fc484a472fb6d0a31cc7dde2dc64edf037ea38358d6ac0420047' url tmp
+# Sourced by the server installer and embedded in both download scripts.
+# A private pipe wakes the timer between stages. It never reads the password,
+# inherits the installation lock or needs a separate sleep process.
+mp_timing=
+mp_started=$SECONDS
+mp_stop_timer() {
+  if [[ -n "$mp_timing" ]]; then
+    (printf '\n' >&8) 2>/dev/null || :
+    exec 8>&-
+    mp_timing=
+  fi
+}
+mp_stage() {
+  mp_stop_timer
+  local label=$1 owner=${BASHPID:-$$} since=$SECONDS
+  printf 'MyProxy · %s\n' "$label"
+  exec 8> >(
+    trap - EXIT
+    exec 9>&-
+    while kill -0 "$owner" 2>/dev/null; do
+      tick=$SECONDS
+      if IFS= read -r -t 10; then break; fi
+      # End of input also stops the timer if the installer exits early.
+      if ((SECONDS-tick < 10)); then break; fi
+      elapsed=$((SECONDS-since))
+      printf 'MyProxy · %s · прошло %02d:%02d\n' "$label" "$((elapsed/60))" "$((elapsed%60))"
+    done
+  )
+  mp_timing=1
+}
+mp_done() {
+  mp_stop_timer
+  local elapsed=$((SECONDS-mp_started))
+  printf 'MyProxy · %s за %02d:%02d\n' "$1" "$((elapsed/60))" "$((elapsed%60))"
+}
+  trap 'mp_stop_timer' EXIT
+  local file=install.sh expected='6580472b20dc05f693afded3069b5ea4366901de79f831c0f6801017a02520fa' url tmp
   if [[ "$#" -gt 0 && "$1" == --exit ]]; then
     shift
     file=install-exit.sh
-    expected='cc164845b1dfeae5efc442e4e98cb8638ee9ec83ad887a5a0d78eed515300d19'
+    expected='12f85113a6cdb0f5165a5ce216b40629ab5cfad83219d2793d6f3502cab5e023'
   fi
   if [[ "$#" -eq 0 || "$1" != --check ]]; then
     export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -17,7 +53,12 @@ myproxy_setup() (
     fi
     if [[ "$file" == install.sh ]]; then
 if [[ ${1:-} != --check && ${1:-} != --reset-password && "$(id -u)" = 0 ]]; then
-  if ! command -v docker >/dev/null || [[ -z "$(docker ps -q 2>/dev/null)" ]]; then
+  containers=
+  if command -v docker >/dev/null && ! containers=$(timeout -k 2 10 docker ps -q 2>/dev/null); then
+    echo 'MyProxy · Не удалось получить ответ от Docker за 10 секунд. Проверьте его состояние командой systemctl status docker --no-pager.'
+    exit 1
+  fi
+  if [[ -z "$containers" ]]; then
     echo 'MyProxy · На этом сервере не нашёл работающую AmneziaWG. Установка остановлена. Ничего не изменено.'
     echo 'Откройте приложение AmneziaVPN, установите AmneziaWG на этот сервер, подключитесь и повторите команду.'
     exit 1
@@ -25,16 +66,16 @@ if [[ ${1:-} != --check && ${1:-} != --reset-password && "$(id -u)" = 0 ]]; then
 fi
     fi
     if { ! command -v wget >/dev/null && ! command -v curl >/dev/null; } || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
-      echo 'MyProxy · Подготавливаю безопасную загрузку с GitHub.'
+      mp_stage 'Подготавливаю безопасную загрузку с GitHub'
       export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
       apt-get -qq update
       apt-get -y --no-remove --no-install-recommends install wget ca-certificates
     fi
   fi
-  url="https://raw.githubusercontent.com/itnos/myproxy/v1.3.2/$file"
+  url="https://raw.githubusercontent.com/itnos/myproxy/v1.3.3/$file"
   tmp=$(mktemp -d)
-  trap 'rm -rf -- "$tmp"' EXIT
-  echo "MyProxy v1.3.2 · Загружаю и проверяю установщик."
+  trap 'mp_stop_timer; rm -rf -- "$tmp"' EXIT
+  mp_stage 'v1.3.3 · Загружаю и проверяю установщик'
   if command -v wget >/dev/null; then
     wget --https-only -nv -T 30 -t 3 -O "$tmp/run.sh" "$url" || {
       echo 'Не удалось скачать установщик с GitHub. Проверьте интернет на сервере и повторите запуск.' >&2
@@ -50,6 +91,7 @@ fi
     echo 'Установщик не прошёл проверку целостности. Установка отменена.' >&2
     exit 1
   fi
+  mp_stop_timer
   bash "$tmp/run.sh" "$@"
 )
 { myproxy_setup "$@"; }

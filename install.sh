@@ -1,11 +1,52 @@
 #!/bin/bash
-# MyProxy v1.3.2. Only verified regular files are materialized.
+# MyProxy v1.3.3. Only verified regular files are materialized.
 set -euo pipefail
 umask 077
 if [[ ${1:-} != --check ]]; then export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; fi
 export LC_ALL=C.UTF-8
+# Sourced by the server installer and embedded in both download scripts.
+# A private pipe wakes the timer between stages. It never reads the password,
+# inherits the installation lock or needs a separate sleep process.
+mp_timing=
+mp_started=$SECONDS
+mp_stop_timer() {
+  if [[ -n "$mp_timing" ]]; then
+    (printf '\n' >&8) 2>/dev/null || :
+    exec 8>&-
+    mp_timing=
+  fi
+}
+mp_stage() {
+  mp_stop_timer
+  local label=$1 owner=${BASHPID:-$$} since=$SECONDS
+  printf 'MyProxy · %s\n' "$label"
+  exec 8> >(
+    trap - EXIT
+    exec 9>&-
+    while kill -0 "$owner" 2>/dev/null; do
+      tick=$SECONDS
+      if IFS= read -r -t 10; then break; fi
+      # End of input also stops the timer if the installer exits early.
+      if ((SECONDS-tick < 10)); then break; fi
+      elapsed=$((SECONDS-since))
+      printf 'MyProxy · %s · прошло %02d:%02d\n' "$label" "$((elapsed/60))" "$((elapsed%60))"
+    done
+  )
+  mp_timing=1
+}
+mp_done() {
+  mp_stop_timer
+  local elapsed=$((SECONDS-mp_started))
+  printf 'MyProxy · %s за %02d:%02d\n' "$1" "$((elapsed/60))" "$((elapsed%60))"
+}
+trap 'mp_stop_timer' EXIT
 if [[ ${1:-} != --check && ${1:-} != --reset-password && "$(id -u)" = 0 ]]; then
-  if ! command -v docker >/dev/null || [[ -z "$(docker ps -q 2>/dev/null)" ]]; then
+  containers=
+  if command -v docker >/dev/null && ! containers=$(timeout -k 2 10 docker ps -q 2>/dev/null); then
+    echo 'MyProxy · Не удалось получить ответ от Docker за 10 секунд. Проверьте его состояние командой systemctl status docker --no-pager.'
+    exit 1
+  fi
+  if [[ -z "$containers" ]]; then
     echo 'MyProxy · На этом сервере не нашёл работающую AmneziaWG. Установка остановлена. Ничего не изменено.'
     echo 'Откройте приложение AmneziaVPN, установите AmneziaWG на этот сервер, подключитесь и повторите команду.'
     exit 1
@@ -16,7 +57,7 @@ if [[ ${1:-} != --check ]]; then
   [[ "$(uname -s)" = Linux && "$(uname -m)" = x86_64 && -c /dev/net/tun && -d /run/systemd/system ]] || { echo 'Сервер не подходит. Нужен VPS с Debian 13 на Intel или AMD. Попросите хостинг проверить поддержку TUN и systemd.'; exit 1; }
   if ! command -v python3 >/dev/null || ! command -v curl >/dev/null || ! command -v ip >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
     export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
-    echo 'MyProxy · Устанавливаю недостающие программы для загрузки и проверки файлов.'
+    mp_stage 'Устанавливаю программы для загрузки и проверки файлов'
     if ! apt-get -qq update || ! apt-get -y --no-remove --no-install-recommends install python3 curl iproute2 ca-certificates; then
       echo 'Не удалось установить нужные программы. Проверьте доступ сервера к репозиториям Debian и повторите запуск.' >&2
       exit 1
@@ -26,9 +67,10 @@ if [[ ${1:-} != --check ]]; then
 else
   dir=$(mktemp -d)
 fi
-trap 'rm -rf -- "$dir"' EXIT
+trap 'mp_stop_timer; rm -rf -- "$dir"' EXIT
 cd "$dir"
-archive='https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.3.2'
+mp_stage 'Загружаю файлы MyProxy с GitHub и проверяю их целостность'
+archive='https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.3.3'
 if command -v curl >/dev/null; then
   curl -q --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 --max-filesize 4194304 -fsSL "$archive" -o source.tar.gz
 else
@@ -43,8 +85,8 @@ files={
   "exit_install.py": "16f62a17feeaea62bae6eedeef14d933a783bc3f9aa8b26c5b36aeb828495dd3",
   "exit_profile.py": "a4896826fe84242a8390623eb1c8fc99a857154a089ee06dc2cec5484decfaca",
   "fetch_tools.py": "1ad53ccc0afe5bca332b51ac0a81e8862ff633092fdba4d5038636efbf0ba29c",
-  "ingress.py": "9d74a1184f6585568b026ccdec8e81b680cc536d4c88642b642862384dacdee9",
-  "install.sh": "9d320580d5a758ea3e6b3230fd5af9af2c087c0729776ecccb91ea2abad3cf54",
+  "ingress.py": "6aa467e4eebe9428a837a212d4b50a1e119fa50f0523a36816d375d6dfc3ed8b",
+  "install.sh": "cd7d2aaa379ef8aa93e9ab3562fd5a67c3ff7569e0af734ee1ec61ec4f2db534",
   "mp-tunnel@.service": "6fb3458970b2becca27a77e1da6c48075ccea4de3c8a819aeb163326dbffad99",
   "myproxy-control.service": "993e42e01a87f9771d53d728cb910e3084004a814c90b283cd5bbdff96819a23",
   "myproxy-fresh.service": "5bd2b3fe24d483b856925fc7e68d4b3d33d21351999aee0cd59440b0c98f9376",
@@ -52,8 +94,9 @@ files={
   "myproxy-web.service": "98e0d42e3f91ca0a2d9d01555bc019b3cc3fd7f742ea849312e0a63e53775cc8",
   "network.py": "f35556c46bab2a208adb2c0bc8e98d924c5ae63f11247ad458b721b91d5441c9",
   "nginx-ip.in": "46b9219e2d5969bf41357d2c3e4777600f94c13d2ea3f12f4be5a21eebc5049d",
+  "progress.sh": "56986bdf59fe1620cc3944fd3db9b814810017005fc6bc58153a0eef7c64488d",
   "relay.py": "6f969eaf890b097c634b0ff60001a2d7c91e77ed6e4961d727816890b47a5e10",
-  "repository.json": "b63f802f57db18d4fadae121d6f2a32eba587d74232c71844ad97fe9d3b6e33a",
+  "repository.json": "45de7069048237fe133c0629db81096cc8445fbce8127d9b4eafb4982a287cfc",
   "reverse.py": "dbeeeaa69c6341464ea94fbbebbe776300d6db36e04be41bed85ceea8a3db165",
   "reverse_exit.py": "b8890d6e8529363819be0666d6875c23b5dac24893273c0325d64ba9ccf0b8c1",
   "sshops.py": "ee3a913ea77b97f1b1f5ce0c9c81af446b174d478686bcc8cf45a126fa2ea0f7",
@@ -68,7 +111,7 @@ files={
   "tests/test_ingress.py": "6cd8119f6663679a1e40bf5da3a964999b016d368ff091f11ccbffb0fbbd7a3f",
   "tests/test_net.py": "9e12af8b85f9a366246182d1c6c6f3984726b7f1dc0025f8a1e7fed1ee7d3069",
   "tests/test_pair.py": "b265fb134a56da0c23c82b709eee055076698e2a36db39c74627535bceb3beae",
-  "tests/test_panel.py": "ff200a55e45fde897a7ab742e9456828506e8039ef7f48ecdf6b762d032ab878",
+  "tests/test_panel.py": "47f16b830635e40f76355cdc6a1b547d6b8c42d2f9e0a7a5ab019a0208528126",
   "tests/test_reverse.py": "368c1d7df378d95179607937ef3e83fcde4b1d058247586183e697b15a869200",
   "tests/test_settings.py": "fd592c79f26a1c4dfe1b0ec03e4962e675cd0a8165dbc35067329536b58052c7",
   "tests/test_shared.py": "a908575099bebb345d73119d9ece2244f8519eeb0af0ac329c33e4c3869c7081",
@@ -77,7 +120,7 @@ files={
   "tls.sh": "72e6b0c62c41116c9992c5e3ab7172b9b5cde09a7f1370dc5913c649213d1edc",
   "transfer.py": "b16789bbeb3b600d5c0135ea68750f68414331c2c3c22237aac515bd9f5f5e78",
   "updater.py": "31f5bb349bc67932e78802d428b073f7e42fa278241b0ab35b545de4a74cdd8a",
-  "web.py": "123432a085f70dcee33a633a949bb5c6ac1efbac072331e822cb945e44216cd6"
+  "web.py": "2e6fce3a3bac120764f2ff715aba08af71aa1794c57c2931b1b02eaf57fc848e"
 }
 with tarfile.open('source.tar.gz','r:gz') as arc:
     for member in arc:
@@ -91,24 +134,52 @@ with tarfile.open('source.tar.gz','r:gz') as arc:
         path.parent.mkdir(parents=True,exist_ok=True)
         path.write_bytes(data)
 if files:raise SystemExit('Missing files: '+str(list(files)))
-print('PASS MyProxy v1.3.2 SHA-256')
+print('PASS MyProxy v1.3.3 SHA-256')
 PY
+mp_stop_timer
 if [[ ${1:-} = --check ]]; then exit 0; fi
 mode=install
 if [[ ${1:-} = --check-network ]]; then mode=ports; shift; fi
 if [[ ${1:-} = --reset-password ]]; then mode=reset; shift; fi
 [[ "$#" -le 1 && -t 1 ]] || { echo 'Запустите в интерактивном терминале root.'; exit 1; }
 ip=${1:-$(ip -j -4 route get 1.1.1.1 | python3 -c 'import sys,json;print(json.load(sys.stdin)[0]["prefsrc"])')}
-initial=$(python3 -c 'import secrets;print(secrets.randbelow(9000000000)+1000000000)')
+unset initial confirm
 if [[ "$mode" = reset ]]; then
-  read -r -p "Сбросить пароль для $ip? Введите RESET " answer </dev/tty
-  [[ "$answer" = RESET ]] || exit 1
+  initial=$(python3 -IB - "$ip" <<'PY'
+import getpass,sys,warnings
+def info(text):print(text,file=sys.stderr,flush=True)
+def new_password(ip):
+    info(f'Новый пароль для admin на {ip} заменит прежний. При вводе символы не видны.')
+    with warnings.catch_warnings():
+        warnings.simplefilter('error',getpass.GetPassWarning)
+        try:
+            while True:
+                pw=getpass.getpass('Новый пароль (от 15 до 192 символов) ')
+                if not pw: raise SystemExit('Отменено. Пароль не изменён.')
+                if not 15<=len(pw)<=192 or not pw.strip() or any(c in pw for c in '\r\n\0'):
+                    info('Введите от 15 до 192 символов. Пароль не может состоять из одних пробелов.')
+                    continue
+                if pw==getpass.getpass('Повторите новый пароль '):return pw
+                info('Пароли не совпадают. Попробуйте ещё раз.')
+        except (EOFError,KeyboardInterrupt,getpass.GetPassWarning):
+            raise SystemExit('Пароль не изменён. Для скрытого ввода используйте Терминал.')
+print(new_password(sys.argv[1]))
+PY
+  )
+else
+  initial=$(python3 -c 'import secrets;print(secrets.randbelow(9000000000)+1000000000)')
 fi
 vpn_port=0
 while true; do
   rc=0
   printf '%s\n' "$initial" | bash install.sh "$ip" "$mode" "$vpn_port" 2>&1 | tee install.log | while IFS= read -r msg; do
-    if [[ "$msg" = "MyProxy · "* ]]; then printf '%s\n' "$msg"; fi
+    if [[ "$msg" = PASSWORD-READY && "$mode" != reset ]]; then
+      printf '\nЛогин admin\nВременный пароль %s\nСохраните его сейчас. Действует только последний выданный пароль. Войдите в течение 24 часов и задайте свой пароль.\n\n' "$initial" >/dev/tty || exit 1
+    elif [[ "$msg" = PASSWORD-CHANGED ]]; then
+      echo 'Пароль admin изменён. Дождитесь проверки сайта.'
+    elif [[ "$msg" = "MyProxy · "* ]]; then
+      printf '%s\n' "$msg"
+    fi
   done || rc=$?
   if [[ $rc -ne 42 ]]; then break; fi
   read -r -p 'Порт VPN из списка или Enter для отмены ' vpn_port </dev/tty
@@ -116,12 +187,28 @@ while true; do
 done
 if [[ $rc -ne 0 ]]; then
   if ! tail -1 install.log | grep -q '^MyProxy · '; then tail -8 install.log; fi
-  echo 'Установка остановлена. После исправления повторите команду.'
-fi
-if grep -qx 'PASSWORD-READY' install.log; then
-  printf '\nОткройте в браузере https://%s/ и нажмите на логотип «ОБЪЁМ».\nЛогин admin\nРазовый пароль %s\nСмените его при первом входе в течение 24 часов.\n' "$ip" "$initial" >/dev/tty
-elif grep -qx 'ACCOUNT-PRESERVED' install.log; then
-  echo "Откройте в браузере https://$ip/ и нажмите на логотип «ОБЪЁМ». Действующий пароль сохранён."
+  if [[ "$mode" = reset ]]; then
+    if grep -qx 'PASSWORD-CHANGED' install.log; then
+      echo 'Новый пароль сохранён, но сайт не прошёл проверку. Проверьте, запущена ли служба myproxy-web.'
+    else
+      echo 'Не удалось подтвердить смену пароля. После исправления повторите команду.'
+    fi
+  else
+    echo 'Установка остановлена. После исправления повторите команду.'
+  fi
+  if grep -qx 'PASSWORD-READY' install.log; then echo 'Если вы ещё не задали свой пароль, при следующей установке получите новый временный.'; fi
+elif [[ "$mode" != ports ]]; then
+  if [[ "$mode" = reset ]] && grep -qx 'PASSWORD-CHANGED' install.log; then
+    echo 'Войдите с новым паролем. Менять его ещё раз не нужно.'
+  elif grep -qx 'ACCOUNT-PRESERVED' install.log; then
+    echo 'Вы уже задали свой пароль. Он сохранён.'
+  elif grep -qx 'PASSWORD-READY' install.log; then
+    echo 'Временный пароль показан выше. Если вы его пропустили, повторите установку до смены пароля.'
+  else
+    echo 'Не удалось подтвердить состояние входа. Повторите установку.'
+    exit 1
+  fi
+  echo "Откройте https://$ip/#login и войдите как admin."
 fi
 unset initial
 exit "$rc"

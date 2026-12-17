@@ -19,12 +19,24 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         W.DB=Path(tmp)
         initial=str(1_000_000_000+secrets.randbelow(9_000_000_000))
-        other=str(int(initial)-1)
+        other=('1' if initial[0]!='1' else '2')+initial[1:]
         pw=secrets.token_urlsafe(24)
-        assert W.init(initial) and not W.init(other)
+        assert W.init(initial)
         assert W.read()['must_change'] and W.read()['hash'].startswith('$argon2id$')
         assert (W.DB/'auth.json').stat().st_mode & 0o777 == 0o600
         assert initial not in (W.DB/'auth.json').read_text()
+        # Simulate an interrupted install and a fresh invocation. The prior
+        # temporary password must stop working, including after its expiry.
+        saved=W.read()
+        assert W.init(other) and W.read()['must_change'] is True
+        assert W.ph.verify(W.read()['hash'],other)
+        assert W.read()['hash']!=saved['hash']
+        W.store(dict(W.read(),until=1))
+        assert W.init(initial) and W.read()['until']>time.time()+86390
+        assert W.ph.verify(W.read()['hash'],initial)
+        for ambiguous in [None,1,'true']:
+            W.store(dict(saved,must_change=ambiguous))
+            assert not W.init(other)
         W.store(dict(enrollment='old',secret='old'))
         assert W.init(initial) and not {'secret','enrollment'}.intersection(W.read())
         client=W.app.test_client()
@@ -116,7 +128,9 @@ def main():
                 assert not send.called
                 assert api('transfer',op=op,password=pw,**extra).status_code==200
                 assert 'password' not in send.call_args.args[0]
+        configured=(W.DB/'auth.json').read_bytes()
         assert not W.init(other) and change().status_code==401
+        assert (W.DB/'auth.json').read_bytes()==configured
         for session in W.sessions.values():session['seen']=time.time()-1201
         expired=api('manage',op='update_status',rev=1)
         assert expired.status_code==401 and expired.is_json and '__Host-mp-show-login=1' in expired.headers['Set-Cookie']
@@ -127,6 +141,9 @@ def main():
         assert sign(pw).json['change_required'] is False and private()==200
         assert W.init(other,True) and private()==401 and sign(pw).status_code==401
         assert sign(other).json['change_required'] and private()==401
+        assert W.init(initial) and change().status_code==401 and sign(other).status_code==401
+        assert sign(initial).json['change_required']
+        assert W.init(other) and sign(other).json['change_required']
         for session in W.sessions.values(): session['end']=time.time()-1
         assert change().status_code==401
         assert sign(other).json['change_required']
@@ -138,8 +155,21 @@ def main():
         except SystemExit: pass
         else: raise AssertionError('Refuse silent replacement of configured legacy login')
         assert W.init(initial,True)
+        session=sign(initial)
+        assert session.json['change_required']
+        before=W.read()
+        for invalid in ('short',' '*15,'x'*193):
+            try:W.set_password(invalid)
+            except ValueError:pass
+            else: raise AssertionError('invalid permanent password')
+        assert W.read()==before
+        personal=' '+secrets.token_urlsafe(20)+'! $Ж '
+        W.set_password(personal)
+        assert change().status_code==401 and sign(initial).status_code==401
+        assert sign(personal).json['change_required'] is False and private()==200
+        assert not W.init(other) and W.ph.verify(W.read()['hash'],personal)
         W.failures.clear()
         for _ in range(6): assert api('login',username='user',password=initial).status_code==401
         assert sign().status_code==429
-    print('PASS prefix selection, SSRF limits, temporary password, restricted session, required change, logout, expiry, reset, rate limits')
+    print('PASS prefix selection, SSRF limits, fresh and interrupted setup, expired password renewal, personal password preservation, restricted session, required change, logout, reset, rate limits')
 if __name__=='__main__': main()
