@@ -196,6 +196,21 @@
   }
   async function load(msg,keepPosition=false){db=await api({op:'state'});render(msg,keepPosition)}
   const updating=u=>u&&['queued','running'].includes(u.phase)
+  let releaseRequest=null
+  function latestRelease(){
+    if(releaseRequest)return releaseRequest
+    say('available','Проверяю GitHub…')
+    el('available').classList.remove('mp-new-version')
+    releaseRequest=api({op:'update_check'}).then(info=>{
+      say('available',info.newer?'Доступна '+info.available:'Версия актуальна')
+      el('available').classList.toggle('mp-new-version',info.newer)
+      return info
+    }).catch(error=>{
+      say('available','Не удалось проверить обновления')
+      throw error
+    }).finally(()=>{releaseRequest=null})
+    return releaseRequest
+  }
   async function trackUpdate(job){
     screen('Обновление панели',job.target)
     summary('Установка версии '+job.target)
@@ -220,7 +235,7 @@
     summary('Установлена версия '+db.version)
     const state=await api({op:'update_status'})
     if(updating(state.update))return trackUpdate(state.update)
-    const info=await api({op:'update_check'})
+    const info=await latestRelease()
     if(!info.newer){
       detail('У вас актуальная версия. На GitHub опубликована '+info.available+'.')
       main('К маршрутам',()=>task(()=>load()))
@@ -451,15 +466,23 @@
   el('name').oninput=preview
   el('logout').onclick=logout
   el('back').onclick=()=>task(()=>load())
-  el('refresh').onclick=()=>task(async()=>{
-    say('refresh','Обновляю…')
-    try{await load('',true)}finally{say('refresh','Обновить данные')}
-  })
+  for(const id of ['refresh','client-refresh']){
+    el(id).onclick=()=>task(async()=>{
+      const label=el(id).textContent
+      say(id,'Обновляю…')
+      try{await load('',true)}finally{say(id,label)}
+    })
+  }
   el('plusrule').onclick=()=>editRule()
   el('change').onclick=editDefault
   el('update').onclick=()=>task(checkUpdate,'Проверяю выпуск на GitHub и его подпись…')
   el('add').onclick=()=>onboard()
   setInterval(()=>{if(!loading&&Date.now()-signedIn>1200000)logout()},15000)
   window.addEventListener('pageshow',e=>{if(e.persisted)location.reload()})
-  task(()=>load())
+  task(async()=>{
+    await load()
+    // Do not block the dashboard on GitHub. Installation is a separate,
+    // explicit action that requires the version and the signed package ID.
+    if(!updating(db.update))latestRelease().catch(()=>{})
+  })
 })()

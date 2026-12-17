@@ -20,7 +20,7 @@
     <div class="mp-split">
       <div class="mp-flex mp-title">
         <div class="mp-logo" aria-hidden="true"><svg viewBox="0 0 32 32" width="31" height="31" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linejoin="round" stroke-linecap="round"><path d="m4 10 12-6 12 6-12 6zM4 16l12 6 12-6M4 22l12 6 12-6"/></svg></div>
-        <div><small><span id="mpl-product">MyProxy</span> / AmneziaWG</small><h1>Маршруты клиентов</h1></div>
+        <div><small><span id="mpl-product">MyProxy</span> · <span id="mpl-available" role="status">AmneziaWG</span></small><h1>Маршруты клиентов</h1></div>
       </div>
       <div class="mp-rack">
         <div class="mp-flex mp-shield"><svg class="mp-ic" aria-hidden="true"><use href="#mpl-shield"/></svg><span id="mpl-sync">Проверка…</span></div>
@@ -49,7 +49,7 @@
 <section class="mp-plate mp-section"><div class="mp-split"><h2>Серверы</h2><button id="mpl-add" class="mp-action">+ Добавить сервер</button></div><div id="mpl-servers"></div><div class="mp-note">Когда связь вернётся, туннель подключится к тому же серверу автоматически. При обрыве прямой выход закрыт. Резерв включается вручную.</div></section>
 </div>
 <section class="mp-plate mp-section">
-  <div class="mp-split"><h2 id="mpl-clients-title">Клиенты Amnezia</h2><span class="mp-info" id="mpl-count"></span></div>
+  <div class="mp-split"><h2 id="mpl-clients-title">Клиенты Amnezia</h2><div class="mp-rack"><span class="mp-info" id="mpl-count"></span><button id="mpl-client-refresh" class="mp-action">Обновить клиентов</button></div></div>
   <table class="mp-peers" id="mpl-peer-table" aria-labelledby="mpl-clients-title" aria-describedby="mpl-stats-note">
     <thead><tr><th scope="col">Имя клиента</th><th scope="col">IP в VPN</th><th scope="col">Выход</th><th scope="col">Скачано</th><th scope="col">Отправлено</th><th scope="col">Последняя связь</th></tr></thead>
     <tbody id="mpl-clients"></tbody>

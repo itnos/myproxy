@@ -1,5 +1,5 @@
 #!/bin/bash
-# MyProxy v1.2.0. Only verified regular files are materialized.
+# MyProxy v1.2.1. Only verified regular files are materialized.
 set -euo pipefail
 umask 077
 if [[ ${1:-} != --check ]]; then export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; fi
@@ -28,7 +28,7 @@ else
 fi
 trap 'rm -rf -- "$dir"' EXIT
 cd "$dir"
-archive='https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.2.0'
+archive='https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.2.1'
 if command -v curl >/dev/null; then
   curl -q --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 --max-filesize 4194304 -fsSL "$archive" -o source.tar.gz
 else
@@ -53,13 +53,13 @@ files={
   "network.py": "8cff87a119952cba2a3b39bfef025c7b841f9cd75535d05049dc50eb6b9b39f0",
   "nginx-ip.in": "46b9219e2d5969bf41357d2c3e4777600f94c13d2ea3f12f4be5a21eebc5049d",
   "relay.py": "6f969eaf890b097c634b0ff60001a2d7c91e77ed6e4961d727816890b47a5e10",
-  "repository.json": "f1c089ad081edc9037a57ea69e1c30d4e367fb62b53ff06cbd519a9594bcecd7",
+  "repository.json": "c7222127f8a299a9fcaba947f64434843ffa51b7c5f6b7d3e5bc3f6172ba14ca",
   "reverse.py": "dbeeeaa69c6341464ea94fbbebbe776300d6db36e04be41bed85ceea8a3db165",
   "reverse_exit.py": "b8890d6e8529363819be0666d6875c23b5dac24893273c0325d64ba9ccf0b8c1",
   "sshops.py": "ee3a913ea77b97f1b1f5ce0c9c81af446b174d478686bcc8cf45a126fa2ea0f7",
-  "static/admin.html": "b8e54e25aa75d824bda9089e5714e8dc549360fdd85b24a94aa88fc1db232ec9",
-  "static/admin.js": "bcc96c193bdc43d7b7f095326d9c3c6589a699ec424832845ac611e07f9b6f8a",
-  "static/studio.css": "851471fa1429a9b1c54eed4ffe96d81e68ed0ff77bb9897bdc56267047f645d8",
+  "static/admin.html": "40714435815f07cd69d8a0f30bada0180aec2b3ca0f4b93f23e42b52ad634f58",
+  "static/admin.js": "ddafc4ecdfb244f36b48d3d63e2977ddbdc384122e102229d79757f5c9b1017f",
+  "static/studio.css": "747c0d1eb5d639da735581bbb9b90ff402765bcb3889301a17a2044a1cfe6e42",
   "static/studio.html": "5a50fa854efee26a36c5de4137e9d990b5e3a5538465753e34f3768de2276975",
   "static/studio.js": "578914f1916222138b8e89feb8770c2428bf2ea546b23df717fbf705f573061f",
   "tests/test_features.py": "5c7a38938542c854d21bfa079fd5cd6da01d6d15293b9d4495bd8d76899ed727",
@@ -88,7 +88,7 @@ with tarfile.open('source.tar.gz','r:gz') as arc:
         path.parent.mkdir(parents=True,exist_ok=True)
         path.write_bytes(data)
 if files:raise SystemExit('Missing files: '+str(list(files)))
-print('PASS MyProxy v1.2.0 SHA-256')
+print('PASS MyProxy v1.2.1 SHA-256')
 PY
 if [[ ${1:-} = --check ]]; then exit 0; fi
 mode=install
