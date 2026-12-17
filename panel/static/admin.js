@@ -945,7 +945,8 @@
     const initial=JSON.stringify(d)
     const modes=[['client','Обычный шлюз клиента'],['direct','Напрямую с вашего сервера'],['block','Блокировать']]
     const targets=[...modes,...locations().map(([code,name])=>['country:'+code,name])]
-    const clients=db.clients.map(c=>[c.ref,c.name+' · '+c.address+(c.paused||!active(c.code)?' · заблокирован':'')])
+    const routeClients=[...db.clients,...(db.xray||[])]
+    const clients=routeClients.map(c=>[c.ref,c.name+' · '+c.address+(c.paused||!active(c.code)?' · заблокирован':'')])
     const routeLabel=t=>t==='paused'?'Приостановлено':targets.find(([k])=>t===k)?.[1]||country(t.slice(8))+' · нет выхода, блокировка'
     const outputsFor=t=>t&&!targets.some(([k])=>t===k)?[...targets,[t,routeLabel(t)]]:targets
     const group=id=>d.lists.find(g=>g.id===id)
@@ -1290,7 +1291,7 @@
           table.append(head);block.append(table);body.append(block)
         }
         const name=group(r.list).name,who=clientLabel(r.client),target=routeLabel(r.target)
-        const client=r.client&&db.clients.find(c=>c.ref===r.client)
+        const client=r.client&&routeClients.find(c=>c.ref===r.client)
         const person=make('span','mp-rule-who',client?client.name:who)
         if(client)person.append(make('small','',client.address+(client.paused||!active(client.code)?' · заблокирован':'')))
         const out=make('span','mp-rule-out',target)
@@ -1397,30 +1398,135 @@
     }
     home()
   }
+
+  function xrayList(){
+    screen('Подписки Xray','Настройки',true)
+    const rows=db.xray||[]
+    if(db.xrayReady===false)fields.append(txt('Приём Xray недоступен. Проверьте службу MyProxy.','mp-readout mp-block'))
+    main('Создать подписку',()=>xrayEdit())
+    if(!rows.length){
+      summary('Приложение → сторонний VPN → ваш сервер → выход по правилам')
+      detail('Вставьте ссылку VPN и задайте имя клиента. MyProxy выдаст отдельную ссылку для Happ и совместимых приложений. Логин и пароль панели не понадобятся.')
+      return
+    }
+    const list=make('div','mp-xray-list')
+    for(const item of rows){
+      const button=bt('',()=>xrayCard(item),'mp-xray-item')
+      const desc=item.paused?'Приостановлена':active(item.code)?'Доступ разрешён':'Выход заблокирован'
+      button.append(make('strong','',item.name),make('span','','Основной выход · '+target(item.code)),make('small','',desc))
+      if(item.paused||!active(item.code))button.classList.add('mp-xray-inactive')
+      list.append(button)
+    }
+    fields.append(list)
+  }
+  function xrayPage(title,back=xrayList){
+    screen(title,'Xray',true)
+    say('back',back===xrayList?'← К подпискам':'← К клиенту')
+    el('back').onclick=back
+  }
+  async function xrayRefresh(ref){
+    db=await api({op:'state'})
+    const item=db.xray?.find(c=>c.ref===ref)
+    if(ref&&!item)throw Error('Список подписок изменился. Откройте настройки заново.')
+    return item
+  }
+  function xrayEdit(item){
+    xrayPage(item?'Изменить подписку':'Новая подписка',item?()=>xrayCard(item):xrayList)
+    const name=input('Имя клиента',item?.name||'')
+    name.placeholder=(Object.keys(db.rules)[0]||'CZ')+'-Alex'
+    const status=txt('','mp-readout')
+    fields.append(status)
+    name.oninput=()=>{
+      const code=routeFor(name.value)
+      status.textContent=!name.value.trim()?'Префикс в имени выбирает основной выход. Без префикса действует общий выход.':
+        active(code)?'Основной выход · '+target(code):'Выход заблокирован. Проверьте префикс или настройте выход без префикса.'
+    }
+    name.oninput()
+    const source=input(item?'Новая ссылка VPN (необязательно)':'Ссылка от VPN-провайдера','','password',4096)
+    source.placeholder='https://…'
+    detail(item?'Оставьте поле пустым, чтобы сохранить источник. Ссылка клиента останется прежней. После смены источника обновите подписку в приложении.':'Вставьте ссылку на JSON-подписку Xray или готовую ссылку ProxyGPT. Для другого устройства можно создать ещё одну подписку.')
+    main(item?'Сохранить':'Создать ссылку',()=>task(async()=>{
+      if(!name.value.trim()||(!item&&!source.value.trim()))throw Error('Заполните имя клиента и ссылку VPN.')
+      const answer=await api({op:'xray_save',ref:item?.ref||'',name:name.value.trim(),url:source.value.trim()})
+      source.value=''
+      const saved=await xrayRefresh(answer.ref)
+      if(item)xrayCard(saved)
+      else await xrayShare(saved)
+    },'Сохраняю подписку и настраиваю приём Xray…'))
+  }
+  function xrayTest(item){
+    const result=txt('');result.hidden=true
+    fields.append(bt('Проверить источник VPN',()=>task(async()=>{
+      result.textContent=''
+      const t=await api({op:'xray_test',ref:item.ref})
+      result.hidden=false
+      result.textContent='Сервер получил и преобразовал профили. Всего — '+t.count+', с автовыбором — '+t.automatic+'. Подключение проверьте на устройстве.'
+    },'Получаю профили у VPN-провайдера…')),result)
+  }
+  async function xrayShare(item){
+    const {link}=await api({op:'xray_link',ref:item.ref})
+    xrayPage('Ссылка на подписку',()=>xrayCard(item))
+    summary(item.name+' · '+target(item.code))
+    if(!active(item.code))detail('Для доступа в интернет задайте рабочий префикс в имени клиента или выберите выход без префикса.')
+    copyBox('Скопируйте ссылку в приложение',link)
+    detail('В приложении выберите импорт подписки по ссылке. Приложение должно сохранять весь профиль Xray вместе с правилами.')
+    main('Открыть в Happ',()=>{location.href='happ://add/'+link})
+    detail('Ссылка даёт доступ к профилям стороннего VPN и к вашему серверу. Передавайте её только владельцу устройства.')
+    xrayTest(item)
+    fields.append(bt('К подпискам',xrayList))
+  }
+  function xrayCard(item){
+    xrayPage(item.name)
+    summary((item.paused?'Подписка приостановлена':'Основной выход · '+target(item.code))+
+      '\n'+(db.domainRouting?.enabled?'Действуют личные и общие правила':'Маршрутизация по доменам и IP выключена'))
+    if(!item.paused)main('Получить ссылку',()=>task(()=>xrayShare(item)))
+    option('Изменить подписку','Имя, префикс или ссылка от провайдера.',()=>xrayEdit(item))
+    option('Маршрутизация по доменам и IP','Открыть общие настройки. В поле «Для кого» этот клиент подписан «'+item.name+' · Xray».',domainEditor)
+    xrayTest(item)
+    const change=(op,title,text,danger=false)=>option(title,text,()=>{
+      xrayPage(title,()=>xrayCard(item))
+      summary(item.name)
+      detail(text+' При применении другие клиенты Xray могут кратко переподключиться.')
+      main(title,()=>task(async()=>{
+        await api({op,ref:item.ref})
+        const current=await xrayRefresh(op==='xray_remove'?null:item.ref)
+        if(!current)xrayList()
+        else if(op==='xray_rotate'&&!current.paused)await xrayShare(current)
+        else xrayCard(current)
+      },'Применяю настройки Xray…'))
+      fields.append(bt('Отмена',()=>xrayCard(item)))
+    },danger)
+    if(item.paused)change('xray_resume','Возобновить','Прежняя ссылка и профили снова заработают.')
+    else change('xray_pause','Приостановить','Остановит доступ по ссылке и через скачанные профили.')
+    change('xray_rotate','Сменить ключ','Старая ссылка и профили перестанут работать. Добавьте новую ссылку в приложение.')
+    change('xray_remove','Удалить подписку','Ссылка, доступ и личные правила этого клиента будут удалены.',true)
+  }
+
   function transfer(){
     screen('Настройки',location.hostname)
     const n=Object.keys(db.nodes).length
     fields.append(make('h2','','На этом сервере'))
     option('Маршрутизация по доменам и IP',(db.domainRouting?.enabled?'Включена':'Выключена')+' · списков — '+(db.domainRouting?.lists.length||0)+' · правил — '+(db.domainRouting?.rules.length||0),domainEditor)
+    option('Подписки Xray',db.xray?.length?'Сохранено — '+db.xray.length+' · ссылки и доступ клиентов':'Для Happ и других приложений с поддержкой полного JSON Xray.',xrayList)
     option('Домен и порт',db.endpoint?'VPN · '+db.endpoint.host+':'+db.endpoint.port+' · панель по '+(db.endpoint.site||'IP'):'Адреса панели и VPN.',addresses)
-    option('Скачать резервную копию','Маршруты, правила, клиенты и ключи. С паролем или в открытом JSON.',()=>migration('export'))
+    option('Скачать резервную копию','Маршруты, подписки Xray, клиенты и ключи. С паролем или в открытом JSON.',()=>migration('export'))
     option('Восстановить клиентов Amnezia','Вернуть выбранные профили из копии. Уже подключённые устройства сохранятся.',()=>migration('clients'))
     if(db.nodes['0'])detail('У вас старый туннель awg-link. Для этой установки доступен перенос на новый сервер.')
     else{
       option('Восстановить настройки','Выбрать серверы, префиксы и списки доменов и IP из копии. Клиенты Amnezia сохранятся.',()=>migration('settings'))
-      if(n||db.pending||Object.keys(db.rules).length||db.domainRouting)
-        option('Очистить настройки MyProxy','Отключить выходы, удалить префиксы и списки доменов и IP. Интернет через VPN перестанет работать.',resetSettings,true)
+      if(n||db.pending||Object.keys(db.rules).length||db.domainRouting||db.xray?.length)
+        option('Очистить настройки MyProxy','Отключить выходы, удалить подписки Xray, префиксы и списки доменов и IP. Интернет через VPN перестанет работать.',resetSettings,true)
       else detail('Серверов и префиксов пока нет. Для возврата маршрутов выберите «Восстановить настройки».')
     }
     fields.append(make('h2','mp-divider','Переезд на другой сервер'))
-    if(n||db.pending||db.clients.length>1)detail('Чтобы перенести и клиентов Amnezia, откройте «Настройки» на новом сервере сразу после установки MyProxy.')
+    if(n||db.pending||db.clients.length>1||db.xray?.length)detail('Чтобы перенести и клиентов Amnezia, откройте «Настройки» на новом сервере сразу после установки MyProxy.')
     else option('Перенести вместе с клиентами','Для чистой установки. Перенесутся маршруты и только отмеченные профили. Тестовый профиль заменится.',()=>migration('move'))
   }
   function resetSettings(){
     screen('Очистить настройки MyProxy','Подтверждение',true)
     const names=Object.values(db.nodes).map(x=>x.name)
     summary((names.length?'Отключатся '+names.join(', ')+'. ':'')+'Будет удалено префиксов — '+Object.keys(db.rules).length+'.')
-    detail('Панель удалит сохранённые доступы SSH, местные ключи туннелей, правила и списки доменов и IP. Выход без префикса снова будет заблокирован.'+(db.pending?' Открытое приглашение будет отменено.':'')+' Клиенты Amnezia, пароль администратора и настройки на выходных серверах сохранятся.')
+    detail('Панель удалит подписки и ключи Xray, сохранённые доступы SSH, местные ключи туннелей, правила и списки доменов и IP. Выход без префикса снова будет заблокирован.'+(db.pending?' Открытое приглашение будет отменено.':'')+' Клиенты Amnezia, пароль администратора и настройки на выходных серверах сохранятся.')
     fields.append(txt('Интернет через VPN будет заблокирован до настройки маршрутов. Если вы открыли панель через этот VPN, заранее проверьте доступ к ней по IP вне VPN.','mp-readout mp-block'))
     detail('Для возврата настроек понадобится копия MyProxy. Для файла .mpbackup сохраните и пароль архива.')
     fields.append(bt('Сначала проверить копию',()=>migration('settings')))
@@ -1458,7 +1564,7 @@
     detail(info.origin+' · '+new Date(info.time*1000).toLocaleString('ru-RU'))
     detail('Профилей Amnezia в копии — '+info.clients+'. Чтобы вернуть удалённые профили, выберите в настройках «Восстановить клиентов Amnezia».')
     const controls=[],nodes=new Map(),routes=[]
-    const empty=!Object.keys(db.nodes).length
+    const empty=!Object.keys(db.nodes).length&&!db.xray?.length
     const tools=make('div','mp-byline')
     fields.append(tools)
     function choice(group,id,title,hint,action,canSelect=false){
@@ -1470,7 +1576,7 @@
       label.append(box,body,make('em','',restoreActions[action]))
       label.dataset.action=action
       box.disabled=action==='same'
-      box.checked=!box.disabled&&(group==='default'||group==='domains'?!!selected[group]:selected[group].includes(id))
+      box.checked=!box.disabled&&(group==='default'||group==='domains'||group==='xray'?!!selected[group]:selected[group].includes(id))
       box.onchange=refresh
       if(!box.disabled)controls.push({box,group,id,canSelect})
       fields.append(label)
@@ -1495,6 +1601,12 @@
       const item=choice('rules',p,p+'-','',old===code?'same':old?'replace':'add',!old)
       routes.push({...item,code,old})
     }
+    if(info.xrayCount){
+      fields.append(make('h2','mp-divider','Подписки Xray'))
+      choice('xray',null,'Вернуть подписки и ключи · '+info.xrayCount,
+        (db.xray?.length?'Заменит все текущие подписки. ':'')+'Прежние ссылки снова дадут доступ. Для личных правил отметьте и списки ниже.',
+        db.xray?.length?'replace':'add',!db.xray?.length)
+    }
     let domains,resume
     if(Number.isInteger(info.domains)){
       fields.append(make('h2','mp-divider','Списки доменов и IP'))
@@ -1511,7 +1623,7 @@
     const submit=bt('Проверить выбор',()=>task(async()=>{
       const selection={servers:[],rules:[],default:false}
       for(const {box,group,id} of controls)if(box.checked){
-        if(group==='default'||group==='domains')selection[group]=true
+        if(group==='default'||group==='domains'||group==='xray')selection[group]=true
         else selection[group].push(id)
       }
       if(selection.domains)Object.assign(selection,resumeOptions(resume,info.routing))
@@ -1562,6 +1674,7 @@
       pair(restoreActions[entry.action]+' · '+entry.name,(entry.action==='access'?'Туннель не изменится':entry.replaced.length?'Будут отключены местные туннели — '+entry.replaced.join(', '):entry.primary?'Основной выход':'Резервный выход')+
         (entry.sshKind?'. Восстановится доступ SSH из копии ('+sshKind(entry.sshKind)+').':''))
     }
+    if(plan.xrayCount)pair('Подписки Xray · '+plan.xrayCount,'Вернутся источники VPN и ключи из копии. Текущие подписки будут заменены.')
     for(const [label,old,to] of plan.routes)pair(label,old+' → '+to)
     for(const change of plan.affected){
       fields.append(txt(country(change.code)+' · '+change.before+' → '+change.after+
@@ -1608,6 +1721,7 @@
       let confirm,keepPort,resume
       if(moving){
         detail('Перенесутся все маршруты и настройки сервера AmneziaWG. Профилей на новом входе под замену — '+info.replace+'. Серверы — '+(info.servers.join(', ')||'нет')+'.')
+        if(info.xrayCount)detail('Подписок Xray — '+info.xrayCount+'. При смене адреса панели добавьте в приложение ссылки с новым адресом.')
         if(info.sshCount)detail('Сохранённых доступов SSH — '+info.sshCount+'. Переключение выходов на новый вход подтверждается отдельно.')
         if(info.routing?.lists!==undefined){
           detail(ruleTotals(info.routing)+(info.routing.enabled?'.':'. В копии маршрутизация выключена.'))
@@ -1693,7 +1807,7 @@
         plain?'Открытый JSON. Пароль архива не нужен. Восстанавливайте только свою копию из надёжного источника.':'Зашифрованная копия. Введите пароль, заданный при её создании.'
       else{
         const count=Object.values(db.nodes).filter(s=>s.ssh).length
-        note.textContent=plain?'В JSON видны пароли и закрытые ключи SSH, ключи Amnezia и туннелей. Получив файл, другой человек может войти на ваши серверы. Не пересылайте его.':
+        note.textContent=plain?'В JSON видны подписки и ключи Xray, пароли и закрытые ключи SSH, ключи Amnezia и туннелей. Получив файл, другой человек может войти на ваши серверы. Не пересылайте его.':
           (count?'В копию войдут данные для входа по SSH. Серверов — '+count+'. ':'Сохранённых подключений SSH нет. ')+'Храните пароль архива отдельно от файла.'
         submit.textContent=plain?'Скачать открытый JSON':'Создать и скачать'
       }

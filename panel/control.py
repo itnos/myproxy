@@ -158,8 +158,91 @@ def probe(n,st):
     try: N.tunnel_probe(n,row['ip'])
     except Exception: raise Reject('Тест внешнего IPv4 не пройден. Маршруты не переключались.')
     return row['ip']
+
+def xray_public(st):
+    rows=T.open_xray(st)
+    return [dict(ref=k,name=v['name'],code=N.classify(v['name'],st),paused=v['paused'],address='Xray')
+            for k,v in sorted(rows.items(),key=lambda pair:pair[1]['name'].casefold())]
+
+def xray_host():
+    return I.site_name() or P.gateway()
+
+def xray_source(record):
+    return dict(host=xray_host(),address=P.gateway(),uuid=record['uuid'],url=record['url'],name=record['name'])
+
+def xray_sub(token):
+    import hmac
+    require(isinstance(token,str) and re.fullmatch('[0-9a-f]{64}',token),'Нет доступа.')
+    with lock:
+        st=N.settings()
+        for ref,row in T.open_xray(st).items():
+            if hmac.compare_digest(row['token'],token) and not row['paused']:
+                return xray_source(row)
+    raise Reject('Нет доступа.')
+
+def xray_manage(q):
+    import uuid
+    op=q['op']
+    with lock:
+        st=N.settings()
+        require(q.get('rev')==st['rev'],'Настройки изменились. Обновите данные.')
+        rows=T.open_xray(st)
+        ref=q.get('ref','')
+        if op=='xray_save' and ref=='':
+            require(len(rows)<128,'Можно сохранить до 128 подписок Xray.')
+            ref=secrets.token_hex(12)
+            rows[ref]=dict(paused=False)
+        require(isinstance(ref,str) and ref in rows,'Подписка Xray не найдена.')
+        record=rows[ref]
+        if op=='xray_test':return xray_source(record)
+        if op=='xray_save':
+            require(isinstance(q.get('name'),str),'Укажите имя клиента.')
+            record['name']=q['name'].strip()
+            url=q.get('url','')
+            require(isinstance(url,str),'Проверьте ссылку.')
+            record['url']=url.strip() or record.get('url','')
+            I.xray_url(record['url'])
+        elif op=='xray_remove':
+            del rows[ref]
+            if 'domainRouting' in st:
+                d=st['domainRouting']
+                d['rules']=[r for r in d['rules'] if r['client']!=ref]
+        elif op in ('xray_pause','xray_resume'):
+            record['paused']=op=='xray_pause'
+        else:require(op in ('xray_link','xray_rotate'),'Неизвестная операция.')
+        if op=='xray_rotate' or 'token' not in record:
+            record.update(token=secrets.token_hex(32),uuid=str(uuid.uuid4()))
+        if op=='xray_link':
+            return dict(link='https://'+xray_host()+'/xray/'+record['token']+'/sub')
+        T.save_xray(st,rows)
+    if rows and op not in ('xray_pause','xray_remove'):
+        N.domain_binary(download=True)
+        N.check_xray_port()
+        I.ensure_xray()
+    with lock:
+        old=N.settings()
+        require(old['rev']==st['rev'] and not T.journal().exists(),'Обновите данные и повторите.')
+        try:
+            N.sync_xray(st)
+            st['rev']+=1
+            N.save(st)
+        except Exception:
+            N.stop_xray()
+            try:N.sync_xray(old)
+            except Exception:pass
+            raise Reject('Не удалось применить настройки Xray. Проверьте sing-box, сетевые интерфейсы и локальный порт 18789.') from None
+        return dict(ref=ref)
+
+
 def public(st):
     out=json.loads(json.dumps(st))
+    out.pop('xray',None)
+    try:
+        out['xray']=xray_public(st)
+        out['xrayReady']=N.xray_ready(st)
+    except Exception:
+        out['xray']=[]
+        out['xrayReady']=False
     out.pop('paused',None)
     out.pop('clientEntries',None)
     if 'domainRouting' in out:out['domainRouting']=N.separate_routes(out['domainRouting'])
@@ -257,6 +340,11 @@ def domains(q):
         if q['op']=='domain_preview':
             ref=q.get('ref')
             item=next((v for v in N.read_peers().values() if v[1]==ref),None)
+            if not item:
+                row=T.open_xray(st).get(ref)
+                if row:
+                    if row['paused']:return dict(target='block',blocked=True)
+                    item=(row['name'],ref)
             require(item and isinstance(q.get('host'),str),'Выберите клиента и укажите домен или IPv4.')
             code=N.classify(item[0],st)
             if code not in st['active'] or ref in st.get('paused',[]):return dict(target='block',blocked=True)
@@ -304,10 +392,12 @@ def run(q):
     op=q['op']
     if op=='update_status':return dict(version=U.current(),update=U.status())
     require(not T.journal().exists(),'Служба завершает изменение настроек. Обновите данные чуть позже.')
-    if op in ('add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','update_check','update_install','addresses','domains','domain_preview','settings_restore','restore'):
+    if op=='xray_sub':return xray_sub(q.get('token'))
+    if op in ('xray_save','xray_remove','xray_link','xray_pause','xray_resume','xray_test','xray_rotate','add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','update_check','update_install','addresses','domains','domain_preview','settings_restore','restore'):
         if not busy.acquire(False): raise Reject('Уже выполняется другая операция. Повторите чуть позже.')
         try:
             require(not U.running(),'Идёт обновление панели. Дождитесь завершения.')
+            if op.startswith('xray_'):return xray_manage(q)
             if op.startswith('ssh_'):return manage_ssh(q)
             if op in ('settings_restore','restore'):return restore_routes(q)
             if op in ('domains','domain_preview'):return domains(q)
@@ -492,6 +582,7 @@ def monitor():
                 peers=N.read_peers()
                 value=(pid,st['rev'],N.assignments(st,peers),peers if N.domain_enabled(st) else None)
                 if N.domain_enabled(st) and not N.domain_ready(ns):stamp=None
+                if st.get('xray') and not N.xray_ready(st):stamp=None
                 if stamp!=value or not cmd(*ns,'nft','list','table','inet','mp_select',soft=True) or ticks%24==0:
                     N.apply(st,force=(stamp!=value or ticks%24==0))
                     stamp=value

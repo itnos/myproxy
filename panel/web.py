@@ -151,8 +151,21 @@ def manage():
         return res
     q=request.get_json(silent=True)
     if not isinstance(q,dict) or q.get('op') not in ('state','default','rule','delete','probe','activate','remove','fingerprint','add','ssh_pin','invite','revoke','update_check','update_install','update_status',
+                                                    'xray_save','xray_pause','xray_resume','xray_remove','xray_rotate','xray_link','xray_test',
                                                     'client_add','client_rename','client_pause','client_resume','client_rotate','client_issued'): return err()
     if q['op']=='client_issued' and set(q)!={'op','rev','ref','previous','address','endpoint'}:return err()
+    if q['op']=='xray_test':
+        reply,code=send_control(q)
+        if code!=200:return reply,code
+        if not _xray_slots.acquire(False):return err('Проверка занята. Повторите чуть позже.',503)
+        try:
+            relay=reply.get_json()
+            try:source,_=fetch_xray(relay['url'])
+            except Exception:return err('Сервер не смог скачать JSON. Проверьте исходную ссылку и доступ с этого сервера.',400)
+            try:rows=xray_profiles(source,relay)
+            except Exception:return err('Эта подписка не содержит поддерживаемых профилей Xray.',400)
+            return jsonify(count=len(rows),automatic=sum('balancers' in v['routing'] for v in rows))
+        finally:_xray_slots.release()
     if q['op'].startswith('update_'):
         allowed={'op','rev','target','token'} if q['op']=='update_install' else {'op','rev'}
         if set(q)!=allowed:return err('Неверный формат обновления.',400)
@@ -205,6 +218,145 @@ def send_control(q):
         return jsonify(answer),400 if answer.get('error') else 200
     except Exception:
         return err('Служба маршрутов недоступна. Состояние можно проверить после обновления.',503)
+
+# Only an administrator can set the source. An unauthenticated request can
+# select a stored subscription, never a URL, outbound, client or relay address.
+_xray_slots=threading.BoundedSemaphore(2)
+
+def fetch_xray(url):
+    import http.client,ipaddress,urllib.request as u,urllib.parse
+    from http.cookiejar import CookieJar
+    deadline=time.monotonic()+22
+    class PublicHTTPS(u.HTTPSHandler):
+        def https_open(self,req):
+            target=ingress.xray_url(req.full_url)
+            answers=socket.getaddrinfo(target.hostname,443,socket.AF_INET,socket.SOCK_STREAM)
+            addresses=[ipaddress.IPv4Address(a[4][0]) for a in answers]
+            if not addresses or any(not a.is_global or a.is_multicast or a.is_reserved or
+                                    str(a)==os.environ['MP_IP'] for a in addresses):
+                raise ValueError()
+            # Connect to an already validated numeric address while keeping
+            # the original TLS name for SNI and certificate verification.
+            def pinned(*args,**kw):
+                conn=http.client.HTTPSConnection(*args,**kw)
+                def connect(address,timeout,source_address=None):
+                    sock=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+                    try:
+                        sock.settimeout(min(timeout,max(.1,deadline-time.monotonic())))
+                        sock.connect((str(addresses[0]),443))
+                        return sock
+                    except Exception:
+                        sock.close()
+                        raise
+                conn._create_connection=connect
+                return conn
+            return self.do_open(pinned,req)
+    class Redirect(u.HTTPRedirectHandler):
+        max_redirections=3
+        def redirect_request(self,req,fp,code,msg,headers,newurl):
+            ingress.xray_url(newurl)
+            if time.monotonic()>=deadline:raise TimeoutError()
+            return super().redirect_request(req,fp,code,msg,headers,newurl)
+    opener=u.build_opener(u.ProxyHandler({}),PublicHTTPS(),Redirect(),u.HTTPCookieProcessor(CookieJar()))
+    ingress.xray_url(url)
+    with opener.open(u.Request(url,headers={'User-Agent':'Happ/3.0','Accept-Encoding':'identity'}),timeout=10) as r:
+        if r.status!=200:raise ValueError()
+        raw=bytearray()
+        while True:
+            chunk=r.read1(65536)
+            if not chunk:break
+            raw.extend(chunk)
+            if len(raw)>5_000_000 or time.monotonic()>deadline:raise ValueError()
+        usage=r.headers.get('subscription-userinfo','')
+        return json.loads(raw),usage if re.fullmatch(r'[A-Za-z0-9=; ]{1,256}',usage) else ''
+
+def xray_profile(src,relay):
+    # Rebuild routing, do not inherit provider bypasses, local DNS, remote
+    # control interfaces, files, chained outbounds or arbitrary listeners.
+    def require(ok):
+        if not ok:raise ValueError()
+    allowed=('vless','vmess','trojan','shadowsocks','hysteria','hysteria2','socks','http')
+    outs=[];tags=set()
+    reserved={'mp-receiver','mp-loop','mp-hop','mp-deny','proxygpt','proxygpt-loop'}
+    for o in src['outbounds']:
+        if o.get('protocol') not in allowed or o.get('tag') in ('proxygpt','proxygpt-loop'):continue
+        tag=o.get('tag')
+        require(isinstance(tag,str) and 0<len(tag)<=256 and tag not in reserved and tag not in tags)
+        require(not o.get('proxySettings') and not o.get('streamSettings',{}).get('sockopt',{}).get('dialerProxy'))
+        tags.add(tag)
+        outs.append({k:o[k] for k in ('tag','protocol','settings','streamSettings','mux') if k in o})
+    require(0<len(outs)<=256)
+    inbound=[]
+    for item in src.get('inbounds',[]):
+        if item.get('protocol') not in ('socks','http','mixed'):continue
+        require(item.get('tag') not in reserved)
+        entry={k:item[k] for k in ('tag','port','protocol','sniffing') if k in item}
+        entry.update(listen='127.0.0.1',settings={'udp':True} if item['protocol']!='http' else {})
+        inbound.append(entry)
+    routes=src.get('routing',{})
+    chosen=next((r['balancerTag'] for r in routes.get('rules',[]) if r.get('balancerTag')),None)
+    config=dict(remarks=str(src.get('remarks','Xray'))[:128]+' · MyProxy',inbounds=inbound,
+                log={'loglevel':'none'},routing={'domainStrategy':'AsIs'})
+    if chosen:
+        bal=next((b for b in routes['balancers'] if b['tag']==chosen),None)
+        require(bal and chosen not in reserved and chosen not in tags)
+        selectors=bal.get('selector')
+        require(isinstance(selectors,list) and selectors and all(isinstance(s,str) and s for s in selectors))
+        require(not any(t.startswith(s) for s in selectors for t in ('mp-receiver','mp-loop','mp-deny')))
+        pool=[t for t in tags if any(t.startswith(s) for s in selectors)]
+        require(pool and (not bal.get('fallbackTag') or bal['fallbackTag'] in tags))
+        config['routing']['balancers']=[bal]
+        hop={'balancerTag':chosen}
+        for k in ('observatory','burstObservatory'):
+            if src.get(k):config[k]=dict(src[k],subjectSelector=selectors)
+    else:
+        tag=next((r.get('outboundTag') for r in reversed(routes.get('rules',[]))
+                  if r.get('outboundTag') in tags and not (set(r)-{'network','type','inboundTag','outboundTag'})),outs[0]['tag'])
+        hop={'outboundTag':tag}
+    host=relay['host']
+    tls=dict(serverName=host,alpn=['http/1.1'])
+    if host!=relay['address']:tls['fingerprint']='chrome'
+    receiver=dict(protocol='vless',tag='mp-receiver',settings=dict(vnext=[
+        dict(address=relay['address'],port=443,users=[dict(id=relay['uuid'],encryption='none')])]),
+        streamSettings=dict(network='ws',security='tls',tlsSettings=tls,
+                            wsSettings=dict(host=host,path='/xray/v1/connect'),sockopt=dict(dialerProxy='mp-loop')))
+    config['outbounds']=[dict(protocol='blackhole',tag='mp-deny'),*outs,receiver,
+                         dict(protocol='loopback',tag='mp-loop',settings=dict(inboundTag='mp-hop'))]
+    config['routing']['rules']=[dict(type='field',inboundTag=['mp-hop'],**hop),
+                                dict(type='field',network='tcp,udp',outboundTag='mp-receiver')]
+    return config
+
+def xray_profiles(source,relay):
+    rows=source if isinstance(source,list) else [source]
+    if not 1<=len(rows)<=256:raise ValueError()
+    # Never pass a partially transformed or unrecognized profile through.
+    return [xray_profile(row,relay) for row in rows]
+
+@app.get('/xray/<token>/sub')
+def xray_sub(token):
+    import base64
+    if request.query_string or not re.fullmatch('[a-f0-9]{64}',token):return '',404
+    def read():
+        reply,code=send_control(dict(op='xray_sub',token=token))
+        return reply.get_json() if code==200 else None
+    relay=read()
+    if not relay:return '',404
+    if not _xray_slots.acquire(False):return '',503
+    try:
+        source,usage=fetch_xray(relay['url'])
+        output=xray_profiles(source,relay)
+        if relay!=read():return '',404
+        body=json.dumps(output,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode()
+        if len(body)>6000000:raise ValueError()
+        headers={'profile-title':'base64:'+base64.b64encode(('MyProxy · '+relay['name']).encode()).decode(),
+                 'profile-update-interval':'6','X-Robots-Tag':'noindex, nofollow'}
+        if usage:headers['subscription-userinfo']=usage
+        return app.response_class(body,mimetype='application/json',headers=headers)
+    except Exception:
+        return 'Не удалось получить JSON-подписку Xray.',502
+    finally:_xray_slots.release()
+
+
 if __name__=='__main__':
     import sys
     if sys.argv[1]=='init':

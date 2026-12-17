@@ -465,3 +465,9 @@ body.private{background:light-dark(#f5f7fb,#101724)}
 #mp-route-lab .mp-backup-formats small{display:block;color:var(--soft);margin-top:3px;font-size:13px}
 #mp-route-lab .mp-backup-warning{background:color-mix(in srgb,var(--sheet) 91%,#e38c28);color:light-dark(#764405,#ffcd91);border-radius:10px;padding:11px 13px;font-size:14px;line-height:1.45}
 @container mp (max-width:480px){#mp-route-lab .mp-backup-formats{grid-template-columns:minmax(0,1fr)}}
+#mp-route-lab .mp-xray-list{display:grid;gap:10px}
+#mp-route-lab .mp-form .mp-xray-item{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:5px 14px;align-items:center;text-align:left;color:var(--ink);background:var(--mat);border:1px solid var(--edge);border-radius:13px;padding:14px 15px;overflow-wrap:anywhere}
+#mp-route-lab .mp-xray-item::after{content:"›";grid-area:1/2/4/3;font-size:24px;color:var(--ac)}
+#mp-route-lab .mp-xray-item span{font-size:15px;color:var(--ac)}
+#mp-route-lab .mp-xray-item small{font-size:13px;color:var(--soft)}
+#mp-route-lab .mp-xray-inactive span{color:light-dark(#94233d,#ff999a)}

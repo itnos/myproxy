@@ -54,11 +54,13 @@ def overview(data):
     result={'Выход без префикса':label(st['default']),
             'Префиксы':{p+'-':label(code) for p,code in st['rules'].items()},
             'Доступ SSH':{st['nodes'][k]['name']:'ssh → '+k+' → secret' for k in data.get('ssh',{})}}
+    if data.get('xray'):result['Подписки Xray']=[v['name'] for v in data['xray'].values()]
     if 'domainRouting' not in st:return result
     d=N.separate_routes(st['domainRouting'])
     names={g['id']:g['name'] for g in d['lists']}
     clients={N._ref(v['clientId']):v['userData'].get('clientName') for v in json.loads(data['amnezia'][FILES[1]])
              if isinstance(v['clientId'],str)}
+    clients.update({k:v['name']+' · Xray' for k,v in data.get('xray',{}).items()})
     def exit_name(t):
         if t.startswith('country:'):return label(t[8:])
         return {'client':'Шлюз клиента','block':'Блокировка','direct':'Напрямую','paused':'Приостановлено'}[t]
@@ -98,7 +100,7 @@ def unpack(text,legacy=False):
         expected=doc.pop('sha256',None)
         if not isinstance(expected,str) or not re.fullmatch('[a-f0-9]{64}',expected):raise ValueError()
         if doc.get('format')!=JSON_FORMAT or type(doc.get('version')) is not int or doc['version']!=1:raise ValueError()
-        if set(doc)!={'format','overview','version','time','gateway','published','routes','peers','amnezia','ssh'}:raise ValueError()
+        if set(doc)-{'xray'}!={'format','overview','version','time','gateway','published','routes','peers','amnezia','ssh'}:raise ValueError()
         if not all(isinstance(doc[k],dict) for k in ('routes','peers','amnezia','overview','ssh')):raise ValueError()
         if not hmac.compare_digest(expected,snapshot_hash(doc)):raise ValueError()
         del doc['format'],doc['overview']
@@ -167,9 +169,63 @@ def open_ssh(node):
     except Exception:
         raise P.PairError('Не удалось открыть доступ SSH для '+node['name']+'. Сохраните его заново или удалите запись SSH.') from None
 
+
+def valid_xray(rows):
+    msg='Проверьте список подписок Xray, имена и исходные ссылки.'
+    check(isinstance(rows,dict) and len(rows)<=128,msg)
+    names=set();tokens=set();ids=set()
+    for ref,v in rows.items():
+        check(isinstance(ref,str) and re.fullmatch('[a-f0-9]{24}',ref) and isinstance(v,dict) and
+              set(v)=={'name','paused','token','uuid','url'} and type(v['paused']) is bool and
+              isinstance(v['name'],str) and 1<=len(v['name'])<=64 and v['name'].isprintable() and
+              v['name']==v['name'].strip() and isinstance(v['token'],str) and re.fullmatch('[a-f0-9]{64}',v['token'])
+              and isinstance(v['uuid'],str) and re.fullmatch('[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}',v['uuid']),msg)
+        I.xray_url(v['url'])
+        check(v['name'].casefold() not in names,'Укажите другое имя. Этот клиент Xray уже есть.')
+        check(v['token'] not in tokens and v['uuid'] not in ids,msg)
+        names.add(v['name'].casefold());tokens.add(v['token']);ids.add(v['uuid'])
+    return rows
+
+def xray_box(create=False):
+    p=N.ROOT/'xray-vault.key'
+    error='Проверьте ключ хранилища Xray и права доступа к нему.'
+    if create and not p.exists() and not p.is_symlink():
+        check(not N.settings().get('xray'),error)
+        N.put(p,AESGCM.generate_key(bit_length=256),0o600)
+    check(not p.is_symlink() and p.is_file() and not p.stat().st_mode&0o077,error)
+    key=p.read_bytes()
+    check(len(key)==32,error)
+    return AESGCM(key)
+
+def save_xray(st,rows):
+    valid_xray(rows)
+    if not rows:
+        st.pop('xray',None)
+        return
+    nonce=os.urandom(12)
+    box=xray_box(True).encrypt(nonce,json.dumps(rows,sort_keys=True).encode(),b'MyProxy-Xray-1')
+    st['xray']=base64.b64encode(nonce+box).decode()
+
+def open_xray(st):
+    if 'xray' not in st:return {}
+    try:
+        raw=base64.b64decode(st['xray'],validate=True)
+        return valid_xray(json.loads(xray_box().decrypt(raw[:12],raw[12:],b'MyProxy-Xray-1')))
+    except Exception:
+        raise P.PairError('Не удалось прочитать подписки Xray. Проверьте ключ хранилища или восстановите копию.') from None
+
+def restore_xray(data,st):
+    if data.get('xray'):
+        ensure_router()
+        N.check_xray_port()
+        I.ensure_xray()
+        save_xray(st,data['xray'])
+
+
 def serial(st):
     routes=copy.deepcopy(st)
     data={'version':1,'time':int(time.time()),'gateway':P.gateway(),'published':N.OUTSIDE,'routes':routes,'ssh':{},'peers':link_keys(st),'amnezia':live_files()}
+    if routes.pop('xray',None):data['xray']=open_xray(st)
     for key,node in routes['nodes'].items():
         if node.pop('sshAccess',None):
             data['ssh'][key]=open_ssh(st['nodes'][key])
@@ -407,7 +463,7 @@ def global_ip(value,v):
     check(a.version==v and a.is_global and not a.is_multicast and '%' not in str(a),'Некорректный IP в архиве.')
     return str(a)
 def plan(data,st,c):
-    check(not st['nodes'] and not st['active'] and not st['rules'] and not st['default'] and not P.pending() and not N.LEG.exists(),'Перенос доступен на новом входе без подключённых выходов и приглашений.')
+    check(not st.get('xray') and not st['nodes'] and not st['active'] and not st['rules'] and not st['default'] and not P.pending() and not N.LEG.exists(),'Перенос доступен на новом входе без подключённых выходов и приглашений.')
     check(data['version']==1,'Неизвестная версия архива.')
     current=live_files()
     subnet,port,count=conf_info(current)
@@ -437,8 +493,10 @@ def plan(data,st,c):
                  oldDomain=oldname,clients=oldcount,replace=count,servers=[v['name'] for v in fresh['nodes'].values()],default=fresh['default'])
     summary['routing']=routing_info(data['routes'])
     summary['sshCount']=len(data.get('ssh',{}))
+    summary['xrayCount']=len(data.get('xray',{}))
     return summary,links,current,files,fresh
 def route_plan(data,st,c,*,local):
+    valid_xray(data.get("xray",{}))
     old=data['routes']
     check(isinstance(old,dict) and all(isinstance(old.get(k),dict) for k in ('nodes','active','rules')) and
           isinstance(data.get('peers'),dict) and set(data['peers'])==set(old['nodes']),'Неполная копия маршрутов.')
@@ -609,7 +667,8 @@ def compare_nodes(st,source,peers,access=None):
     return result
 def merge_selection(selection,st,source,options,links,c):
     check(isinstance(selection,dict) and {'servers','rules','default'}<=set(selection)<=
-          {'servers','rules','default','domains','resumeRouting','allowDirect'} and
+          {'servers','rules','default','domains','resumeRouting','allowDirect','xray'} and
+          type(selection.get('xray',False)) is bool and
           type(selection.get('domains',False)) is bool and
           type(selection['default']) is bool,'Выберите настройки из копии.')
     def chosen(field,available):
@@ -619,7 +678,7 @@ def merge_selection(selection,st,source,options,links,c):
         return keys
     servers=chosen('servers',options)
     rules=chosen('rules',source['rules'])
-    check(servers or rules or selection['default'] or selection.get('domains'),'Выберите хотя бы один пункт.')
+    check(servers or rules or selection['default'] or selection.get('domains') or selection.get('xray'),'Выберите хотя бы один пункт.')
     fresh=copy.deepcopy(st)
     removed=set()
     for key in servers:
@@ -720,6 +779,7 @@ def settings(q,st,c):
         # Count saved server-side peers without returning names, addresses or keys.
         count=sum(line.strip()=='[Peer]' for line in data['amnezia'][FILES[0]].splitlines())
         return dict(origin=P.gateway(),time=data['time'],clients=count,servers=list(options.values()),
+                    xrayCount=len(data.get('xray',{})),
                     rules=fresh['rules'],default=fresh['default'],routing=routing_info(data['routes']),
                     domains=len(fresh['domainRouting']['lists']) if 'domainRouting' in fresh else None)
     selected=q.get('selection')
@@ -727,6 +787,9 @@ def settings(q,st,c):
           not ('resumeRouting' in selected or 'allowDirect' in selected)),'Выберите списки и правила из копии.')
     resume_routing(selected,data,fresh)
     merged,prepared,keep,review=merge_selection(selected,st,fresh,options,links,c)
+    if selected.get('xray'):
+        check(data.get('xray'),'В копии нет подписок Xray.')
+        review['xrayCount']=len(data['xray'])
     # Sign what was actually reviewed. A different selection, file or revision
     # requires a fresh confirmation. Neither secrets nor the file are cached.
     stamp=json.dumps([st['rev'],hashlib.sha256(q['archive'].encode()).hexdigest(),selected,review],sort_keys=True)
@@ -736,9 +799,10 @@ def settings(q,st,c):
     check(isinstance(q.get('token'),str) and hmac.compare_digest(token.encode(),q['token'].encode()),
           'Копия или выбор изменились. Проверьте выбранные настройки заново.')
     if selected.get('resumeRouting'):ensure_router()
+    if selected.get('xray'):restore_xray(data,merged)
     restore_ssh(data,merged,selected['servers'])
     if selected['servers'] and all(options[k]['action']=='access' for k in selected['servers']) and not (
-            selected['rules'] or selected['default'] or selected.get('domains')):
+            selected['rules'] or selected['default'] or selected.get('domains') or selected.get('xray')):
         merged['rev']+=1
         N.save(merged)
         return dict(ok=True)
@@ -770,6 +834,7 @@ def transfer(q,st,c):
     pid,ns,paths,inside=N.namespace()
     check(inside==conf_info(files)[1],'Проверьте порт в Amnezia.')
     if N.domain_enabled(fresh):ensure_router()
+    restore_xray(data,fresh)
     restore_ssh(data,fresh,data.get('ssh',{}))
     N.nft(N.host_block(paths,inside))
     N.nft(N.classifier({}),ns)

@@ -601,7 +601,12 @@ def http_worker():
         sock=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
         try:
             sock.setblocking(False)
-            if node!=0:
+            if settings.get('bindings') is not None:
+                dev,source,flag=settings['bindings'][str(node)]
+                sock.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,dev.encode()+b'\0')
+                sock.setsockopt(socket.SOL_SOCKET,socket.SO_MARK,flag)
+                sock.bind((source,0))
+            elif node!=0:
                 sock.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,b(node).encode()+b'\0')
                 sock.setsockopt(socket.SOL_SOCKET,socket.SO_MARK,int(mark(node)))
                 sock.bind((stub(node),0))
@@ -685,8 +690,11 @@ def http_worker():
         if os.getuid()==0:raise RuntimeError('Unexpected user')
         # Test required socket options before acknowledging startup. A failed
         # bind must never be retried using the system default route.
-        for node in {n for _,yes,no in passwords.values() for n in (yes,no) if n is not None}:
-            bound_socket(node).close()
+        # Xray can start while an exit interface is still being created.
+        # Bind each outgoing socket strictly, even after an interface disappears.
+        if settings.get('bindings') is None:
+            for node in {n for _,yes,no in passwords.values() for n in (yes,no) if n is not None}:
+                bound_socket(node).close()
         server=await asyncio.start_server(handle,'127.0.0.1',0,limit=_HTTP_LIMIT)
         print(server.sockets[0].getsockname()[1],flush=True)
         async with server:
@@ -694,8 +702,8 @@ def http_worker():
                 await asyncio.sleep(1)
     asyncio.run(serve())
 
-def http_start(ns,raw,*,direct_unknown=False):
-    global _http_proc
+def http_start(ns,raw,*,direct_unknown=False,bindings=None):
+    global _http_proc,_xray_http
     import select,secrets
     config=json.loads(raw)
     tunnels=[o for o in config['outbounds'] if o['type']=='socks']
@@ -710,14 +718,16 @@ def http_start(ns,raw,*,direct_unknown=False):
         routes[tag]=[outbound['password'],*nodes]
     # CAP_NET_RAW allows SO_MARK on Linux 5.17+. No admin capabilities,
     # configuration files or credentials on the command line.
-    _http_proc=subprocess.Popen([*ns,'setpriv','--reuid=nobody','--regid=nogroup','--clear-groups',
+    proc=subprocess.Popen([*ns,'setpriv','--reuid=nobody','--regid=nogroup','--clear-groups',
         '--bounding-set=-all,+net_raw','--inh-caps=+net_raw','--ambient-caps=+net_raw',
         '--no-new-privs',sys.executable,'-I','-B','-S',str(Path(__file__).resolve()),'http-ip'],
         cwd='/',stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+    if bindings is None:_http_proc=proc
+    else:_xray_http=proc
     try:
-        with _http_proc.stdin as stream:
-            stream.write(json.dumps(dict(routes=routes,directUnknown=direct_unknown)).encode())
-        with _http_proc.stdout as out:
+        with proc.stdin as stream:
+            stream.write(json.dumps(dict(routes=routes,directUnknown=direct_unknown,bindings=bindings)).encode())
+        with proc.stdout as out:
             if not select.select([out],[],[],5)[0]:raise TimeoutError()
             port=int(out.readline(10))
             if not 1024<=port<=65535:raise ValueError()
@@ -825,6 +835,147 @@ def apply_domains(st,pid,ns,peers):
     nft(data,ns)
     _domain_key=key
 
+
+# The authenticated Xray listener is on the host loopback, never in Docker.
+# Its socket credentials and config are not exposed through the web process.
+_xray_proc=None
+_xray_http=None
+_xray_key=None
+_xray_idle=False
+XRAY_PORT=18789
+
+def xray_binding(n):
+    if n==DIRECT:
+        dev,addr=R.route('-4','1.1.1.1')
+        public_v4(addr)
+    elif n:dev,addr=ifname(n),src(n)
+    else:dev,addr=ifname(0),json.loads(LEG.read_text())['local']
+    need(re.fullmatch('[A-Za-z0-9_.-]{1,15}',dev) and ip.IPv4Address(addr),'Interface')
+    return dev,addr,int(mark(n)) if n else int(R.MARK,0)
+
+def xray_guard(bindings):
+    head=['add table inet mp_xray','delete table inet mp_xray','table inet mp_xray {',
+          ' chain verify { type filter hook output priority -33; policy accept;']
+    nets=', '.join(map(str,NON_PUBLIC_V4))
+    for dev,addr,flag in bindings.values():
+        check='  meta mark '+str(flag)+' '
+        head.extend([check+'meta nfproto != ipv4 drop',check+'ip daddr { '+nets+' } drop',
+                     check+'fib daddr type local drop',check+'ip saddr != '+addr+' drop',
+                     check+'oifname != "'+dev+'" counter drop'])
+    return '\n'.join(head+[' }','}',''])
+
+def xray_config(st,rows):
+    # Use the same compiler as Amnezia. Placeholder /32s exist only inside
+    # the compiler. No client-supplied address participates in authorization.
+    allowed={k:v for k,v in rows.items() if not v['paused'] and classify(v['name'],st) in st['active']}
+    if not allowed:return None,{}
+    peers={'10.255.255.'+str(i):(row['name'],k) for i,(k,row) in enumerate(sorted(allowed.items()),1)}
+    enabled=domain_enabled(st)
+    config=st if enabled else dict(st,domainRouting=dict(enabled=True,default='client',unknown='client',lists=[],rules=[]))
+    raw,permitted,_=domain_config(config,peers)
+    users=[dict(name=k,uuid=v['uuid']) for k,v in sorted(allowed.items())]
+    model=json.loads(raw)
+    model['inbounds']=[dict(type='vless',tag='xray',listen='127.0.0.1',listen_port=XRAY_PORT,users=users,
+                            transport=dict(type='ws',path='/xray/v1/connect'))]
+    bindings={}
+    dns=[];resolve=[]
+    for n in sorted(set(permitted.values())):
+        who=sorted(peers[a][1] for a,node in permitted.items() if node==n)
+        tag='resolver'+str(n)
+        dns.append(dict(type='udp',tag=tag,server='1.1.1.1',detour='exit'+str(n)))
+        resolve.append(dict(auth_user=who,action='resolve',strategy='ipv4_only',server=tag,disable_cache=True))
+    model['dns']=dict(servers=dns,strategy='ipv4_only',disable_cache=True)
+    model['route']['default_domain_resolver']=dns[0]['tag']
+    for out in model['outbounds']:
+        if out['type']=='socks':
+            for val in out['tag'].split('-')[-2:]:
+                if val!='None':bindings[int(val)]=xray_binding(int(val))
+            continue
+        n=int(out['tag'][4:])
+        dev,source,flag=bindings[n]=xray_binding(n)
+        out.update(bind_interface=dev,inet4_bind_address=source,routing_mark=flag)
+    rules=[dict(ip_version=6,action='reject',method='drop'),*resolve,
+           dict(ip_cidr=[str(x) for x in NON_PUBLIC_V4],action='reject',method='drop')]
+    for r in model['route']['rules']:
+        if 'source_ip_cidr' in r:
+            r['auth_user']=sorted(peers[a.split('/')[0]][1] for a in r.pop('source_ip_cidr'))
+        if not enabled and r['action']=='sniff':continue
+        rules.append(r)
+    model['route']['rules']=rules
+    return json.dumps(model,sort_keys=True,separators=(',',':')),bindings
+
+def xray_ready(st):
+    if not st.get('xray'):return _xray_proc is None
+    if _xray_idle:return True
+    return (_xray_proc is not None and _xray_proc.poll() is None and
+            (_xray_http is None or _xray_http.poll() is None))
+
+def stop_xray():
+    global _xray_proc,_xray_key,_xray_http,_xray_idle
+    for proc in (_xray_proc,_xray_http):
+        if proc is None or proc.poll() is not None:continue
+        proc.terminate()
+        try:proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill();proc.wait(timeout=2)
+    _xray_proc=_xray_http=_xray_key=None
+    _xray_idle=False
+
+def check_xray_port():
+    if _xray_proc is not None and _xray_proc.poll() is None:return
+    import socket
+    try:
+        with socket.socket() as port:
+            port.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+            port.bind(('127.0.0.1',XRAY_PORT))
+    except OSError:
+        raise DomainError('Локальный порт 18789 занят. Проверьте, какая программа его использует.') from None
+
+def sync_xray(st):
+    global _xray_proc,_xray_key,_xray_idle
+    if not st.get('xray') and _xray_proc is None:
+        _xray_idle=False
+        return
+    import socket,tempfile,transfer
+    try:
+        raw,bindings=xray_config(st,transfer.open_xray(st))
+        if raw is None:
+            stop_xray()
+            _xray_idle=bool(st.get('xray'))
+            cmd('nft','delete','table','inet','mp_xray',soft=True)
+            return
+        key=R.hashof(raw.encode())
+        if key==_xray_key and xray_ready(st) and cmd('nft','list','table','inet','mp_xray',soft=True):return
+        exe=domain_binary()
+        domain_check(cmd(exe,'check','-c','stdin',data=raw,masked=True,timeout=12,soft=True) is not None,
+                     'Не удалось проверить правила Xray.')
+        stop_xray()
+        check_xray_port()
+        nft(xray_guard(bindings))
+        raw=http_start([],raw,direct_unknown=domain_enabled(st) and
+                       separate_routes(st['domainRouting'])['unknown']=='direct',bindings=bindings)
+        with tempfile.TemporaryFile() as file:
+            file.write(raw.encode());file.seek(0)
+            _xray_proc=subprocess.Popen(['setpriv','--reuid=nobody','--regid=nogroup','--clear-groups',
+                '--bounding-set=-all,+net_raw','--inh-caps=+net_raw','--ambient-caps=+net_raw',
+                '--no-new-privs',str(exe),'run','-c','stdin'],cwd='/',stdin=file,
+                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        for _ in range(80):
+            time.sleep(.05)
+            if not xray_ready(st):break
+            try:
+                with socket.create_connection(('127.0.0.1',XRAY_PORT),.2):pass
+            except OSError:continue
+            time.sleep(.05)
+            if xray_ready(st):
+                _xray_key=key
+                return
+        raise DomainError('Не удалось запустить приём Xray.')
+    except Exception:
+        stop_xray()
+        raise
+
+
 def apply(st,force=False):
     pid,ns,paths,port=namespace()
     if '0' not in st['nodes']: nft(host_block(paths,port))
@@ -845,6 +996,7 @@ def apply(st,force=False):
             remove_direct(ns)
             domain_policy(ns,True)
         nft(data,ns)
+    sync_xray(st)
     return peers
 def tunnel_probe(n,want):
     ns=[] if n==0 else namespace()[1]

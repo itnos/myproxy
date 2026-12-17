@@ -273,6 +273,82 @@ def configure_site(name):
         reload_site()
         raise
 
+
+XRAY_LOCATIONS='''    # MyProxy Xray v1
+    location ~ "^/xray/[0-9a-f]{64}/sub$" {
+        limit_req zone=mp_pair burst=8 nodelay;
+        limit_except GET { deny all; }
+        proxy_buffering off;
+        proxy_read_timeout 35s;
+        proxy_pass http://127.0.0.1:18787;
+    }
+    location = /xray/v1/connect {
+        if ($http_upgrade !~* "^websocket$") { return 404; }
+        proxy_pass http://127.0.0.1:18789;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Cookie "";
+        proxy_set_header Authorization "";
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+'''
+
+def xray_changes():
+    changes={}
+    site=site_name()
+    for file in [NGINX/'conf.d/myproxy-ip.conf']+([site_path()] if site else []):
+        expect(not file.is_symlink() and file.is_file(),'Проверьте файлы сайта MyProxy.')
+        old=file.read_text()
+        marker=SITE_MARK+site+'\n' if file==site_path() else '# myproxy-ip '
+        anchor='    location / { return 404; }'
+        expect(old.startswith(marker) and 'proxy_pass http://127.0.0.1:18787;' in old,
+               'Проверьте конфигурацию MyProxy в nginx.')
+        if XRAY_LOCATIONS in old:continue
+        expect('/xray/' not in old and old.count(anchor)==1,'Проверьте настройки сайта для Xray в nginx.')
+        changes[file]=(old,old.replace(anchor,XRAY_LOCATIONS+anchor))
+    return changes
+
+def configure_xray():
+    changes=xray_changes()
+    if not changes:return
+    try:
+        for file,(_,value) in changes.items():put(file,value,0o644)
+        reload_site()
+    except Exception:
+        for file,(value,_) in changes.items():put(file,value,0o644)
+        reload_site()
+        raise
+
+def ensure_xray():
+    try:
+        if not xray_changes():return
+        cmd('systemd-run','--quiet','--wait','--collect','--unit=myproxy-xray-site',
+            '--property=ProtectSystem=full','--property=ProtectHome=yes','--property=PrivateTmp=yes',
+            '--property=ReadWritePaths=/etc/nginx/conf.d','--property=RuntimeMaxSec=90',
+            '--property=NoNewPrivileges=yes','/usr/bin/python3','-B','/opt/myproxy-panel/ingress.py',
+            '--xray-sync',timeout=95)
+        expect(not xray_changes(),'Проверьте доступ к Xray в nginx.')
+    except (OSError,RuntimeError,subprocess.TimeoutExpired):
+        raise Stop('Не удалось включить приём Xray. Проверьте nginx и повторите попытку.') from None
+
+def xray_url(value):
+    from urllib.parse import urlsplit
+    message='Вставьте исходную ссылку подписки VPN с https:// без логина и пароля в адресе.'
+    expect(isinstance(value,str) and 8<len(value)<=4096 and value.isascii() and value.isprintable()
+           and not any(c in value for c in (' ','\\','#','\t')) and value.startswith('https://'),message)
+    try:
+        u=urlsplit(value)
+        expect(u.hostname and u.port in (443,None) and u.username is None and len(u.hostname)<=253
+               and re.fullmatch(r'[A-Za-z0-9.-]+',u.hostname) and not u.hostname.endswith('.')
+               and '.' in u.hostname and '..' not in u.hostname and not re.fullmatch('/xray/[a-f0-9]{64}/sub',u.path),message)
+    except ValueError:raise Stop(message) from None
+    return u
+
+
 def sync_site(name):
     # The controller's own /etc is read-only, including nginx and certificates.
     if name:domain_name(name)
@@ -412,6 +488,8 @@ def maintain_port(st):
         set_port(N.OUTSIDE)
         raise
 if __name__=='__main__':
+    if sys.argv[1:]==['--xray-sync']:
+        configure_xray();sys.exit(0)
     if len(sys.argv)==3 and sys.argv[1]=='--site-sync':
         configure_site('' if sys.argv[2]=='-' else sys.argv[2]);sys.exit(0)
     try:report(sys.argv[1],int(sys.argv[2] or 0),sys.argv[3]=='install')

@@ -154,6 +154,7 @@ mp_stage '4/9 · Проверяю подключение и защиту на т
 /usr/bin/python3 -B tests/test_ingress.py
 /usr/bin/python3 -B tests/test_update.py
 /usr/bin/python3 -B tests/test_settings.py
+/usr/bin/python3 -B tests/test_xray.py
 /usr/bin/python3 -B tests/test_clients.py
 unshare -n /usr/bin/python3 -B tests/test_net.py
 chmod 0755 bin/awg bin/musl bin/amneziawg-go
@@ -238,5 +239,8 @@ if ! curl -fsS --max-time 15 --noproxy '*' --resolve "$IP:443:127.0.0.1" "https:
   exit 1
 fi
 test "$(curl -s --max-time 15 --noproxy '*' --resolve "$IP:443:127.0.0.1" -o /dev/null -w '%{http_code}' "https://$IP/private/admin.html")" = 401
+if grep -q '"xray":' "$CONF/routes.json"; then
+  /usr/bin/python3 -B "$PROD/ingress.py" --xray-sync
+fi
 mp_done 'Установка завершена'
 echo 'HTTPS-READY'
