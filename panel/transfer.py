@@ -1,9 +1,12 @@
 """Versioned, authenticated snapshots. No tar extraction or configuration from the old OS."""
-import base64,copy,hashlib,hmac,ipaddress as ip,json,os,re,secrets,time
+import base64,copy,hashlib,hmac,ipaddress as ip,json,os,re,secrets,struct,subprocess,time,zlib
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding,PublicFormat,PrivateFormat,NoEncryption
 import network as N
 from network import cmd,R
 import reverse as P
+import ingress as I
 from reverse import check
 
 MAGIC=b'MyProxy-transfer-1\n'
@@ -102,7 +105,7 @@ def profile_parts(files):
         check('PublicKey' in part and 'AllowedIPs' in part,'Неполный профиль Amnezia.')
         key=part['PublicKey']
         addr=str(ip.IPv4Interface(part['AllowedIPs']).ip)
-        ref=hashlib.sha256(key.encode()).hexdigest()[:24]
+        ref=N._ref(key)
         raw=base64.b64decode(key,validate=True)
         check(ref not in items and any(raw) and base64.b64encode(raw).decode()==key,'Некорректный ключ клиента.')
         row=table.get(key)
@@ -127,12 +130,17 @@ def selected_profiles(ids,items,current=None):
           all(type(k) is str and k in allowed for k in ids) and len(ids)==len(set(ids)),
           'Выберите доступные профили из списка. Занятые адреса и ключи не заменяются.')
     return [items[k] for k in ids]
+def ordered(head,items):
+    # The desktop application assigns the next IP after the LAST [Peer].
+    peers=sorted(items,key=lambda v:ip.IPv4Address(v['address']))
+    return head.rstrip()+'\n\n'+''.join(v['block'].rstrip()+'\n\n' for v in peers)
 def subset(files,ids):
     head,items=profile_parts(files)
     selected=selected_profiles(ids,items)
     result=files.copy()
-    if len(selected)!=len(items) or len(json.loads(files[FILES[1]]))!=len(items):
-        result[FILES[0]]=head+''.join(v['block'].rstrip()+'\n' for v in selected)
+    if (len(selected)!=len(items) or len(json.loads(files[FILES[1]]))!=len(items)
+            or list(items.values())!=sorted(items.values(),key=lambda v:ip.IPv4Address(v['address']))):
+        result[FILES[0]]=ordered(head,selected)
         result[FILES[1]]=json.dumps([v['row'] for v in selected],ensure_ascii=False)
     check(conf_info(result)[2]==len(selected),'Проверьте число клиентов в копии.')
     return result
@@ -166,12 +174,15 @@ test "$actual" = "$3"
 mv -f "$f" "$1" """
     cmd('docker','exec','-i',N.CT,'sh','-ec',script,'clients',destination(name),N.FOLDER,
         hashlib.sha256(old.encode()).hexdigest(),name,data=new,masked=True)
+def admit(blocks):
+    cmd('docker','exec','-i',N.CT,'sh','-ec','umask 077; f=$(mktemp); trap \'rm -f "$f"\' EXIT; cat >"$f"; awg addconf "$1" "$f"',
+        'clients',N.AWGIF,data=blocks,masked=True)
 def append_profiles(st,current,existing,selected):
     expected={v['key']:v['address'] for v in existing.values()}
     check(expected==runtime_profiles() and live_files()==current,'Список клиентов Amnezia изменился. Проверьте файл заново.')
     blocks=''.join(v['block'].rstrip()+'\n' for v in selected)
     amended=current.copy()
-    amended[FILES[0]]=current[FILES[0]].rstrip()+'\n'+blocks
+    amended[FILES[0]]=ordered(profile_parts(current)[0],[*existing.values(),*selected])
     rows=json.loads(current[FILES[1]])
     check(not {v['key'] for v in selected}.intersection(row['clientId'] for row in rows),
           'В таблице Amnezia уже есть запись с таким ключом.')
@@ -185,8 +196,7 @@ def append_profiles(st,current,existing,selected):
             written.append(name)
         check(runtime_profiles()==expected,'Изменился список клиентов.')
         added=True
-        cmd('docker','exec','-i',N.CT,'sh','-ec','umask 077; f=$(mktemp); trap \'rm -f "$f"\' EXIT; cat >"$f"; awg addconf "$1" "$f"',
-            'clients',N.AWGIF,data=blocks,masked=True)
+        admit(blocks)
         updated=dict(expected)
         updated.update({v['key']:v['address'] for v in selected})
         check(runtime_profiles()==updated and live_files()==amended,'Проверка новых профилей не прошла.')
@@ -225,11 +235,14 @@ def restore_clients(q,data,st):
         return values
     check(parameters(head)==parameters(oldhead),'На сервере отличаются параметры AmneziaWG или подсеть. Проверьте настройки.')
     if q['op']=='clients_preview':
+        prefs=st.get('endpoint',{})
         return dict(profiles=profile_choices(items,existing),token=profile_token(q,current),
-                    target=P.gateway(),port=N.OUTSIDE or conf_info(current)[1])
+                    target=prefs.get('domain') if prefs.get('useVPN') else P.gateway(),
+                    port=prefs.get('port') or N.OUTSIDE or conf_info(current)[1])
     verify_profile_token(q,current)
     check(q.get('confirm') is True and q.get('clients'),'Подтвердите возврат выбранных клиентов.')
-    return append_profiles(st,current,existing,selected_profiles(q['clients'],items,existing))
+    selected=selected_profiles(q['clients'],items,existing)
+    return append_profiles(with_pauses(st,data,q['clients']),current,existing,selected)
 def public_key(sk):
     return cmd(N.B/'musl',N.B/'awg','pubkey',data=R.key(sk)+'\n',masked=True)
 def global_ip(value,v):
@@ -248,8 +261,23 @@ def plan(data,st,c):
     fresh,links=route_plan(data,st,c,local=False)
     files=copy.deepcopy(data['amnezia'])
     files['awg0.conf']=re.sub(r'(?m)^\s*ListenPort\s*=\s*[0-9]+',f'ListenPort = {port}',files['awg0.conf'])
-    summary=dict(origin=global_ip(data['gateway'],4),target=P.gateway(),port=N.OUTSIDE or port,oldport=data.get('published') or oldport,
-                 clients=oldcount,replace=count,servers=[v['name'] for v in fresh['nodes'].values()],default=fresh['default'])
+    saved=data['routes'].get('endpoint',{})
+    check(type(saved) is dict,'Проверьте настройки входа в копии.')
+    oldport=saved.get('port') or data.get('published') or oldport
+    check(type(oldport) is int and 0<oldport<=65535,'Некорректный порт в архиве.')
+    oldname=I.domain_name(saved['domain']) if saved.get('domain') else ''
+    # A backup must never enable TLS or point new clients at an old DNS name on its own.
+    if 'endpoint' in st:fresh['endpoint']=copy.deepcopy(st['endpoint'])
+    elif oldname:fresh['endpoint']=dict(domain=oldname,useVPN=False,useSite=False)
+    local=st.get('endpoint',{}).get('port') or N.OUTSIDE or port
+    canKeep=False
+    if N.OUTSIDE and oldport!=local and local==N.OUTSIDE:
+        try:
+            I.set_port(oldport,True)
+            canKeep=True
+        except (I.Stop,OSError,RuntimeError,subprocess.TimeoutExpired):pass
+    summary=dict(origin=global_ip(data['gateway'],4),target=P.gateway(),port=local,oldport=oldport,canKeep=canKeep,
+                 oldDomain=oldname,clients=oldcount,replace=count,servers=[v['name'] for v in fresh['nodes'].values()],default=fresh['default'])
     return summary,links,current,files,fresh
 def route_plan(data,st,c,*,local):
     old=data['routes']
@@ -343,6 +371,8 @@ def recover(st):
 def replace_settings(st,fresh,links,keep,reset=False):
     # Store originals of affected local tunnels temporarily, never Amnezia files
     # or the uploaded backup. Existing matching tunnels continue to run.
+    if 'paused' in st:fresh['paused']=st['paused']
+    if 'endpoint' in st:fresh['endpoint']=st['endpoint']
     undo={}
     for key in sorted((set(st['nodes'])|set(fresh['nodes']))-keep):
         n=int(key)
@@ -533,12 +563,18 @@ def transfer(q,st,c):
     check(q['op']=='restore' and q.get('confirm')==P.gateway(),'Введите IPv4 нового входа.')
     verify_profile_token(q,previous)
     files=subset(files,q.get('clients'))
+    fresh=with_pauses(fresh,data,q['clients'])
+    keep=q.get('keepPort') is True
+    if keep:
+        check(summary['canKeep'],'Старый порт недоступен. Снимите галочку сохранения порта или проверьте копию заново.')
+        fresh.setdefault('endpoint',{})['port']=summary['oldport']
+        summary['port']=summary['oldport']
     summary['clients']=len(q['clients'])
     pid,ns,paths,inside=N.namespace()
     check(inside==conf_info(files)[1],'Проверьте порт в Amnezia.')
     N.nft(N.host_block(paths,inside))
     N.nft(N.classifier({}),ns)
-    made=[];changed=False
+    made=[];changed=False;forwarded=False
     try:
         for pair in links:
             made.append(pair[0])
@@ -548,8 +584,12 @@ def transfer(q,st,c):
         changed=True
         write_files(files)
         check(live_files()==files,'Не все файлы восстановились.')
+        if keep:
+            I.set_port(summary['oldport'])
+            forwarded=True
         c.update(fresh)
     except Exception:
+        if forwarded:I.set_port(N.OUTSIDE)
         if changed:write_files(previous)
         for n in reversed(made):
             try:N.detach(n,ns);P.clear(n)
@@ -557,3 +597,199 @@ def transfer(q,st,c):
         N.apply(st)
         raise P.PairError('Не удалось завершить перенос. Проверьте службы и состояние нового входа.')
     return summary
+
+# The Amnezia application is another writer. Always read its current files,
+# use its clientId and /32 peer format, and compare both files before saving.
+CLIENT_OPS=('client_add','client_rename','client_pause','client_resume','client_delete','client_prepare','client_rotate')
+AWG_FIELDS='Jc Jmin Jmax S1 S2 S3 S4 H1 H2 H3 H4 I1 I2 I3 I4 I5 HeaderProtectionKey ContentPaddingAddition RekeyAfterTime RekeyTimeout RejectAfterTime KeepaliveTimeout MaxHandshakeAttempts RandomTrailers DisableCookies'.split()
+
+def with_pauses(st,data,selected):
+    paused=data.get('routes',{}).get('paused',[])
+    check(type(paused) is list and all(valid_ref(x) for x in paused),'Повреждён список приостановленных клиентов.')
+    refs=set(st.get('paused',()))|set(paused).intersection(selected)
+    return dict(st,paused=sorted(refs)) if refs else st
+
+def valid_ref(s):
+    return isinstance(s,str) and re.fullmatch('[0-9a-f]{24}',s)
+
+def client_name(name,items):
+    check(isinstance(name,str) and 1<=len(name.strip())<=64 and
+          re.fullmatch(r'[\w .@()+\[\]-]+',name.strip()) and any(c.isalnum() for c in name),
+          'Укажите имя до 64 символов. Можно использовать буквы, цифры, пробелы, дефис и точку.')
+    name=name.strip()
+    check(all(name.casefold()!=v['name'].casefold() for v in items.values()),'Такое имя уже есть в Amnezia.')
+    return name
+
+def free_ip(net,items):
+    taken={ip.IPv4Address(v['address']) for v in items.values()}|{net.ip}
+    for addr in net.network.hosts():
+        if addr not in taken and int(addr)%256 not in (0,255):return str(addr)
+    raise P.PairError('В сети Amnezia нет свободных адресов.')
+
+def protocol(head):
+    # Amnezia saves its client-only I1–I5 values as comments in awg0.conf.
+    params={}
+    for line in head.splitlines():
+        key,sep,value=line.strip().partition('=')
+        key=key.strip()
+        if re.fullmatch(r'#\s*I[1-5]',key):key=key[-2:]
+        if not sep or key not in AWG_FIELDS or not value.strip():continue
+        value=value.strip()
+        check(key not in params and re.fullmatch(r'[ -~]{1,4096}',value) and
+              not any(t in value for t in '#;[]') and ('=' not in value or key=='HeaderProtectionKey'),
+              'Проверьте параметры AmneziaWG на сервере.')
+        params[key]=value
+    if any(params.get(k,'').lower() not in ('','false','0','off') for k in AWG_FIELDS[16:]):version='3.1'
+    elif 'S3' in params or 'S4' in params or any('-' in params.get('H'+n,'') for n in '1234'):version='2'
+    elif any(k.startswith('I') for k in params):version='1.5'
+    else:version=''
+    return params,version
+
+def encode_profile(name,net,addr,head,files,host,port):
+    def b64(value):return base64.b64encode(value).decode()
+    def url(value):return base64.urlsafe_b64encode(value).rstrip(b'=').decode()
+    def pack(obj):return json.dumps(obj,ensure_ascii=False,separators=(',',':'))
+    params,version=protocol(head)
+    container='amnezia-awg2' if N.CT=='amnezia-awg2' or (N.CT!='amnezia-awg' and version in ('2','3.1')) else 'amnezia-awg'
+    server=R.key(files[FILES[3]].strip())
+    psk=R.key(files[FILES[4]].strip())
+    check(public_key(files[FILES[2]].strip())==server==cmd('docker','exec',N.CT,'awg','show',N.AWGIF,'public-key',masked=True),
+          'Ключ активного сервера отличается от файла Amnezia. Обновите данные.')
+    for value in (server,psk):
+        check(b64(base64.b64decode(value))==value and any(base64.b64decode(value)),'Проверьте ключи Amnezia.')
+    sk=X25519PrivateKey.generate()
+    private=b64(sk.private_bytes(Encoding.Raw,PrivateFormat.Raw,NoEncryption()))
+    public=b64(sk.public_key().public_bytes(Encoding.Raw,PublicFormat.Raw))
+    keep='25-35' if version=='3.1' else '25'
+    dns1,dns2='1.1.1.1','1.0.0.1'
+    allowed=['0.0.0.0/0','::/0']
+    conf='\n'.join(['[Interface]',f'Address = {addr}/32',f'DNS = {dns1}, {dns2}',f'PrivateKey = {private}',
+                    *(k+' = '+params[k] for k in AWG_FIELDS if k in params),'','[Peer]',f'PublicKey = {server}',
+                    f'PresharedKey = {psk}','AllowedIPs = '+', '.join(allowed),f'Endpoint = {host}:{port}',
+                    'PersistentKeepalive = '+keep,''])
+    client=dict(params,config=conf,hostName=host,port=port,client_ip=addr,client_priv_key=private,
+                client_pub_key=public,server_pub_key=server,psk_key=psk,clientId=public,
+                allowed_ips=allowed,persistent_keep_alive=keep,mtu='1376')
+    awg=dict(params,port=str(port),transport_proto='udp',subnet_address=str(net.ip),
+             subnet_cidr=str(net.network.prefixlen),last_config=pack(client))
+    if version:awg['protocol_version']=version
+    raw=pack(dict(format_version=1,description=name,hostName=host,dns1=dns1,dns2=dns2,
+                  defaultContainer=container,containers=[dict(container=container,awg=awg)])).encode()
+    # qCompress + QDataStream(qint16 magic, quint8 count/index, QByteArray).
+    payload=struct.pack('>I',len(raw))+zlib.compress(raw,8)
+    parts=[payload[i:i+850] for i in range(0,len(payload),850)]
+    qr=[url(struct.pack('>hBBI',1984,len(parts),i,len(part))+part) for i,part in enumerate(parts)]
+    guest=dict(name=name,address=addr,endpoint=f'{host}:{port}',vpn='vpn://'+url(payload),conf=conf,qr=qr)
+    block=f'[Peer]\nPublicKey = {public}\nPresharedKey = {psk}\nAllowedIPs = {addr}/32\n\n'
+    created=time.strftime('%a %b %e %H:%M:%S %Y').replace('  ',' ')
+    row=dict(clientId=public,userData=dict(clientName=name,creationDate=created))
+    return guest,dict(name=name,address=addr,row=row,block=block,key=public)
+
+def rotation_token(st,current,ref,public,until):
+    # Only a short-lived proof and the new PUBLIC key come back from the browser.
+    payload=json.dumps([st['rev'],ref,public,until,current],sort_keys=True).encode()
+    return hmac.new(PREVIEW_KEY,b'rotate:'+payload,'sha256').hexdigest()
+
+def rotate_profile(q,st,current,items,head,ref):
+    target=items[ref]
+    endpoint=I.endpoint(st)
+    check(endpoint['ready'],'Проверьте порт VPN перед заменой ключа.')
+    if q['op']=='client_prepare':
+        net=ip.IPv4Interface(fields(head)['Address'])
+        guest,v=encode_profile(target['name'],net,target['address'],head,current,endpoint['host'],endpoint['port'])
+        until=int(time.time())+600
+        public=v['key']
+        guest['replacement']=dict(until=until,public=public,token=rotation_token(st,current,ref,public,until))
+        return guest
+    public=q.get('public');until=q.get('until');token=q.get('token')
+    check(q.get('confirm')==target['name'],'Для замены ключа введите имя клиента.')
+    check(type(until) is int and time.time()<until and isinstance(public,str) and len(public)==44 and
+          isinstance(token,str) and hmac.compare_digest(token.encode(),rotation_token(st,current,ref,public,until).encode()),
+          'Срок подтверждения истёк или данные изменились. Не используйте этот файл. Подготовьте новый ключ ещё раз.')
+    check(N._ref(public) not in items,'Такой клиент уже есть.')
+    psk=R.key(current[FILES[4]].strip())
+    block=f"[Peer]\nPublicKey = {public}\nPresharedKey = {psk}\nAllowedIPs = {target['address']}/32\n\n"
+    return edit_profile(st,current,items,head,ref,None,dict(target,key=public,block=block))
+
+def edit_profile(st,current,items,head,ref,new_name,replacement=None):
+    target=items[ref]
+    expected={v['key']:v['address'] for v in items.values()}
+    key=target['key']
+    rows=json.loads(current[FILES[1]])
+    result=current.copy()
+    fresh=dict(st,rev=st['rev']+1)
+    if new_name is None:
+        peers=[v for k,v in items.items() if k!=ref]
+        if replacement:
+            peers.append(replacement)
+            for row in rows:
+                if row['clientId']==key:row['clientId']=replacement['key']
+        else:rows=[row for row in rows if row['clientId']!=key]
+        result[FILES[0]]=ordered(head,peers)
+        if ref in st.get('paused',[]):
+            fresh['paused']=[k for k in st['paused'] if k!=ref]
+            if replacement:fresh['paused'].append(N._ref(replacement['key']))
+    else:
+        for row in rows:
+            if row['clientId']==key:row['userData']['clientName']=new_name
+    result[FILES[1]]=json.dumps(rows,ensure_ascii=False)
+    after={v['key']:v['address'] for v in profile_parts(result)[1].values()}
+    check(runtime_profiles()==expected and live_files()==current,'Список Amnezia изменился. Обновите данные.')
+    written=[]
+    try:
+        # While the files and the live interface disagree, fail closed for this IP.
+        N.apply(dict(st,paused=[*st.get('paused',()),ref]))
+        for name in FILES[:2]:
+            if current[name]==result[name]:continue
+            write_client_file(name,current[name],result[name])
+            written.append(name)
+        if new_name is None:
+            check(runtime_profiles()==expected,'Изменился список подключений.')
+            cmd('docker','exec',N.CT,'awg','set',N.AWGIF,'peer',key,'remove',masked=True)
+            if replacement:admit(replacement['block'])
+        check(runtime_profiles()==after and live_files()==result,'Список клиентов изменился.')
+        N.apply(fresh)
+        N.save(fresh)
+    except Exception:
+        try:
+            for name in reversed(written):write_client_file(name,result[name],current[name])
+            if new_name is None and live_files()==current:
+                if replacement and runtime_profiles()==after:
+                    cmd('docker','exec',N.CT,'awg','set',N.AWGIF,'peer',replacement['key'],'remove',masked=True)
+                if runtime_profiles()=={k:a for k,a in expected.items() if k!=key}:admit(target['block'])
+            N.apply(st)
+            if runtime_profiles()!=expected or live_files()!=current:raise RuntimeError()
+        except Exception:raise P.PairError('Список изменился во время операции. Проверьте клиента в Amnezia.') from None
+        raise P.PairError('Изменения отменены. Прежний список клиентов сохранён.') from None
+    return dict(ok=True)
+
+def manage_client(q,st,c):
+    op=q['op']
+    current=live_files()
+    head,items=profile_parts(current)
+    if op=='client_add':
+        name=client_name(q.get('name'),items)
+        net=ip.IPv4Interface(fields(head)['Address'])
+        address=free_ip(net,items)
+        endpoint=I.endpoint()
+        check(endpoint['ready'],'Проверьте внешний порт в настройках подключения.')
+        guest,v=encode_profile(name,net,address,head,current,endpoint['host'],endpoint['port'])
+        append_profiles(st,current,items,[v])
+        return guest
+    ref=q.get('ref')
+    check(valid_ref(ref) and ref in items and q.get('address')==items[ref]['address'] and
+          q.get('previous')==items[ref]['name'] and items[ref]['row'],'Клиент изменился в Amnezia. Обновите данные.')
+    if op in ('client_prepare','client_rotate'):return rotate_profile(q,st,current,items,head,ref)
+    if op in ('client_pause','client_resume'):
+        paused=set(st.get('paused',()))
+        check((ref in paused)==(op=='client_resume'),'Состояние клиента изменилось.')
+        check(runtime_profiles().get(items[ref]['key'])==items[ref]['address'] and live_files()==current,
+              'Список Amnezia изменился. Обновите данные.')
+        if op=='client_pause':paused.add(ref)
+        else:paused.remove(ref)
+        c.update(dict(st,paused=sorted(paused)))
+        return dict(ok=True)
+    if op=='client_rename':
+        return edit_profile(st,current,items,head,ref,client_name(q.get('name'),items))
+    check(op=='client_delete' and q.get('confirm')==items[ref]['name'],'Для удаления введите имя клиента.')
+    return edit_profile(st,current,items,head,ref,None)

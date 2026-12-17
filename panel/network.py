@@ -150,7 +150,7 @@ def _named_peers():
                 peers[addr[key]]=(name[:128],key)
     return peers
 def _ref(key):
-    return hashlib.sha256(key.encode()).hexdigest()[:12]
+    return hashlib.sha256(key.encode()).hexdigest()[:24]
 def read_peers():
     return {addr:(name,_ref(key)) for addr,(name,key) in _named_peers().items()}
 def _peer_stats(field,count):
@@ -179,7 +179,8 @@ def client_rows(st):
         # Server RX is the client's upload. Keep missing values distinct from zero.
         up,down=traffic.get(key,(None,None))
         last=handshakes.get(key,(None,))[0]
-        rows.append(dict(address=addr,name=name,ref=_ref(key),code=classify(name,st),
+        paused=_ref(key) in st.get('paused',())
+        rows.append(dict(address=addr,name=name,ref=_ref(key),paused=paused,code=classify(name,st),
                          downloadBytes=down,uploadBytes=up,lastHandshake=last))
     return rows
 def namespace():
@@ -189,7 +190,7 @@ def assignments(st,peers):
     result={}
     for addr,(name,ident) in peers.items():
         code=classify(name,st)
-        result[addr]=st['active'].get(code)
+        result[addr]=None if ident in st.get('paused',()) else st['active'].get(code)
     return result
 def classifier(choices):
     # A private nft table in the network namespace sees the /32 before Docker SNAT.

@@ -1,0 +1,229 @@
+"""Offline checks for shared Amnezia peers, both formats, HTTPS and port rules."""
+import base64,copy,json,os,struct,tempfile,zlib
+from pathlib import Path
+from unittest.mock import patch
+import test_settings as lab
+import ingress as I
+N,P,T,C=lab.N,lab.P,lab.T,lab.C
+read_peers=N.read_peers
+
+def load_lab(root):
+    st,events,clients,files=lab.fixture(root)
+    I.ROOT=root;I.NGINX=root/'nginx'
+    (I.NGINX/'conf.d').mkdir(parents=True)
+    N.CT='amnezia-awg2';N.INSIDE=50501;N.OUTSIDE=51001
+    base=Path(__file__).resolve().parents[1]
+    content=(base/'nginx-ip.in').read_text().replace('@IP@',P.gateway())
+    (I.NGINX/'conf.d/myproxy-ip.conf').write_text('# myproxy-ip '+P.gateway()+'\nserver { listen 80; }\n'+content)
+    params=('Jc = 4\nJmin = 10\nJmax = 32\nS1 = 11\nS2 = 20\nS3 = 12\nS4 = 15\n'
+            'H1 = 2101-2111\nH2 = 3101-3111\nH3 = 4101-4111\nH4 = 5101-5111\n'
+            'HeaderProtectionKey = '+lab.key()+'\nRekeyAfterTime = 120\nRekeyTimeout = 4\n'
+            'RejectAfterTime = 180\nKeepaliveTimeout = 10\nMaxHandshakeAttempts = 8\n'
+            'RandomTrailers = true\nDisableCookies = false\n# I1 = <b 0x012a>\n')
+    files[T.FILES[0]]=files[T.FILES[0]].replace('[Peer]',params+'[Peer]',1)
+    current=[files]
+    T.live_files=lambda:copy.deepcopy(current[0])
+    active=lab.profile_lab(current)
+    N.FOLDER='/opt/amnezia/awg';N.CONFNAME='awg0.conf'
+    N.read_peers=read_peers
+    def read(*args,**kwargs):
+        if args[0]!='docker':return None
+        if args[3]=='sh':return current[0]['clientsTable']
+        if args[-1]=='allowed-ips':return T.cmd(*args,**kwargs)
+        if args[-1] in ('latest-handshakes','transfer'):return ''
+        raise AssertionError('unexpected call')
+    N.cmd=read
+    return current,active,events
+
+def request(op,**kw):
+    return C.run(dict(op=op,rev=N.settings()['rev'],**kw))
+def decode(payload):
+    return base64.urlsafe_b64decode(payload+'='*(-len(payload)%4))
+def check_profile(result,files):
+    assert result['vpn'].startswith('vpn://')
+    parts=[]
+    for i,part in enumerate(result['qr']):
+        chunk=decode(part)
+        assert struct.unpack('>hBBI',chunk[:8])==(1984,len(result['qr']),i,len(chunk)-8)
+        assert 0<len(chunk)-8<=850
+        parts.append(chunk[8:])
+    data=decode(result['vpn'][6:])
+    assert data==b''.join(parts)
+    raw=zlib.decompress(data[4:])
+    assert struct.unpack('>I',data[:4])[0]==len(raw)
+    info=json.loads(raw)
+    assert info['format_version']==1 and info['defaultContainer']==info['containers'][0]['container']=='amnezia-awg2'
+    assert not {'userName','password','port','credentials','privateKey'}.intersection(info)
+    protocol=info['containers'][0]['awg'];client=json.loads(protocol['last_config'])
+    assert protocol['protocol_version']=='3.1' and protocol['I1']==client['I1']=='<b 0x012a>'
+    assert protocol['HeaderProtectionKey']==T.fields(files[T.FILES[0]])['HeaderProtectionKey']
+    assert client['config']==result['conf'] and client['client_ip']==result['address']
+    assert all(x in result['conf'] for x in ['I1 = <b 0x012a>','AllowedIPs = 0.0.0.0/0, ::/0','PersistentKeepalive = 25-35'])
+    assert client['server_pub_key']==files[T.FILES[3]].strip() and client['psk_key']==files[T.FILES[4]].strip()
+    assert str(client['port'])==protocol['port'] and client['hostName']==info['hostName']
+    assert result['endpoint']==info['hostName']+':'+protocol['port']
+    assert 'Endpoint = '+result['endpoint']+'\n' in result['conf']
+    assert lab.public(client['client_priv_key'])==client['client_pub_key']==client['clientId']
+    assert files[T.FILES[2]].strip() not in raw.decode() and files[T.FILES[2]].strip() not in result['conf']
+    assert client['client_priv_key'] not in json.dumps(files) and client['client_priv_key'] not in json.dumps(N.settings())
+    return client
+def rejected(fn,*args,**kwargs):
+    try:fn(*args,**kwargs)
+    except (I.Stop,P.PairError,C.Reject):return
+    raise AssertionError('expected refusal')
+
+def clients(root):
+    files,runtime,events=load_lab(root)
+    before=T.live_files()
+    assert len(N.client_rows(N.settings()))==4
+    rejected(request,'client_add',name='IL-A')
+    rejected(request,'client_add',name='Name\n[Peer]')
+    assert before==T.live_files()
+    created=request('client_add',name='CZ-Tablet')
+    client=check_profile(created,files[0])
+    assert created['endpoint']==P.gateway()+':51001' and created['address']=='10.8.1.5'
+    key=client['client_pub_key']
+    row=json.loads(files[0]['clientsTable'])[-1]
+    assert row['clientId']==key and row['userData']['clientName']=='CZ-Tablet' and row['userData']['creationDate']
+    assert runtime[key]==client['client_ip']
+    item=N.client_rows(N.settings())[-1]
+    assert item['code']=='CZ' and item['ref']==N._ref(key)
+    print('PASS shared table, new /32, key pair, guest-only vpn URL, QR sequence, router configuration and AWG fields')
+    # Simulate a change made in the official app while the browser was open.
+    q=dict(ref=item['ref'],previous=item['name'],address=item['address'])
+    rows=json.loads(files[0]['clientsTable'])
+    rows[-1]['userData'].update(clientName='IL-Changed',extra='keep')
+    files[0]['clientsTable']=json.dumps(rows)
+    rejected(request,'client_pause',**q)
+    q['previous']='IL-Changed'
+    assert N.client_rows(N.settings())[-1]['code']=='IL'
+    conf=files[0][T.FILES[0]]
+    request('client_rename',name='CZ-New',**q)
+    q['previous']='CZ-New'
+    assert json.loads(files[0]['clientsTable'])[-1]['userData']['extra']=='keep'
+    assert N.assignments(N.settings(),N.read_peers())[q['address']]==3
+    request('client_pause',**q)
+    assert N.client_rows(N.settings())[-1]['paused']
+    assert N.assignments(N.settings(),N.read_peers())[q['address']] is None and key in runtime
+    assert q['address'] not in N.classifier(N.assignments(N.settings(),N.read_peers()))
+    data=T.serial(N.settings())
+    assert T.with_pauses({},data,[q['ref']])['paused']==[q['ref']] and T.with_pauses({},data,[])=={}
+    request('client_resume',**q)
+    assert N.assignments(N.settings(),N.read_peers())[q['address']]==3
+    assert conf==files[0][T.FILES[0]]
+    request('client_pause',**q)
+    prev=T.live_files()
+    preview=request('client_prepare',**q)
+    changed=check_profile(preview,prev)
+    token=preview['replacement']
+    assert changed['client_pub_key']==token['public'] and changed['client_priv_key']!=client['client_priv_key']
+    assert changed['client_ip']==item['address'] and key in runtime and T.live_files()==prev
+    confirm=dict(q,confirm=q['previous'],**token)
+    for bad in [dict(public=lab.public(lab.key())),dict(token='x'),dict(until=0),dict(confirm='')]:
+        rejected(request,'client_rotate',**dict(confirm,**bad))
+    with patch.object(N,'save',side_effect=OSError('disk full')):
+        rejected(request,'client_rotate',**confirm)
+    assert T.live_files()==prev and key in runtime and token['public'] not in runtime
+    request('client_rotate',**confirm)
+    rejected(request,'client_rotate',**confirm)
+    assert key not in runtime and len(runtime)==5
+    key=token['public']
+    assert runtime[key]==q['address'] and N.client_rows(N.settings())[-1]['paused']
+    q['ref']=N._ref(key)
+    request('client_resume',**q)
+    assert N.assignments(N.settings(),N.read_peers())[q['address']]==3
+    print('PASS inactive replacement, tamper/expiry checks, same address, preserved pause, rollback and replay rejection')
+    rejected(request,'client_delete',confirm='wrong',**q)
+    old=T.live_files()
+    with patch.object(N,'save',side_effect=OSError('disk full')):
+        rejected(request,'client_delete',confirm='CZ-New',**q)
+    assert T.live_files()==old and key in runtime
+    request('client_delete',confirm='CZ-New',**q)
+    assert key not in runtime and len(runtime)==4 and key not in json.dumps(T.live_files())
+    assert T.profile_parts(T.live_files())[1].keys()==T.profile_parts(before)[1].keys()
+    assert T.protocol('S3 = 0\nH4 = 120-150\n')[1]=='2'
+    assert T.protocol('# I1 = <r 5>\n')[1]=='1.5'
+    print('PASS app edits, stale data, rename without private key, pause/resume, delete confirmation and rollback')
+    assert len(events)>0
+def sites(root):
+    files,active,events=load_lab(root)
+    gateway=P.gateway()
+    name='vpn.example.com'
+    for bad in ('1.2.3.4','localhost','-example.org','foo.','bad.example;','xn--.org','a.b/','a..b','a.example:443','*.example.org','a.пример'):
+        rejected(I.domain_name,bad)
+    assert I.domain_name('VPN.Example.com.')==name
+    with patch.object(I.socket,'getaddrinfo',return_value=[(0,0,0,0,(gateway,0))]) as resolver:
+        I.verify_dns(name,gateway)
+        resolver.return_value.append((0,0,0,0,('::1',0)))
+        rejected(I.verify_dns,name,gateway)
+    for port in (0,53201,65536,False,22):rejected(I.port_number,port,51001)
+    assert 'ip daddr '+gateway+' fib daddr type local udp dport 51821 counter dnat to 172.16.0.2:50501' in I.port_rules(gateway,51821,'172.16.0.2',50501)
+    before=(I.NGINX/'conf.d/myproxy-ip.conf').read_bytes()
+    def system(*args,**kwargs):
+        if args[0]=='nft':return None
+        if args[0]=='docker':return json.dumps({'50501/udp':[dict(HostPort='51001',HostIp='0.0.0.0')]})
+        if args[0]=='systemd-run':
+            assert args[-2]=='--site-sync'
+            I.configure_site('' if args[-1]=='-' else args[-1])
+        else:assert args[0] in ('/opt/myproxy-acme/bin/certbot','curl')
+        return ''
+    def save(site,vpn,port=51001):
+        return request('addresses',domain=name if site or vpn else '',useSite=site,useVPN=vpn,port=port)
+    with patch.object(I,'cmd',side_effect=system),patch.object(I,'verify_dns'),patch.object(I,'port_free'),patch.object(I.time,'sleep'),patch.object(I,'reload_site'):
+        save(True,False)
+        assert I.site_name()==name and I.endpoint()['host']==gateway
+        body=I.site_path().read_text()
+        assert 'proxy_set_header Host '+name+';' in body and 'default_server' not in body and 'limit_req_zone' not in body
+        assert '/live/mp-web-'+name+'/privkey.pem' in body and 'location = /api/transfer' in body
+        with patch.object(I,'reload_site',side_effect=[I.Stop('nginx'),None]):
+            rejected(save,False,False)
+        assert I.site_name()==name and I.site_path().read_text()==body
+        save(False,True,51821)
+        assert not I.site_name() and I.endpoint()['host']==name
+        assert any('dnat to 172.16.0.2:50501' in str(event) for event in events)
+        rejected(request,'client_add',name='CZ-Offline')
+        with patch.object(I,'probe',return_value='chain mp_vpn_entry { ip daddr '+gateway+' udp dport 51821 counter }'):
+            new=request('client_add',name='IL-Router')
+            check_profile(new,files[0])
+            assert new['endpoint']==name+':51821'
+        save(True,True)
+        assert I.endpoint()['site']==I.endpoint()['host']==name
+        save(False,False)
+        assert I.endpoint()['host']==gateway and not I.site_path().exists()
+        assert before==(I.NGINX/'conf.d/myproxy-ip.conf').read_bytes()
+        I.site_path().write_text('other')
+        rejected(save,True,False)
+    print('PASS independent site/VPN switches, DNS, port and HTTPS checks, simulated certificate, rollback and IP fallback')
+
+def move(root):
+    files,active,events=load_lab(root)
+    st=N.settings()
+    st['endpoint']=dict(domain='vpn.example.com',useVPN=True,useSite=True,port=51826)
+    N.save(st)
+    password=lab.secrets.token_urlsafe(24)
+    archive=request('export',phrase=password)['archive']
+    request('settings_reset',confirm='ОЧИСТИТЬ')
+    fresh=N.settings()
+    assert fresh.pop('endpoint')==st['endpoint']
+    N.save(fresh)
+    key=lab.key()
+    files[0]=dict(zip(T.FILES,[f'[Interface]\nAddress = 10.8.1.0/24\nListenPort = 50501\nPrivateKey = {key}\n',
+                              '[]',key,lab.public(key),lab.key()]))
+    T.write_files=lambda data:files.__setitem__(0,copy.deepcopy(data))
+    P.candidates=lambda st:list(range(1,221))
+    q=dict(archive=archive,phrase=password)
+    with patch.object(I,'set_port',side_effect=I.Stop('occupied')):
+        a=request('preview',**q)
+        assert not a['canKeep'] and a['oldport']==51826
+        rejected(request,'restore',**q,confirm=P.gateway(),token=a['token'],clients=[a['profiles'][0]['id']],keepPort=True)
+    with patch.object(I,'set_port') as port:
+        a=request('preview',**q)
+        assert a['canKeep'] and a['oldDomain']==st['endpoint']['domain']
+        reply=request('restore',**q,confirm=P.gateway(),token=a['token'],clients=[a['profiles'][0]['id']],keepPort=True)
+        assert reply['port']==51826 and port.call_args.args==(51826,)
+        assert N.settings()['endpoint']==dict(domain='vpn.example.com',useSite=False,useVPN=False,port=51826)
+    print('PASS migration with optional previous UDP port, conflict refusal, domain off until DNS is ready')
+
+if __name__=='__main__':
+    for test in (clients,sites,move):
+        with tempfile.TemporaryDirectory() as tmp:test(Path(tmp))

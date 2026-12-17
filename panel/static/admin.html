@@ -48,6 +48,7 @@
       </div>
       <div id="mpl-quick" class="mp-quick" aria-label="Примеры имён"></div>
     </div>
+    <div id="mpl-endpoint-warning" class="mp-readout mp-block" role="alert" hidden></div>
     <div id="mpl-message" role="status" class="mp-readout" hidden></div>
 <div class="mp-plate mp-section"><div class="mp-byline"><div><h2>Выход без префикса</h2><p class="mp-sub" id="mpl-default"></p></div><button class="mp-action" id="mpl-change">Изменить выход</button></div></div>
 <div class="mp-panels">
@@ -55,13 +56,13 @@
 <section class="mp-plate mp-section"><div class="mp-split"><h2>Серверы</h2><button id="mpl-add" class="mp-action">+ Добавить сервер</button></div><div id="mpl-servers"></div><div class="mp-note">Когда связь вернётся, туннель подключится к тому же серверу автоматически. При обрыве прямой выход закрыт. Резерв включается вручную.</div></section>
 </div>
 <section class="mp-plate mp-section">
-  <div class="mp-split"><h2 id="mpl-clients-title">Клиенты Amnezia</h2><div class="mp-rack"><span class="mp-info" id="mpl-count"></span><button id="mpl-client-refresh" class="mp-action">Обновить клиентов</button></div></div>
+  <div class="mp-split"><h2 id="mpl-clients-title">Клиенты Amnezia</h2><div class="mp-rack"><span class="mp-info" id="mpl-count"></span><button id="mpl-client-refresh" class="mp-action">Обновить клиентов</button><button id="mpl-new-client" class="mp-mainbtn">+ Создать клиента</button></div></div>
   <table class="mp-peers" id="mpl-peer-table" aria-labelledby="mpl-clients-title" aria-describedby="mpl-stats-note">
     <thead><tr><th scope="col">Имя клиента</th><th scope="col">IP в VPN</th><th scope="col">Выход</th><th scope="col">Скачано</th><th scope="col">Отправлено</th><th scope="col">Последняя связь</th></tr></thead>
     <tbody id="mpl-clients"></tbody>
   </table>
   <p id="mpl-empty" class="mp-info" hidden></p>
-  <div class="mp-note" id="mpl-stats-note">Трафик указан со стороны клиента. При перезапуске AmneziaWG счётчики могут сброситься. Последняя связь показывает время обмена ключами по часам вашего устройства.</div>
+  <div class="mp-note" id="mpl-stats-note">Нажмите на имя для управления клиентом. Трафик указан со стороны клиента. При перезапуске AmneziaWG счётчики могут сброситься. Последняя связь показывает время обмена ключами по часам вашего устройства.</div>
 </section>
 </section>
 <section class="mp-flow" id="mpl-flow" hidden><div class="mp-contents"><div class="mp-byline"><button class="mp-back" id="mpl-back">← К маршрутам</button><span class="mp-mini" id="mpl-step"></span></div><h1 id="mpl-title"></h1><div class="mp-plate mp-form" id="mpl-fields"></div>

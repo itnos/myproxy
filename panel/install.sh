@@ -98,6 +98,7 @@ echo 'MyProxy · Проверяю подключение и защиту на т
 /usr/bin/python3 -B tests/test_ingress.py
 /usr/bin/python3 -B tests/test_update.py
 /usr/bin/python3 -B tests/test_settings.py
+/usr/bin/python3 -B tests/test_clients.py
 unshare -n /usr/bin/python3 -B tests/test_net.py
 chmod 0755 bin/awg bin/musl bin/amneziawg-go
 unshare -mn --propagation private /usr/bin/python3 -B tests/test_pair.py

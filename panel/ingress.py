@@ -1,5 +1,5 @@
-"""Read-only inventory of running AmneziaWG servers and listener conflicts."""
-import hashlib,ipaddress as ip,json,re,subprocess,sys,time
+"""AmneziaWG discovery, optional public VPN port and HTTPS name."""
+import hashlib,ipaddress as ip,json,re,subprocess,sys,time,socket
 from pathlib import Path
 
 from relay import cmd,put
@@ -143,7 +143,228 @@ def report(address,number=0,save=False):
     firewall(d['outside'])
     if save:put(Path('.ingress.json'),json.dumps(d,sort_keys=True))
     return d
+
+SITE_MARK='# myproxy-domain '
+TABLE='mp_public_udp'
+def expect(value,why):
+    if not value:raise Stop(why)
+def domain_name(raw):
+    message='Введите домен без https://, порта и пути. Например, vpn.example.com.'
+    expect(type(raw) is str and raw.isascii(),message)
+    name=raw.strip().lower().removesuffix('.')
+    labels=name.split('.')
+    expect(len(name)<=220 and len(labels)>=2 and not labels[-1].isdigit() and
+           all(valid(s,r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?') for s in labels),message)
+    return name
+def verify_dns(name,address):
+    try:
+        addrs={a[4][0] for a in socket.getaddrinfo(domain_name(name)+'.',None,type=socket.SOCK_DGRAM)}
+    except OSError:addrs=set()
+    expect(addrs=={address},'Для '+name+' укажите одну запись A со значением '+address+
+           '. Отключите проксирование, уберите запись AAAA и дождитесь обновления DNS.')
+def site_path():return NGINX/'conf.d/zz-myproxy-domain.conf'
+def site_name():
+    path=site_path()
+    expect(not path.is_symlink(),'Нужно проверить файл домена nginx.')
+    if not path.exists():return ''
+    with path.open() as f:line=f.readline(300)
+    expect(line.startswith(SITE_MARK),'Файл домена nginx принадлежит другому сайту.')
+    return domain_name(line[len(SITE_MARK):].strip())
+def virtual_host(address,name):
+    # Reuse only our own, installed server block. Do not duplicate limit_req_zone.
+    address=str(ip.IPv4Address(address))
+    name=domain_name(name)
+    base=(NGINX/'conf.d/myproxy-ip.conf').read_text()
+    banner='server {\n    listen 443 ssl default_server;'
+    expect(base.startswith('# myproxy-ip '+address+'\n') and base.count(banner)==1,
+           'Проверьте конфигурацию HTTPS по IP.')
+    ssl='server {\n    listen 443 ssl;'+base.split(banner,1)[1]
+    expect(ssl.count('proxy_set_header Host '+address+';')==1 and
+           'if ($host != "'+address+'")' in ssl and ssl.count('/live/mp-'+address+'/')==2,
+           'Обновите конфигурацию сайта через установщик.')
+    cert='mp-web-'+name
+    ssl=ssl.replace('/live/mp-'+address+'/','/live/'+cert+'/').replace('server_name '+address+';','server_name '+name+';')
+    ssl=ssl.replace('Host '+address+';','Host '+name+';').replace('$host != "'+address+'"','$host != "'+name+'"')
+    http=('server {\n  listen 80;\n  server_name '+name+';\n  access_log off;\n'
+          '  location ^~ /.well-known/acme-challenge/ { root /var/www/myproxy-acme; try_files $uri =404; }\n'
+          '  location / { return 308 https://'+name+'$request_uri; }\n}\n')
+    return SITE_MARK+name+'\n'+http+ssl
+def reload_site():
+    p=subprocess.run(['/usr/sbin/nginx','-t'],capture_output=True,timeout=12)
+    expect(not p.returncode and b'conflicting server name' not in p.stderr,'Проверьте имя сайта в nginx.')
+    cmd('systemctl','reload','nginx',timeout=20)
+def configure_site(name):
+    # Runs in a separate, fixed systemd service. No user-provided commands or files.
+    address=str(ip.IPv4Address((ROOT/'gateway').read_text().strip()))
+    path=site_path()
+    previous=site_name()
+    old=path.read_bytes() if previous else None
+    if name:
+        name=domain_name(name)
+        verify_dns(name,address)
+        body=virtual_host(address,name)
+        cmd('/opt/myproxy-acme/bin/certbot','certonly','--non-interactive','--agree-tos',
+            '--register-unsafely-without-email','--keep-until-expiring','--webroot',
+            '--webroot-path','/var/www/myproxy-acme','--cert-name','mp-web-'+name,'-d',name,timeout=155)
+    elif not previous:return
+    try:
+        if name:put(path,body,0o644)
+        else:path.unlink()
+        reload_site()
+        if name:
+            # nginx reload can return before the new workers accept connections.
+            for i in range(8):
+                time.sleep(0.5)
+                if cmd('curl','-q','--noproxy','*','--resolve',name+':443:127.0.0.1',
+                       '--max-time','3','-fsS','-o','/dev/null','https://'+name+'/',soft=True) is not None:break
+            else:raise Stop('Не удалось проверить сертификат домена.')
+    except Exception:
+        if old is not None:put(path,old,0o644)
+        else:path.unlink(missing_ok=True)
+        reload_site()
+        raise
+
+def sync_site(name):
+    # The controller's own /etc is read-only, including nginx and certificates.
+    if name:domain_name(name)
+    try:
+        cmd('systemd-run','--quiet','--wait','--collect','--unit=myproxy-domain',
+            '--property=ProtectSystem=full','--property=ProtectHome=yes','--property=PrivateTmp=yes',
+            '--property=ReadWritePaths=/etc/nginx/conf.d /etc/letsencrypt',
+            '--property=RuntimeMaxSec=240','--property=NoNewPrivileges=yes',
+            '/usr/bin/python3','-B','/opt/myproxy-panel/ingress.py','--site-sync',name or '-',timeout=250)
+        expect(site_name()==name,'Проверка адреса сайта не прошла.')
+    except (OSError,RuntimeError,subprocess.TimeoutExpired):
+        raise Stop('Не удалось настроить HTTPS. Проверьте DNS и доступ к портам 80 и 443. Войти можно по прежнему IP.') from None
+
+def port_number(value,base):
+    expect(type(value) is int and 1<=value<=65535,'Укажите номер порта от 1 до 65535.')
+    if value!=base:
+        expect(value>=1024 or value==443,'Для дополнительного входа выберите UDP 443 или порт от 1024 до 65535.')
+        expect(not 53200<=value<=53420,'Этот порт зарезервирован для выходных серверов.')
+    return value
+def port_free(port):
+    try:
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:sock.bind(('0.0.0.0',port))
+        ports=cmd('docker','ps','--format','{{.Ports}}',timeout=8)
+    except OSError:raise Stop('Этот UDP-порт занят. Выберите другой.') from None
+    for first,last in re.findall(r':(\d+)(?:-(\d+))?->[^,\s]+/udp',ports):
+        expect(not int(first)<=port<=int(last or first),'Этот UDP-порт уже занят в Docker.')
+def port_rules(address,port,target,inside):
+    src=str(ip.IPv4Address(address))
+    dest=str(ip.IPv4Address(target))
+    expect(all(type(n) is int and 0<n<=65535 for n in (port,inside)),'Проверьте порт VPN.')
+    return (f'add table ip {TABLE}\ndelete table ip {TABLE}\ntable ip {TABLE} {{\n'
+            ' chain mp_vpn_entry { type nat hook prerouting priority -101; policy accept;\n'
+            f'  ip daddr {src} fib daddr type local udp dport {port} counter dnat to {dest}:{inside}\n'
+            ' }\n}\n')
+def port_dest(paths,inside,outside,address):
+    import network as N
+    bindings=json.loads(cmd('docker','inspect','-f','{{json .NetworkSettings.Ports}}',N.CT,timeout=8))
+    expect(any(b.get('HostIp') in ('','0.0.0.0',address) and b.get('HostPort')==str(outside)
+               for b in bindings.get(str(inside)+'/udp') or []),'Основной порт изменился. Проверьте Amnezia.')
+    if len(paths)==1:return paths[0][1]
+    # Multiple Docker networks are common. Use the exact backend of the published port.
+    rules=cmd('iptables','-t','nat','-S','DOCKER',soft=True) or ''
+    matches=set()
+    for line in rules.splitlines():
+        if ' -p udp ' in line and f' --dport {outside} ' in line:
+            for dev,addr in paths:
+                if f'--to-destination {addr}:{inside} ' in line+' ':matches.add(addr)
+    expect(len(matches)==1,'Не удалось определить сеть Amnezia. Оставьте основной порт.')
+    return matches.pop()
+
+def set_port(port,check_only=False):
+    import network as N, reverse as P
+    port_number(port,N.OUTSIDE)
+    current=cmd('nft','list','table','ip',TABLE,soft=True)
+    expect(current is None or 'chain mp_vpn_entry ' in current,'Имя правила VPN занято.')
+    if port==N.OUTSIDE:
+        if current and not check_only:N.nft('delete table ip '+TABLE+'\n')
+        return
+    port_free(port)
+    address=P.gateway()
+    _,_,paths,inside=N.namespace()
+    target=port_dest(paths,inside,N.OUTSIDE,address)
+    rules=port_rules(address,port,target,inside)
+    if current and f'ip daddr {address} ' in current and f'udp dport {port} ' in current and f'dnat to {target}:{inside}\n' in current:return
+    N.nft(rules,check=check_only)
+
+def preferences(st):
+    import network as N
+    settings=st.get('endpoint',{})
+    site=settings.get('useSite',False)
+    vpn=settings.get('useVPN',False)
+    raw=settings.get('domain','')
+    name=domain_name(raw) if raw else ''
+    expect(type(site) is bool and type(vpn) is bool and (name or not (site or vpn)),
+           'Укажите домен или снимите обе галочки для работы по IP.')
+    port=settings.get('port') or N.OUTSIDE
+    return dict(domain=name,useSite=site,useVPN=vpn,port=port_number(port,N.OUTSIDE))
+def endpoint(st=None):
+    import network as N, reverse as P
+    prefs=preferences(N.settings() if st is None else st)
+    address=P.gateway()
+    ready=prefs['port']==N.OUTSIDE
+    if not ready:
+        rules=probe('nft','list','table','ip',TABLE) or ''
+        ready=f"udp dport {prefs['port']} " in rules and f'ip daddr {address} ' in rules and 'chain mp_vpn_entry ' in rules
+    host=prefs['domain'] if prefs['useVPN'] else address
+    site=site_name()
+    return dict(prefs,ip=address,base=N.OUTSIDE,host=host,site=site,ready=ready,
+                siteOK=site==(prefs['domain'] if prefs['useSite'] else '') and not (N.ROOT/'.site-error').exists())
+def save_endpoint(q,c):
+    import network as N, reverse as P
+    with c.lock:
+        st=N.settings()
+        expect(q.get('rev')==st['rev'] and not c.T.journal().exists(),'Обновите данные. Настройки уже изменились.')
+        old=preferences(st)
+    expect(type(q.get('domain')) is str and type(q.get('port')) is int and q['port']>0,'Проверьте адрес и порт.')
+    new=preferences(dict(endpoint={key:q.get(key) for key in ('useSite','useVPN','domain','port')}))
+    address=P.gateway()
+    if new['useVPN'] or new['useSite']:verify_dns(new['domain'],address)
+    before=site_name()
+    after=new['domain'] if new['useSite'] else ''
+    set_port(new['port'],True)
+    if before!=after or (after and (N.ROOT/'.site-error').exists()):sync_site(after)
+    try:
+        with c.lock:
+            expect(N.settings()==st,'Настройки изменились. Повторите попытку.')
+            set_port(new['port'])
+            saved=dict(new)
+            if new['port']==N.OUTSIDE:saved.pop('port')
+            N.save(dict(st,endpoint=saved,rev=st['rev']+1))
+    except Exception:
+        try:
+            if before!=after:sync_site(before)
+        finally:set_port(old['port'])
+        raise
+    (N.ROOT/'.site-error').unlink(missing_ok=True)
+    return dict(ok=True,ip=address,site=after,port=new['port'])
+def renew_site(c):
+    import network as N
+    if not c.busy.acquire(False):return
+    try:
+        if c.U.running():return
+        pref=preferences(N.settings())
+        name=pref['domain'] if pref['useSite'] else ''
+        if name or site_name():sync_site(name)
+        (N.ROOT/'.site-error').unlink(missing_ok=True)
+    except Exception:
+        (N.ROOT/'.site-error').touch()
+        print('Check MyProxy domain and certificate',flush=True)
+    finally:c.busy.release()
+def maintain_port(st):
+    import network as N
+    if 'endpoint' not in st:return
+    try:set_port(preferences(st)['port'])
+    except Exception:
+        # Never continue forwarding to an old container after a network change.
+        set_port(N.OUTSIDE)
+        raise
 if __name__=='__main__':
+    if len(sys.argv)==3 and sys.argv[1]=='--site-sync':
+        configure_site('' if sys.argv[2]=='-' else sys.argv[2]);sys.exit(0)
     try:report(sys.argv[1],int(sys.argv[2] or 0),sys.argv[3]=='install')
     except Select as e:say(str(e));sys.exit(42)
     except Stop as e:say(str(e));sys.exit(1)

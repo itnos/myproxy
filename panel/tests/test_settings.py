@@ -244,8 +244,9 @@ def main(root):
         refused(call,'clients_restore',**request)
     assert previous==current[0] and len(runtime)==2
     assert call('clients_restore',**request)==dict(added=1)
-    assert len(runtime)==3 and list(T.profile_parts(current[0])[1])==selected+[ids[1]]
-    assert current[0][T.FILES[2]]==previous[T.FILES[2]] and current[0][T.FILES[0]].startswith(previous[T.FILES[0]])
+    assert len(runtime)==3 and list(T.profile_parts(current[0])[1])==ids[:3]
+    assert current[0][T.FILES[2]]==previous[T.FILES[2]]
+    assert all(T.profile_parts(current[0])[1][k]==v for k,v in T.profile_parts(previous)[1].items())
     other=public(key())
     current[0][T.FILES[0]]+='[Peer]\nPublicKey = '+other+'\nAllowedIPs = 10.8.1.4/32\n'
     runtime[other]='10.8.1.4'

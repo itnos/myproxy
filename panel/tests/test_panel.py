@@ -47,7 +47,7 @@ def main():
             assert api('manage',op=op,rev=1).status_code==401
         assert api('transfer',op='export').status_code==401
         settings=('settings_reset','settings_preview','settings_plan','settings_restore','clients_preview','clients_restore')
-        for op in settings:assert api('transfer',op=op).status_code==401
+        for op in settings+('addresses','client_delete','client_prepare'):assert api('transfer',op=op).status_code==401
         packet=dict(pub='test',token='test',id='test',used=[])
         assert api('enroll',**packet).status_code==403
         with patch.object(W,'send_control',return_value=dict(ok=True)) as send:
@@ -74,6 +74,21 @@ def main():
         assert result.status_code==200 and result.json['change_required'] is False
         assert result.headers['Set-Cookie']!=cookie
         assert private()==200 and page().status_code==200 and private(second)==401 and change(who=second).status_code==401
+        with patch.object(W,'send_control',return_value=dict(ok=True)) as send:
+            for op in ('client_delete','client_prepare','addresses'):
+                assert api('manage',op=op).status_code==403 and api('transfer',op=op).status_code==403
+                assert api('transfer',op=op,password=pw).status_code==200 and 'password' not in send.call_args.args[0]
+            for op in ('client_add','client_rename','client_pause','client_resume','client_rotate'):
+                assert api('manage',op=op).status_code==200
+                assert api('manage',who=second,op=op).status_code==401
+        with patch.object(W.ingress,'site_name',return_value='vpn.example.com'):
+            def login_origin(host,origin):
+                return client.post('/api/login',base_url=host,json={},headers={'X-MP':'1','Origin':origin}).status_code
+            assert login_origin('https://vpn.example.com',W.ORIGIN)==403
+            assert login_origin(W.ORIGIN,'https://vpn.example.com')==403
+            assert login_origin('https://bad.example.com','https://bad.example.com')==403
+            assert login_origin('https://vpn.example.com','https://vpn.example.com')==401
+            W.failures.clear()
         assert not W.read()['must_change'] and 'until' not in W.read()
         with patch.object(W,'send_control',return_value=dict(ok=True)) as update:
             assert api('manage',op='update_install',rev=1,url='elsewhere').status_code==400

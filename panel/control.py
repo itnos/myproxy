@@ -4,6 +4,7 @@ import network as N
 import reverse as P
 import transfer as T
 import updater as U
+import ingress as I
 from network import R,ROOT,BASE,B,CONF,LEG,CT,cmd,put,path
 SOCK='/run/myproxy-control/manage.sock'
 lock=threading.RLock()
@@ -98,6 +99,9 @@ def probe(n,st):
     return row['ip']
 def public(st):
     out=json.loads(json.dumps(st))
+    out.pop('paused',None)
+    try:out['endpoint']=I.endpoint(st)
+    except (I.Stop,OSError,ValueError):out['endpoint']=None
     out['pending']=P.view()
     out['update']=U.status()
     try:out['version']=json.loads((N.BASE/'repository.json').read_text())['ref']
@@ -183,10 +187,11 @@ def run(q):
     op=q['op']
     if op=='update_status':return dict(version=U.current(),update=U.status())
     require(not T.journal().exists(),'Служба завершает изменение настроек. Обновите данные чуть позже.')
-    if op in ('add','fingerprint','update_check','update_install'):
+    if op in ('add','fingerprint','update_check','update_install','addresses'):
         if not busy.acquire(False): raise Reject('Уже выполняется другая операция. Повторите чуть позже.')
         try:
             require(not U.running(),'Идёт обновление панели. Дождитесь завершения.')
+            if op=='addresses':return I.save_endpoint(q,sys.modules[__name__])
             if op=='update_check':return U.check()
             if op=='update_install':
                 with lock:
@@ -201,17 +206,16 @@ def run(q):
         st=N.settings()
         if op=='state': return public(st)
         require(not U.running(),'Идёт обновление панели. Дождитесь завершения.')
+        require(not busy.locked(),'Дождитесь завершения текущей операции.')
         if op=='enroll':
-            require(not busy.locked(),'Дождитесь окончания установки.')
             return P.claim(q,st,sys.modules[__name__])
         require(q.get('rev')==st['rev'],'Конфигурация уже изменилась. Обновите страницу.')
+        if op in T.CLIENT_OPS:return T.manage_client(q,st,sys.modules[__name__])
         if op=='invite':
-            require(not busy.locked(),'Дождитесь окончания установки.')
             return P.invite(q,st,sys.modules[__name__])
         if op=='revoke':return P.revoke(q)
         if op in ('export','restore','preview','clients_preview','clients_restore',
                   'settings_preview','settings_plan','settings_restore','settings_reset'):
-            require(not busy.locked(),'Завершите подключение нового узла.')
             return T.transfer(q,st,sys.modules[__name__])
         if op in ('activate','remove','probe'):
             n=q.get('id')
@@ -219,7 +223,6 @@ def run(q):
             row=st['nodes'][str(n)]; target=row['code']
             if op=='probe': return {'ip':probe(n,st)}
             if op=='remove':
-                require(not busy.locked(),'Дождитесь окончания установки.')
                 return remove_node(q,st,n)
             if row.get('fingerprint'):
                 require(q.get('confirm')==row['fingerprint'],'Сверьте отпечаток выходного сервера.')
@@ -250,12 +253,18 @@ def run(q):
         update(st)
         return {'ok':True}
 def monitor():
-    stamp=None; ticks=0
+    stamp=None; ticks=0; renewal=0
     while True:
         try:
             with lock:
                 st=N.settings()
                 if T.journal().exists():T.recover(st)
+                if st.get('endpoint',{}).get('useSite') and time.monotonic()>=renewal and not busy.locked():
+                    renewal=time.monotonic()+ (3600 if (ROOT/'.site-error').exists() else 43200)
+                    threading.Thread(target=I.renew_site,args=(sys.modules[__name__],),daemon=True).start()
+                if st.get('endpoint',{}).get('port'):
+                    try:I.maintain_port(st)
+                    except Exception:pass  # Do not delay the fail-closed routing check.
                 pid,ns,paths,port=N.namespace()
                 if '0' not in st['nodes']:
                     contents=N.host_block(paths,port)
@@ -275,7 +284,7 @@ class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         self.connection.settimeout(450)
         try: res=run(json.loads(self.rfile.readline(13*1024*1024)))
-        except (Reject,P.PairError,U.UpdateError) as e: res={'error':str(e)}
+        except (Reject,P.PairError,U.UpdateError,I.Stop) as e: res={'error':str(e)}
         except Exception as e:
             print('Request failed:',type(e).__name__,getattr(e.__traceback__,'tb_lineno',0),flush=True)
             res={'error':'Операция не завершена. Обновите список и проверьте доступность VPS и туннелей.'}

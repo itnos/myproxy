@@ -4,6 +4,7 @@ from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 import hashlib, json, os, re, secrets, socket, threading, time
 from pathlib import Path
+import ingress
 os.umask(0o077)
 DB=Path('/var/lib/myproxy-panel')
 STATIC=Path(__file__).resolve().parent/'static'
@@ -33,7 +34,7 @@ def init(initial,rotate=False):
     return True
 def err(text='Нет доступа.',code=403):
     return jsonify(error=text),code
-def login_id(): return digest(request.cookies.get(admin,''))
+def login_id(): return digest(request.host+'|'+request.cookies.get(admin,''))
 def authorized():
     now=time.time()
     sid=login_id()
@@ -50,7 +51,7 @@ def issue_session(now,db):
     limited=db['must_change']
     sessions.pop(login_id(),None)
     sid=secrets.token_urlsafe(36)
-    sessions[digest(sid)]=dict(scope='change' if limited else 'admin',seen=now,
+    sessions[digest(request.host+'|'+sid)]=dict(scope='change' if limited else 'admin',seen=now,
                                end=min(db['until'],now+600) if limited else now+28800)
     res=jsonify(ok=True,change_required=limited)
     res.set_cookie(admin,sid,httponly=True,secure=True,samesite='Strict',path='/')
@@ -61,8 +62,13 @@ def check():
         if request.mimetype!='application/json':return err()
         if request.path=='/api/enroll':
             if request.headers.get('Origin') or request.cookies or request.headers.get('X-MP-Enroll')!='1':return err()
-        elif request.headers.get('Origin')!=ORIGIN or request.headers.get('X-MP')!='1':
-            return err()
+        else:
+            origin=request.headers.get('Origin')
+            if origin!='https://'+request.host or request.headers.get('X-MP')!='1':return err()
+            if origin!=ORIGIN:
+                try:
+                    if request.host!=ingress.site_name():return err()
+                except (OSError,ingress.Stop):return err()
         limit=app.config['MAX_CONTENT_LENGTH'] if request.path=='/api/transfer' else 12288
         if request.content_length is None or request.content_length>limit: abort(413)
 @app.after_request
@@ -135,7 +141,8 @@ def manage():
             res[0].set_cookie('__Host-mp-show-login','1',max_age=45,secure=True,samesite='Strict',path='/')
         return res
     q=request.get_json(silent=True)
-    if not isinstance(q,dict) or q.get('op') not in ('state','default','rule','delete','probe','activate','remove','fingerprint','add','invite','revoke','update_check','update_install','update_status'): return err()
+    if not isinstance(q,dict) or q.get('op') not in ('state','default','rule','delete','probe','activate','remove','fingerprint','add','invite','revoke','update_check','update_install','update_status',
+                                                    'client_add','client_rename','client_pause','client_resume','client_rotate'): return err()
     if q['op'].startswith('update_'):
         allowed={'op','rev','target','token'} if q['op']=='update_install' else {'op','rev'}
         if set(q)!=allowed:return err('Неверный формат обновления.',400)
@@ -150,7 +157,8 @@ def transfer():
     if not authorized():return err('Нужен вход в панель.',401)
     q=request.get_json(silent=True)
     if not isinstance(q,dict) or q.get('op') not in ('export','preview','restore','clients_preview','clients_restore',
-                                                    'settings_preview','settings_plan','settings_restore','settings_reset'):return err()
+                                                    'settings_preview','settings_plan','settings_restore','settings_reset',
+                                                    'addresses','client_delete','client_prepare'):return err()
     password=q.pop('password',None)
     if not isinstance(password,str) or not 15<=len(password)<=192:return err('Укажите пароль администратора.')
     with guard:
@@ -158,6 +166,7 @@ def transfer():
         if db['must_change']:return err()
         try:ph.verify(db['hash'],password)
         except VerifyMismatchError:return err('Неверный пароль администратора.')
+    if q['op'] in ('addresses','client_delete','client_prepare'):return send_control(q)
     if q['op']=='settings_reset':
         if q.get('confirm')!='ОЧИСТИТЬ':return err('Введите ОЧИСТИТЬ для подтверждения.',400)
         return send_control(q)
