@@ -170,6 +170,7 @@ def transfer():
         # Bulk lists exceed the 12 KiB /api/manage limit. This path has the
         # same session, origin and CSRF checks. Never forward arbitrary ops.
         keys={'op','rev','config'}|({'allowDirect'} if q['op']=='domains' else {'host','ref'})
+        if q['op']=='domain_preview' and 'destination' in q:keys.add('destination')
         if set(q)!=keys or (request.content_length or 0)>512000:return err('Проверьте размер списков.',400)
         return send_control(q)
     if not isinstance(q,dict) or q.get('op') not in ('export','preview','restore','clients_preview','clients_restore',

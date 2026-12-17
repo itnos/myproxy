@@ -479,7 +479,7 @@ def merge_selection(selection,st,source,options,links,c):
     if selection.get('domains'):
         check('domainRouting' in source,'В этой копии нет списков доменов.')
         fresh['domainRouting']=dict(source['domainRouting'],enabled=False)
-        routes.append(['Маршрутизация по доменам','Текущие списки и правила','Списки и правила из копии, выключено'])
+        routes.append(['Маршрутизация по доменам и IP','Текущие списки и правила','Списки и правила из копии, выключено'])
     for key in rules:
         code=source['rules'][key]
         check(st['rules'].get(key)!=code,'Этот префикс уже настроен.')

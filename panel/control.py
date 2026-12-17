@@ -194,9 +194,9 @@ def domains(q):
         if q['op']=='domain_preview':
             ref=q.get('ref')
             item=next((v for v in N.read_peers().values() if v[1]==ref),None)
-            require(item and isinstance(q.get('host'),str),'Выберите клиента и укажите домен.')
+            require(item and isinstance(q.get('host'),str),'Выберите клиента и укажите домен или IPv4.')
             code=N.classify(item[0],st)
-            choice,name=N.domain_decision(d,ref,q['host'])
+            choice,name=N.domain_decision(d,ref,q['host'],q.get('destination',''))
             if code not in st['active'] or ref in st.get('paused',[]):return dict(target='block',blocked=True)
             if choice=='client':choice='country:'+code
             return dict(target=choice,name=name)

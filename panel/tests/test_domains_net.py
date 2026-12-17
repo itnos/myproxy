@@ -40,32 +40,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(result)
     def log_message(self,*args):pass
-def udp(port):
+def udp(host,port):
     s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
-    s.bind(('8.8.8.8',port))
+    s.bind((host,port))
     while True:
         d,a=s.recvfrom(2000)
         if port==443:
             with open(sys.argv[4], 'a') as f:print(sys.argv[1],a[0],file=f)
         else:s.sendto(sys.argv[1].encode(),a)
-for port in (53,9889,443):threading.Thread(target=udp,args=(port,),daemon=True).start()
-web=http.server.ThreadingHTTPServer(('8.8.8.8',80),Handler)
-tls=http.server.ThreadingHTTPServer(('8.8.8.8',443),Handler)
+for host in ('8.8.8.8','1.1.1.1'):
+    for port in (53,9889,443):threading.Thread(target=udp,args=(host,port),daemon=True).start()
+web=http.server.ThreadingHTTPServer(('0.0.0.0',80),Handler)
+tls=http.server.ThreadingHTTPServer(('0.0.0.0',443),Handler)
 ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(sys.argv[2],sys.argv[3])
 tls.socket=ctx.wrap_socket(tls.socket,server_side=True)
 threading.Thread(target=tls.serve_forever,daemon=True).start()
 print('ready',flush=True)
 web.serve_forever()"""
-    cmd(*ns,'ip','addr','add','8.8.8.8/32','dev','lo')
+    for host in ('8.8.8.8','1.1.1.1','1.1.1.2','1.0.0.1'):
+        cmd(*ns,'ip','addr','add',host+'/32','dev','lo')
     p=subprocess.Popen(ns+['python3','-u','-c',s,label,crt,key,str(quic_log)],stdout=subprocess.PIPE,text=True)
     children.append(p)
     assert p.stdout.readline().strip()=='ready'
-def test(i,host,want,tls=False):
+def test(i,host,want,tls=False,destination='8.8.8.8'):
     proto,port=('https','443') if tls else ('http','80')
     # Self-signed TLS endpoint exists only in this isolated test namespace.
+    resolve=[] if host[-1].isdigit() else ['--resolve',host+':'+port+':'+destination]
     probe=subprocess.run([*cs,'curl','-q','--noproxy','*','-4kfsS','--max-time','2','--interface','10.8.1.'+str(i),
-               '--resolve',host+':'+port+':8.8.8.8',proto+'://'+host+'/'],text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+               *resolve,proto+'://'+host+'/cdn-cgi/trace'],text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
     result=probe.stdout if not probe.returncode else None
     if want and not result:print(probe.stderr)
     print(proto,i,host,result or 'blocked',flush=True)
@@ -83,13 +86,13 @@ def quic():
         assert quic_log.exists() and set(quic_log.read_text().splitlines())=={'IL 10.221.2.1'}
         print('PASS QUIC Initial, visible name routed to IL',flush=True)
     finally:p.terminate();p.wait()
-def udp(port,want):
-    result=cmd(*cs,'python3','-c',"""import socket
+def udp(port,want,address='8.8.8.8'):
+    result=cmd(*cs,'python3','-c',"""import socket,sys
 s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
-s.bind(('10.8.1.1',0));s.settimeout(1);s.sendto(b'probe',('8.8.8.8',"""+str(port)+"""))
+s.bind(('10.8.1.1',0));s.settimeout(1);s.sendto(b'probe',(sys.argv[1],int(sys.argv[2])))
 try:print(s.recv(100).decode())
-except TimeoutError:print('blocked')""")
-    print('UDP',port,result,flush=True)
+except TimeoutError:print('blocked')""",address,port)
+    print('UDP',address,port,result,flush=True)
     assert result==want
 try:
     tmp=tempfile.TemporaryDirectory()
@@ -150,9 +153,47 @@ try:
     test(1,'unlisted.example',entry)
     test(1,'example.com',il)
     test(1,'gone.example',None)
-    d['default']='client'
+    # Same defaults as a direct route for visible, unmatched names plus
+    # a block on unnamed connections. Only the configured IPs may pass.
+    test(1,'1.1.1.1',None,True)
+    # No IP lists. The single global setting covers all permitted clients.
+    d['unknown']='country:IL'
     N.apply(st)
+    test(1,'1.1.1.1',il,True)
+    test(2,'1.1.1.2',il)
+    test(2,'1.0.0.1',il,True)
+    test(1,'unlisted.example',entry,True)
+    test(2,'example.com',cz,True)
+    test(3,'1.1.1.1',None,True)
+    test(4,'1.1.1.1',None,True)
+    udp(53,'CZ','1.1.1.1');udp(9889,'IL')
+    print('PASS global IP route without IP lists, visible names, blocked clients and DNS')
+    d['unknown']='block'
+    d['lists'][0]['domains'].append('1.1.1.1')
+    d['lists'].append(group('net','1.0.0.0/24',False))
+    d['rules'].append(rule('net','country:IL'))
+    N.apply(st)
+    test(1,'1.1.1.1',il,True)
+    test(2,'1.1.1.1',cz,True)
+    test(1,'1.1.1.2',None,True)
+    test(1,'1.1.1.2',None)
+    test(1,'1.0.0.1',il,True)
+    test(1,'unlisted.example',il,True,'1.1.1.1')
+    test(1,'unlisted.example',entry,True)
+    test(1,'example.com',il,True)
+    test(3,'1.1.1.1',None,True)
+    test(4,'1.1.1.1',None,True)
+    udp(53,'CZ','1.1.1.1');udp(9889,'IL','1.1.1.1')
+    print('PASS literal IPv4, mixed rules, CIDR, no-name guard and DNS exception')
+    d['default']='client'
+    d['unknown']='country:IL'
+    N.apply(st)
+    test(2,'1.1.1.2',il,True)
+    test(2,'1.1.1.1',cz,True)
     cmd('ip','link','del','mpawg2')
+    test(2,'1.1.1.2',None,True)
+    test(1,'1.1.1.1',None,True)
+    test(2,'1.1.1.1',cz,True)
     test(1,'example.com',None);test(2,'example.com',cz);test(1,'local.example',entry)
     N._domain_proc.kill();N._domain_proc.wait()
     test(1,'local.example',None);test(1,'other.example',None)

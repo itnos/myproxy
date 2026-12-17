@@ -257,13 +257,46 @@ def domain_name(value):
     parts=name.split('.')
     domain_check(len(parts)>1 and len(name)<=253 and not parts[-1].isdigit() and
                  all(re.fullmatch('[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',s) for s in parts),
-                 'Проверьте «'+value[:70]+'». Нужен домен без https://, пути, порта или IP.')
+                 'Проверьте «'+value[:70]+'». Введите домен без https://, пути и порта или публичный IPv4.')
     return name
+
+def is_ipv4_item(value):
+    return bool(re.fullmatch(r'[0-9.]+(?:/[0-9]+)?',value))
+
+def public_v4(value,allow_network=False):
+    # Require canonical CIDR. Never silently expand a host into a subnet.
+    address,slash,bits=value.partition('/')
+    domain_check(not slash or allow_network,'Для проверки укажите один адрес из подсети.')
+    domain_check(not slash or re.fullmatch(r'(?:[0-9]|[12][0-9]|3[0-2])',bits),
+                 'Длина префикса IPv4 должна быть числом от 0 до 32.')
+    try:
+        host=ip.IPv4Address(address)
+        net=ip.IPv4Network((host,int(bits) if slash else 32),strict=False)
+    except ValueError:
+        raise DomainError('Проверьте IPv4 «'+value[:70]+'». Пример адреса — 1.1.1.1.') from None
+    domain_check(host==net.network_address,'Укажите один IP без маски или начало подсети — '+str(net)+'.')
+    domain_check(net.network_address.is_global and net.broadcast_address.is_global and
+                 not any(net.overlaps(part) for part in NON_PUBLIC_V4),
+                 'Можно добавлять только публичные адреса и подсети IPv4. Проверьте «'+value[:70]+'».')
+    return str(host) if net.prefixlen==32 else str(net)
+
+def domain_item(raw,subdomains):
+    value=raw.strip()
+    if is_ipv4_item(value):return public_v4(value,True)
+    domain_check(':' not in value or value.count(':')<2,'Списки поддерживают только IPv4. IPv6 между серверами работает как прежде.')
+    if value.startswith('*.'):
+        domain_check(subdomains,'Для *. включите поддомены или укажите точное имя.')
+        value=value[2:]
+    return domain_name(value)
+
+def domain_target(value):
+    return isinstance(value,str) and (value in ('client','direct','block') or
+                                      re.fullmatch('country:[A-Z]{2}',value) is not None)
 
 def domain_settings(d):
     domain_check(isinstance(d,dict) and set(d)=={'enabled','default','unknown','lists','rules'} and
-                 type(d['enabled']) is bool and d['default'] in ('client','direct','block') and
-                 d['unknown'] in ('client','direct','block') and isinstance(d['lists'],list) and
+                 type(d['enabled']) is bool and domain_target(d['default']) and
+                 domain_target(d['unknown']) and isinstance(d['lists'],list) and
                  isinstance(d['rules'],list))
     domain_check(len(d['lists'])<=64 and len(d['rules'])<=256,'Доступно до 64 списков и 256 правил.')
     lists={};names=set();used=set()
@@ -279,20 +312,16 @@ def domain_settings(d):
         values=group['domains']
         if isinstance(values,str):values=[x for x in re.split(r'[\s,;]+',values) if x]
         domain_check(isinstance(values,list) and all(isinstance(x,str) for x in values))
-        items={}
-        for raw in values:
-            if raw.startswith('*.'):
-                domain_check(group['subdomains'],'Для *. включите поддомены или укажите точное имя.')
-                raw=raw[2:]
-            items[domain_name(raw)]=None
-        domain_check(items,'В списке «'+name+'» нет доменов.')
+        # Keep the existing array in the saved settings and encrypted backups.
+        items=dict.fromkeys(domain_item(raw,group['subdomains']) for raw in values)
+        domain_check(items,'В списке «'+name+'» нет доменов или IP.')
         lists[group['id']]=dict(group,name=name,domains=list(items))
-    domain_check(sum(len(g['domains']) for g in lists.values())<=3000,'Во всех списках вместе доступно до 3000 доменов.')
+    domain_check(sum(len(g['domains']) for g in lists.values())<=3000,'Во всех списках вместе доступно до 3000 записей.')
     for rule in d['rules']:
         domain_check(isinstance(rule,dict) and set(rule)=={'list','client','target'} and
                      all(isinstance(v,str) for v in rule.values()) and rule['list'] in lists and
                      (not rule['client'] or re.fullmatch('[a-f0-9]{24}',rule['client'])) and
-                     (rule['target'] in ('client','direct','block') or re.fullmatch('country:[A-Z]{2}',rule['target'])))
+                     domain_target(rule['target']))
         key=(rule['list'],rule['client'])
         domain_check(key not in used,'Для этого клиента и списка уже есть правило. Измените его выход.')
         used.add(key)
@@ -303,17 +332,42 @@ def domain_settings(d):
 def domain_direct(d):
     return 'direct' in (d['default'],d['unknown']) or any(r['target']=='direct' for r in d['rules'])
 
-def domain_decision(d,client,hostname):
-    # The preview and the generated routing table use the same ordered rules.
-    name=domain_name(hostname) if hostname.strip() else ''
+def domain_matchers(d):
+    # Match the real destination address, never resolved DNS lists or a
+    # hostname that merely looks like an IP. A mixed group is a single rule.
+    result={}
+    for group in d['lists']:
+        names=[];networks=[]
+        for value in group['domains']:
+            if is_ipv4_item(value):
+                networks.append(value if '/' in value else value+'/32')
+            else:names.append(value)
+        match={}
+        if names:match['domain_suffix' if group['subdomains'] else 'domain']=names
+        if networks:match['ip_cidr']=networks
+        result[group['id']]=match
+    return result
+
+def domain_decision(d,client,hostname,destination=''):
+    # No external DNS lookup: the browser may be using a different resolver.
+    name=hostname.strip()
+    domain_check(isinstance(destination,str),'Укажите IPv4 назначения.')
+    address=destination.strip()
+    if is_ipv4_item(name):
+        domain_check(not address,'Укажите только один IPv4 назначения.')
+        address,name=name,''
+    if name:name=domain_name(name)
+    addr=ip.IPv4Address(public_v4(address)) if address else None
     groups={g['id']:g for g in d['lists']}
-    if not name:return d['unknown'],None
+    matches=domain_matchers(d)
     for rule in domain_order(d):
-        g=groups[rule['list']]
         if rule['client'] and rule['client']!=client:continue
-        if any(name==v or (g['subdomains'] and name.endswith('.'+v)) for v in g['domains']):
-            return rule['target'],g['name']
-    return d['default'],None
+        m=matches[rule['list']]
+        if ((addr and any(addr in ip.IPv4Network(net) for net in m.get('ip_cidr',()))) or
+            (name and (name in m.get('domain',()) or
+                       any(name==v or name.endswith('.'+v) for v in m.get('domain_suffix',()))))):
+            return rule['target'],groups[rule['list']]['name']
+    return d['default' if name else 'unknown'],None
 
 def domain_order(d):
     return sorted(d['rules'],key=lambda r:not r['client'])
@@ -321,7 +375,7 @@ def domain_order(d):
 def domain_config(st,peers):
     d=domain_settings(st['domainRouting'])
     choices=assignments(st,peers)
-    groups={g['id']:g for g in d['lists']}
+    matches=domain_matchers(d)
     permitted={str(ip.IPv4Address(a)):n for a,n in choices.items() if n is not None}
     exits=set();rules=[]
     reject=dict(action='reject',method='drop')
@@ -347,9 +401,7 @@ def domain_config(st,peers):
     rules.extend([dict(network='tcp',action='sniff',sniffer=['http','tls'],timeout='750ms'),
                   dict(network='udp',port=443,action='sniff',sniffer=['quic'],timeout='750ms')])
     for rule in domain_order(d):
-        group=groups[rule['list']]
-        field='domain_suffix' if group['subdomains'] else 'domain'
-        routes(rule['target'],rule['client'],**{field:group['domains']})
+        routes(rule['target'],rule['client'],**matches[rule['list']])
     routes(d['default'],domain_regex=['.+'])
     routes(d['unknown'])
     rules.append(reject)
@@ -394,6 +446,8 @@ def domain_binary(download=False):
         raise DomainError('Не удалось скачать или проверить sing-box с GitHub. Проверьте доступ с сервера. Настройки не изменены.') from None
 
 PRIVATE_NETS='0.0.0.0/8,10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.168.0.0/16,198.18.0.0/15,224.0.0.0/4,240.0.0.0/4'
+NON_PUBLIC_V4=tuple(map(ip.IPv4Network,PRIVATE_NETS.split(',')+[
+    '192.0.2.0/24','198.51.100.0/24','203.0.113.0/24','192.88.99.0/24']))
 def domain_classifier(permitted):
     if not permitted:return classifier({})
     addresses=', '.join(str(ip.IPv4Address(addr)) for addr in sorted(permitted))

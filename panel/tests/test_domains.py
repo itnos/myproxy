@@ -11,6 +11,54 @@ def reject(fn,*args):
     except (N.DomainError,C.Reject):return
     raise AssertionError('Expected rejection')
 
+def ip_lists(d,one,two,st,peers):
+    common=N.domain_settings(dict(d,default='direct',unknown='country:IL',lists=[],rules=[]))
+    assert N.domain_decision(common,one,'1.1.1.1')==('country:IL',None)
+    assert N.domain_decision(common,two,'')==('country:IL',None)
+    assert N.domain_decision(common,two,'other.org','1.1.1.1')==('direct',None)
+    assert N.domain_decision(dict(common,default='country:CZ'),one,'other.org')==('country:CZ',None)
+    assert N.domain_direct(dict(common,default='client',unknown='direct'))
+    for value in [None,1,{},'country:il','country:IL1','country:', 'all']:
+        reject(N.domain_settings,dict(common,unknown=value))
+        reject(N.domain_settings,dict(common,default=value))
+    missing=dict(st,active={'CZ':1},domainRouting=common)
+    routes=json.loads(N.domain_config(missing,peers)[0])['route']['rules']
+    assert routes[-2]['action']=='reject' and routes[-2]['source_ip_cidr']==['10.8.1.1/32','10.8.1.2/32']
+    mixed=dict(d['lists'][0],domains='Microsoft.com 1.1.1.1,1.1.1.1/32; 1.0.0.0/24')
+    specific=dict(id='ip',name='Explicit IP',domains=['1.0.0.10'],subdomains=False)
+    first=dict(list='ip',client='',target='direct')
+    config=dict(d,default='direct',unknown='block',lists=[mixed,specific,d['lists'][1]],rules=[first,*d['rules']])
+    config=N.domain_settings(config)
+    assert N.domain_settings(config)==config
+    assert config['lists'][0]['domains']==['microsoft.com','1.1.1.1','1.0.0.0/24']
+    for addr in ['1.1.1.1','1.0.0.0','1.0.0.255','1.0.0.10']:
+        assert N.domain_decision(config,one,addr)==('country:IL','Microsoft')
+    assert N.domain_decision(config,two,'1.0.0.10')==('direct','Explicit IP')
+    assert N.domain_decision(config,two,'1.1.1.1')==('client','Microsoft')
+    assert N.domain_decision(config,two,'1.1.1.2')==('block',None)
+    assert N.domain_decision(config,two,'1.0.1.0')==('block',None)
+    assert N.domain_decision(config,one,'other.org')==('direct',None)
+    assert N.domain_decision(config,one,'other.org','1.1.1.1')==('country:IL','Microsoft')
+    assert N.domain_decision(config,one,'a.microsoft.com','1.1.1.2')==('country:IL','Microsoft')
+    reject(N.domain_decision,config,one,'1.1.1.1','1.0.0.10')
+    reject(N.domain_decision,config,one,'1.0.0.0/24')
+    reject(N.domain_decision,config,one,'other.org','127.0.0.1')
+    reject(N.domain_decision,config,one,'other.org',{})
+    for value in ['*.1.1.1.1','1.1.1.1/24','1.2.3.4/33','1.0.0.0/08','1.1.1.1/255.255.255.255',
+                  '123.0.0.256','01.1.1.1','1.1.1','1.1.1.1:443','https://1.1.1.1/x',
+                  'example.com/23','1.1.1.1/','1.1.1.1/-2','1.1.1.1/abc','2001:4860:4860::8888',
+                  '::ffff:1.1.1.1','0.0.0.0/0','127.0.0.1','10.0.0.0/8','169.254.169.254',
+                  '192.168.0.0/24','8.0.0.0/6','100.64.0.1','224.0.0.1','192.0.2.2']:
+        reject(N.domain_settings,dict(config,lists=[dict(mixed,domains=[value]),*config['lists'][1:]]))
+    raw,_,_=N.domain_config(dict(st,domainRouting=config),peers)
+    rules=json.loads(raw)['route']['rules']
+    assert rules[0]['port']==53
+    r=next(r for r in rules if 'ip_cidr' in r)
+    assert r['source_ip_cidr']==['10.8.1.1/32'] and r['outbound']=='exit2'
+    assert r['ip_cidr']==['1.1.1.1/32','1.0.0.0/24'] and r['domain_suffix']==['microsoft.com']
+    assert all('domain' not in r and 'domain_suffix' not in r for r in rules if r.get('ip_cidr')==['1.0.0.10/32'])
+    return dict(config,unknown='country:IL')
+
 def main():
     one,two,blocked='a'*24,'b'*24,'c'*24
     peers={'10.8.1.1':('CZ-Alex',one),'10.8.1.2':('CZ-Test',two),'10.8.1.3':('ZZ-New',blocked)}
@@ -22,6 +70,7 @@ def main():
         rules=[dict(list='a',target='client',client=''),dict(list='a',target='country:IL',client=one),
                dict(list='b',target='direct',client='')])
     d=N.domain_settings(d)
+    mixed=ip_lists(d,one,two,st,peers)
     assert d['lists'][0]['domains']==['microsoft.com','office.com','live.com','xn--e1afmkfd.xn--p1ai']
     assert N.domain_settings(d)==d
     for v in ['microsoft.com','a.b.microsoft.com','LOGIN.OFFICE.COM.','пример.рф','live.com']:
@@ -63,6 +112,10 @@ def main():
             reject(C.run,q)
             p=dict(op='domain_preview',rev=10,config=on,ref=one,host='a.microsoft.com')
             assert C.run(p)==dict(target='country:IL',name='Microsoft')
+            assert C.run(dict(p,config=mixed,host='1.1.1.1'))['target']=='country:IL'
+            assert C.run(dict(p,config=mixed,host='1.1.1.2'))['target']=='country:IL'
+            assert C.run(dict(p,config=dict(mixed,unknown='block'),host='1.1.1.2'))['target']=='block'
+            assert C.run(dict(p,config=mixed,host='other.org',destination='1.0.0.2'))['target']=='country:IL'
             assert C.run(dict(p,ref=blocked))['blocked']
             assert C.run(dict(p,ref=two,host='other.test'))['target']=='country:CZ'
             assert not fetch.called
@@ -95,16 +148,19 @@ def main():
         assert not send.called
         assert request(dict(q,config=big)).status_code==200
         assert request(p).status_code==200
+        assert request(dict(p,destination='1.1.1.1')).status_code==200
+        assert request(dict(q,destination='1.1.1.1')).status_code==400
     import test_settings
     with tempfile.TemporaryDirectory() as root:
         original,events,_,_=test_settings.fixture(Path(root))
-        saved=dict(original,domainRouting=on)
+        saved=dict(original,domainRouting=dict(mixed,enabled=True))
         blob=T.seal(T.serial(saved),phrase:=secrets.token_urlsafe(22))
         def restore(op,**kw):return C.run(dict(op=op,rev=7,archive=blob,phrase=phrase,**kw))
-        assert restore('settings_preview')['domains']==2
+        assert restore('settings_preview')['domains']==3
         sel=dict(servers=[],rules=[],default=False,domains=True)
         review=restore('settings_plan',selection=sel)
         restore('settings_restore',selection=sel,token=review['token'],confirm=True)
-        assert N.settings()['domainRouting']==d and N.settings()['nodes']==original['nodes']
+        assert N.settings()['domainRouting']==mixed and N.settings()['nodes']==original['nodes']
+        print('PASS IPv4, CIDR validation, overlapping personal rules, literal fallback, preview and backup')
         print('PASS bulk domain lists, privacy, rule order, preview, fail closed, rollback, session, independent restore')
 if __name__=='__main__':main()
