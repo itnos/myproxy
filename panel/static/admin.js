@@ -983,7 +983,7 @@
     }else fields.append(bt('Готово',close))
   }
   window.addEventListener('pagehide',()=>fields.replaceChildren())
-  function domainEditor({rulesPage=0,saved=''}={}){
+  function domainEditor({saved=''}={}){
     const d=JSON.parse(JSON.stringify(db.domainRouting||{enabled:false,default:'client',confirmed:'client',unknown:'client',lists:[],rules:[]}))
     const initial=JSON.stringify(d)
     const modes=[['client','Основной маршрут клиента'],['direct','Напрямую с вашего сервера'],['block','Блокировать']]
@@ -1003,9 +1003,6 @@
     const savedConsent=directEnabled()
     let approved=savedConsent
     const expanded=new Set()
-    const pageSize=6
-    const pageOf=index=>Math.max(0,Math.floor(index/pageSize))
-    const ordered=()=>[...d.rules.filter(r=>r.client),...d.rules.filter(r=>!r.client)]
     let position=0
     function rememberHome(){
       const panels=fields.querySelectorAll('details[data-route]')
@@ -1020,7 +1017,7 @@
       rememberHome()
       screen(title,'Маршрутизация по доменам и IP',true)
       say('back','← К спискам и правилам')
-      el('back').onclick=home
+      el('back').onclick=()=>home()
     }
     function editList(g){
       back(g?'Изменить список':'Новый список')
@@ -1196,8 +1193,7 @@
           if(r)d.rules=d.rules.filter(v=>v!==r)
           d.rules.push(...entries)
         }
-        rulesPage=pageOf(ordered().indexOf(original?r:entries[0]))
-        home()
+        home(original?r:entries[0])
       },'mp-mainbtn')
       fields.append(submit)
       function refreshAudience(){
@@ -1371,25 +1367,6 @@
       fields.append(dialog)
       dialog.showModal()
     }
-    function showRulePage(section,items,render){
-      const last=pageOf(items.length-1)
-      const page=rulesPage=Math.min(last,rulesPage)
-      const start=page*pageSize,end=Math.min(start+pageSize,items.length)
-      for(let i=start;i<end;i++)render(items[i],i)
-      if(!last)return
-      const bar=make('div','mp-page')
-      for(const step of [-1,1]){
-        const btn=bt(step<0?'←':'→',()=>{
-          rulesPage+=step;home()
-          fields.querySelector('details[data-route="rules"] summary').focus()
-        },'mp-switch')
-        btn.disabled=step<0?page===0:page===last
-        btn.setAttribute('aria-label',step<0?'Предыдущая страница':'Следующая страница')
-        if(step>0)bar.append(make('span','',(start+1)+'–'+end+' из '+items.length))
-        bar.append(btn)
-      }
-      section.body.append(bar)
-    }
     function displayLists(section){
       const plurals=new Intl.PluralRules('ru')
       const countLabel=(n,one,few,many)=>n+' '+({one,few,many}[plurals.select(n)]||many)
@@ -1416,61 +1393,73 @@
       }
       section.body.append(grid)
     }
-    function displayRules(section){
-      const body=section.body,rows=ordered()
+    function ruleCard(r){
+      const name=group(r.list).name,who=clientLabel(r.client),target=routeLabel(r.target)
+      const client=r.client&&routeClients.find(c=>c.ref===r.client)
+      const available=client&&!client.paused&&active(client.code)
+      const card=bt('',()=>editRule(r),'mp-rule-link')
+      const info=make('span','mp-rule-info')
+      info.append(make('b','mp-rule-name',name))
+      if(r.client){
+        const person=make('span','mp-rule-who',client?client.name:'Нет клиента')
+        if(client){
+          person.append(make('small','mp-rule-ip',client.address))
+          if(!available)person.append(make('small','mp-rule-warning',client.paused?'На паузе':'Заблокирован'))
+        }else person.classList.add('mp-rule-warning')
+        info.append(person)
+      }
+      const label=({client:available?'Основной':'Основной маршрут',direct:'Напрямую',block:'Блокировка'})[r.target]||target
+      const extra=r.target==='direct'?db.endpoint?.ip:r.target==='client'&&available?routeLabel('country:'+client.code):''
+      const caption=make('span','',label)
+      if(extra)caption.append(make('span','mp-rule-detail',extra))
+      const out=make('span','mp-rule-out')
+      const index=targets.findIndex(([t])=>t===r.target)
+      out.dataset.tone=index<0?'muted':index<3?r.target:String((index-3)%5)
+      out.append(exitIcon(r.target),caption)
+      const destination=target+(extra?' · '+extra:'')
+      card.title=name+' · '+who+' → '+destination
+      card.setAttribute('aria-label','Изменить правило '+name+' · '+who+' · '+destination)
+      card.append(info,out)
+      return card
+    }
+    function displayRules(section,edited){
+      let selected
+      const body=section.body
       if(!d.lists.length){
         body.append(bt('Создать первый список',()=>{editList();expanded.add('lists')},'mp-switch'))
         return
       }
       const add=bt('+ Правило',()=>editRule())
-      if(!rows.length){
+      if(!d.rules.length){
         const bar=make('div','mp-route-tools')
         bar.append(make('b','','Пока нет правил'),add)
         body.append(bar)
         return
       }
-      let table,personal
-      showRulePage(section,rows,r=>{
-        if(personal!==!!r.client){
-          personal=!!r.client
-          const title=personal?'Персональные правила':'Общие правила'
-          const block=make('section','mp-rule-set')
-          block.setAttribute('aria-label',title)
-          const bar=make('div','mp-route-tools')
-          bar.append(make('h3','',title))
-          if(!table)bar.append(add)
-          block.append(bar)
-          if(personal)block.classList.add('mp-personal')
-          else if(rows[0].client)block.append(txt('Действуют, если персональное правило не подошло.'))
-          table=make('div','mp-rules')
-          const head=make('div','mp-rule-line mp-rule-head')
-          for(const text of ['Список','Для кого','Выход'])head.append(make('span','',text))
-          table.append(head);block.append(table);body.append(block)
+      // Отображаем обе группы в порядке проверки, сохраняя порядок внутри каждой.
+      for(const personal of [true,false]){
+        const rules=d.rules.filter(r=>!!r.client===personal)
+        if(!rules.length)continue
+        const title=personal?'Персональные правила':'Общие правила'
+        const block=make('section',personal?'mp-rule-set mp-personal':'mp-rule-set mp-shared')
+        block.setAttribute('aria-label',title)
+        const bar=make('div','mp-route-tools')
+        const heading=make('h3','',title)
+        if(!personal)heading.append(make('small','','Для всех клиентов'))
+        bar.append(heading)
+        if(!body.childElementCount)bar.append(add)
+        const grid=make('div','mp-rules')
+        for(const rule of rules){
+          const card=ruleCard(rule)
+          if(rule===edited)selected=card
+          grid.append(card)
         }
-        const name=group(r.list).name,who=clientLabel(r.client),target=routeLabel(r.target)
-        const client=r.client&&routeClients.find(c=>c.ref===r.client)
-        const person=make('span','mp-rule-who',client?client.name:who)
-        if(client)person.append(make('small','',client.address+(client.paused||!active(client.code)?' · заблокирован':'')))
-        const out=make('span','mp-rule-out',({client:'Основной маршрут',direct:'Напрямую',block:'Блокировка'})[r.target]||target)
-        const index=targets.findIndex(([t])=>t===r.target)
-        out.dataset.tone=index<0?'muted':index<3?r.target:String((index-3)%5)
-        if(r.target==='client'&&client&&!client.paused&&active(client.code)){
-          out.append(make('small','',routeLabel('country:'+client.code)))
-        }else if(r.target==='direct'&&db.endpoint?.ip){
-          out.append(make('small','',db.endpoint.ip))
-        }else if(r.target.startsWith('country:')&&active(r.target.slice(8))){
-          const code=r.target.slice(8)
-          out.textContent=country(code)
-          out.append(make('span','mp-rule-server',active(code).name))
-        }
-        out.prepend(exitIcon(r.target))
-        const line=bt('',()=>editRule(r),'mp-rule-line mp-rule-link')
-        line.setAttribute('aria-label','Изменить правило '+name+' · '+who+' · '+target)
-        line.append(make('span','mp-rule-name',name),person,out)
-        table.append(line)
-      })
+        block.append(bar,grid)
+        body.append(block)
+      }
+      return selected
     }
-    function home(){
+    function home(edited){
       // The previous editor is still on screen after saving. Capture its open
       // sections and scroll position before drawing the server's fresh state.
       rememberHome()
@@ -1500,7 +1489,7 @@
         return {wrap,body,caption}
       }
       displayLists(section('lists','Списки',d.lists.length))
-      displayRules(section('rules','Правила маршрутизации',d.rules.length))
+      const selected=displayRules(section('rules','Правила маршрутизации',d.rules.length),edited)
       const fallback=section('fallback','Если правило не подошло')
       const visible=make('div','mp-route-branch')
       const unnamed=make('div','mp-route-branch')
@@ -1550,7 +1539,7 @@
             if(actions.firstChild!==save)actions.firstChild.hidden=true
             return
           }
-          domainEditor({rulesPage,saved:message})
+          domainEditor({saved:message})
         }
         await reloadEditor()
       },'Проверяю и сохраняю настройки. При первом включении загрузка с GitHub может занять до трёх минут…'),'mp-mainbtn')
@@ -1576,6 +1565,7 @@
       enable.onchange=refresh
       refresh()
       window.scrollTo(0,position)
+      selected?.scrollIntoView({block:'nearest'})
     }
     home()
   }
