@@ -54,13 +54,14 @@ def overview(data):
     result={'Выход без префикса':label(st['default']),
             'Префиксы':{p+'-':label(code) for p,code in st['rules'].items()},
             'Доступ SSH':{st['nodes'][k]['name']:'ssh → '+k+' → secret' for k in data.get('ssh',{})}}
-    if data.get('xray'):result['Подписки Xray']=[v['name'] for v in data['xray'].values()]
+    if 'domainRouting' not in st and not data.get('xray'):return result
+    clients={N._ref(v['clientId']):v['userData'].get('clientName') for v in json.loads(data['amnezia'][FILES[1]])
+             if isinstance(v['clientId'],str)}
+    clients.update({k:v['name']+' · без привязки' for k,v in data.get('xray',{}).items() if 'client' not in v})
+    if data.get('xray'):result['Подписки Xray']=[{'Подписка':v['name'],'Клиент':clients.get(v.get('client'),'Не привязан')} for v in data['xray'].values()]
     if 'domainRouting' not in st:return result
     d=N.separate_routes(st['domainRouting'])
     names={g['id']:g['name'] for g in d['lists']}
-    clients={N._ref(v['clientId']):v['userData'].get('clientName') for v in json.loads(data['amnezia'][FILES[1]])
-             if isinstance(v['clientId'],str)}
-    clients.update({k:v['name']+' · Xray' for k,v in data.get('xray',{}).items()})
     def exit_name(t):
         if t.startswith('country:'):return label(t[8:])
         return {'client':'Шлюз клиента','block':'Блокировка','direct':'Напрямую','paused':'Приостановлено'}[t]
@@ -176,14 +177,16 @@ def valid_xray(rows):
     names=set();tokens=set();ids=set()
     for ref,v in rows.items():
         check(isinstance(ref,str) and re.fullmatch('[a-f0-9]{24}',ref) and isinstance(v,dict) and
-              set(v)=={'name','paused','token','uuid','url'} and type(v['paused']) is bool and
+              set(v)-{'client'}=={'name','paused','token','uuid','url'} and type(v['paused']) is bool and
+              ('client' not in v or (valid_ref(v['client']) and v['client'] not in rows)) and
               isinstance(v['name'],str) and 1<=len(v['name'])<=64 and v['name'].isprintable() and
               v['name']==v['name'].strip() and isinstance(v['token'],str) and re.fullmatch('[a-f0-9]{64}',v['token'])
               and isinstance(v['uuid'],str) and re.fullmatch('[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}',v['uuid']),msg)
         I.xray_url(v['url'])
-        check(v['name'].casefold() not in names,'Укажите другое имя. Этот клиент Xray уже есть.')
+        label=(v.get('client'),v['name'].casefold())
+        check(label not in names,'У этого клиента уже есть подписка с таким названием.')
         check(v['token'] not in tokens and v['uuid'] not in ids,msg)
-        names.add(v['name'].casefold());tokens.add(v['token']);ids.add(v['uuid'])
+        names.add(label);tokens.add(v['token']);ids.add(v['uuid'])
     return rows
 
 def xray_box(create=False):
@@ -1013,7 +1016,13 @@ def edit_profile(st,current,items,head,ref,new_name,replacement=None):
         fresh=with_entry(fresh,ref,None)
         peers=[v for k,v in items.items() if k!=ref]
         if replacement:
-            fresh=with_entry(fresh,N._ref(replacement['key']),replacement['entry'])
+            new_ref=N._ref(replacement['key'])
+            fresh=with_entry(fresh,new_ref,replacement['entry'])
+            links=open_xray(st)
+            if any(v.get('client')==ref for v in links.values()):
+                for v in links.values():
+                    if v.get('client')==ref:v['client']=new_ref
+                save_xray(fresh,links)
             peers.append(replacement)
             for row in rows:
                 if row['clientId']==key:row['clientId']=replacement['key']

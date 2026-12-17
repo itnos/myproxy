@@ -864,23 +864,40 @@ def xray_guard(bindings):
                      check+'oifname != "'+dev+'" counter drop'])
     return '\n'.join(head+[' }','}',''])
 
-def xray_config(st,rows):
-    # Use the same compiler as Amnezia. Placeholder /32s exist only inside
-    # the compiler. No client-supplied address participates in authorization.
-    allowed={k:v for k,v in rows.items() if not v['paused'] and classify(v['name'],st) in st['active']}
+def xray_access(st,rows,peers):
+    # A link authenticates a transport. Only its existing Amnezia peer
+    # determines policy. Never look up a client by label, prefix or address.
+    clients={ref:name for name,ref in peers.values()}
+    result={}
+    for ref,link in rows.items():
+        owner=link.get('client')
+        if not owner or owner not in clients or link['paused'] or owner in st.get('paused',()):continue
+        name=clients[owner]
+        if classify(name,st) in st['active']:result[ref]=(name,owner)
+    return result
+
+def xray_config(st,rows,clients=None):
+    if not rows:return None,{}
+    allowed=xray_access(st,rows,read_peers() if clients is None else clients)
     if not allowed:return None,{}
-    peers={'10.255.255.'+str(i):(row['name'],k) for i,(k,row) in enumerate(sorted(allowed.items()),1)}
+    # Each VLESS credential keeps a distinct authentication tag. Compile
+    # once per owner and expand to the owner's enabled links at the end.
+    owners={}
+    for ref,(name,owner) in sorted(allowed.items()):owners.setdefault(owner,[]).append(ref)
+    peers={'10.255.255.'+str(i):allowed[links[0]] for i,links in enumerate(owners.values(),1)}
+    def tags(addresses):
+        return sorted(tag for addr in addresses for tag in owners[peers[addr][1]])
     enabled=domain_enabled(st)
     config=st if enabled else dict(st,domainRouting=dict(enabled=True,default='client',unknown='client',lists=[],rules=[]))
     raw,permitted,_=domain_config(config,peers)
-    users=[dict(name=k,uuid=v['uuid']) for k,v in sorted(allowed.items())]
+    users=[dict(name=k,uuid=rows[k]['uuid']) for k in sorted(allowed)]
     model=json.loads(raw)
     model['inbounds']=[dict(type='vless',tag='xray',listen='127.0.0.1',listen_port=XRAY_PORT,users=users,
                             transport=dict(type='ws',path='/xray/v1/connect'))]
     bindings={}
     dns=[];resolve=[]
     for n in sorted(set(permitted.values())):
-        who=sorted(peers[a][1] for a,node in permitted.items() if node==n)
+        who=tags(a for a,node in permitted.items() if node==n)
         tag='resolver'+str(n)
         dns.append(dict(type='udp',tag=tag,server='1.1.1.1',detour='exit'+str(n)))
         resolve.append(dict(auth_user=who,action='resolve',strategy='ipv4_only',server=tag,disable_cache=True))
@@ -898,7 +915,7 @@ def xray_config(st,rows):
            dict(ip_cidr=[str(x) for x in NON_PUBLIC_V4],action='reject',method='drop')]
     for r in model['route']['rules']:
         if 'source_ip_cidr' in r:
-            r['auth_user']=sorted(peers[a.split('/')[0]][1] for a in r.pop('source_ip_cidr'))
+            r['auth_user']=tags(a.split('/')[0] for a in r.pop('source_ip_cidr'))
         if not enabled and r['action']=='sniff':continue
         rules.append(r)
     model['route']['rules']=rules
@@ -931,14 +948,14 @@ def check_xray_port():
     except OSError:
         raise DomainError('Локальный порт 18789 занят. Проверьте, какая программа его использует.') from None
 
-def sync_xray(st):
+def sync_xray(st,peers=None):
     global _xray_proc,_xray_key,_xray_idle
     if not st.get('xray') and _xray_proc is None:
         _xray_idle=False
         return
     import socket,tempfile,transfer
     try:
-        raw,bindings=xray_config(st,transfer.open_xray(st))
+        raw,bindings=xray_config(st,transfer.open_xray(st),peers)
         if raw is None:
             stop_xray()
             _xray_idle=bool(st.get('xray'))
@@ -996,7 +1013,7 @@ def apply(st,force=False):
             remove_direct(ns)
             domain_policy(ns,True)
         nft(data,ns)
-    sync_xray(st)
+    sync_xray(st,peers)
     return peers
 def tunnel_probe(n,want):
     ns=[] if n==0 else namespace()[1]

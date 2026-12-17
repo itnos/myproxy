@@ -161,14 +161,15 @@ def probe(n,st):
 
 def xray_public(st):
     rows=T.open_xray(st)
-    return [dict(ref=k,name=v['name'],code=N.classify(v['name'],st),paused=v['paused'],address='Xray')
+    return [dict(ref=k,name=v['name'],client=v.get('client'),paused=v['paused'])
             for k,v in sorted(rows.items(),key=lambda pair:pair[1]['name'].casefold())]
 
 def xray_host():
     return I.site_name() or P.gateway()
 
-def xray_source(record):
-    return dict(host=xray_host(),address=P.gateway(),uuid=record['uuid'],url=record['url'],name=record['name'])
+def xray_source(record,name):
+    return dict(host=xray_host(),address=P.gateway(),uuid=record['uuid'],url=record['url'],
+                name=name+' · '+record['name'])
 
 def xray_sub(token):
     import hmac
@@ -176,8 +177,10 @@ def xray_sub(token):
     with lock:
         st=N.settings()
         for ref,row in T.open_xray(st).items():
-            if hmac.compare_digest(row['token'],token) and not row['paused']:
-                return xray_source(row)
+            if hmac.compare_digest(row['token'],token):
+                active=N.xray_access(st,{ref:row},N.read_peers())
+                if ref in active:return xray_source(row,active[ref][0])
+                break
     raise Reject('Нет доступа.')
 
 def xray_manage(q):
@@ -188,32 +191,58 @@ def xray_manage(q):
         require(q.get('rev')==st['rev'],'Настройки изменились. Обновите данные.')
         rows=T.open_xray(st)
         ref=q.get('ref','')
-        if op=='xray_save' and ref=='':
+        create=op=='xray_save' and ref==''
+        rotate=op=='xray_rotate'
+        if create:
             require(len(rows)<128,'Можно сохранить до 128 подписок Xray.')
             ref=secrets.token_hex(12)
             rows[ref]=dict(paused=False)
         require(isinstance(ref,str) and ref in rows,'Подписка Xray не найдена.')
         record=rows[ref]
-        if op=='xray_test':return xray_source(record)
+        if op=='xray_original':
+            require(set(q)=={'op','ref','rev'},'Неверный запрос ссылки.')
+            return dict(url=record['url'])
+        owner=record.get('client')
+        if op in ('xray_save','xray_test','xray_link'):
+            clients={key:name for name,key in N.read_peers().values()}
+            if op=='xray_test':
+                require(owner in clients,'Сначала привяжите подписку к клиенту.')
+                return xray_source(record,clients[owner])
+            if op=='xray_link':
+                require(owner in clients,'Сначала привяжите подписку к клиенту.')
+                return dict(link='https://'+xray_host()+'/xray/'+record['token']+'/sub')
         if op=='xray_save':
-            require(isinstance(q.get('name'),str),'Укажите имя клиента.')
-            record['name']=q['name'].strip()
+            client=q.get('client')
+            require(T.valid_ref(client) and client in clients and client not in rows,
+                    'Выберите существующего клиента. Если его нет в списке, обновите данные.')
+            if not create and owner!=client:
+                require(q.get('confirmBinding') is True,'Подтвердите привязку подписки к выбранному клиенту.')
+                # Preserve a 1.5.0 link on its first explicit binding. Never
+                # grant the previous owner's credentials another user's access.
+                rotate=owner is not None
+            record['client']=client
+            label=q.get('name','')
+            require(isinstance(label,str),'Проверьте название подписки.')
+            if not label.strip():
+                used={v.get('name') for k,v in rows.items() if k!=ref and v.get('client')==client}
+                label=next('Подписка '+str(i) for i in range(1,130) if 'Подписка '+str(i) not in used)
+            record['name']=label.strip()
             url=q.get('url','')
             require(isinstance(url,str),'Проверьте ссылку.')
             record['url']=url.strip() or record.get('url','')
             I.xray_url(record['url'])
         elif op=='xray_remove':
             del rows[ref]
-            if 'domainRouting' in st:
-                d=st['domainRouting']
-                d['rules']=[r for r in d['rules'] if r['client']!=ref]
         elif op in ('xray_pause','xray_resume'):
             record['paused']=op=='xray_pause'
-        else:require(op in ('xray_link','xray_rotate'),'Неизвестная операция.')
-        if op=='xray_rotate' or 'token' not in record:
+        else:require(rotate,'Неизвестная операция.')
+        if not create and owner is None and op in ('xray_save','xray_remove') and 'domainRouting' in st:
+            # Retire only the old standalone identity. Client rules are never
+            # copied, overwritten or removed when a subscription changes.
+            d=st['domainRouting']
+            d['rules']=[r for r in d['rules'] if r['client']!=ref]
+        if create or rotate:
             record.update(token=secrets.token_hex(32),uuid=str(uuid.uuid4()))
-        if op=='xray_link':
-            return dict(link='https://'+xray_host()+'/xray/'+record['token']+'/sub')
         T.save_xray(st,rows)
     if rows and op not in ('xray_pause','xray_remove'):
         N.domain_binary(download=True)
@@ -222,8 +251,11 @@ def xray_manage(q):
     with lock:
         old=N.settings()
         require(old['rev']==st['rev'] and not T.journal().exists(),'Обновите данные и повторите.')
+        peers=N.read_peers()
+        if op=='xray_save':
+            require((clients[client],client) in peers.values(),'Клиент изменился в Amnezia. Обновите данные.')
         try:
-            N.sync_xray(st)
+            N.sync_xray(st,peers)
             st['rev']+=1
             N.save(st)
         except Exception:
@@ -231,7 +263,12 @@ def xray_manage(q):
             try:N.sync_xray(old)
             except Exception:pass
             raise Reject('Не удалось применить настройки Xray. Проверьте sing-box, сетевые интерфейсы и локальный порт 18789.') from None
-        return dict(ref=ref)
+        return dict(ref=ref,rotated=rotate)
+
+def client_policy(d,links):
+    # Old standalone links are never candidates for personal rules.
+    config=N.separate_routes(d)
+    return dict(config,rules=[r for r in config['rules'] if r['client'] not in links])
 
 
 def public(st):
@@ -245,7 +282,7 @@ def public(st):
         out['xrayReady']=False
     out.pop('paused',None)
     out.pop('clientEntries',None)
-    if 'domainRouting' in out:out['domainRouting']=N.separate_routes(out['domainRouting'])
+    if 'domainRouting' in out:out['domainRouting']=client_policy(out['domainRouting'],{x['ref'] for x in out['xray']})
     try:out['endpoint']=I.endpoint(st)
     except (I.Stop,OSError,ValueError):out['endpoint']=None
     out['pending']=P.view()
@@ -337,14 +374,12 @@ def domains(q):
         st=N.settings()
         require(q.get('rev')==st['rev'],'Настройки изменились. Обновите страницу.')
         d=N.domain_settings(q.get('config'))
+        links=T.open_xray(st)
+        require(not any(r['client'] in links for r in d['rules']),
+                'Выберите клиента Amnezia. Его правила действуют и для Xray.')
         if q['op']=='domain_preview':
             ref=q.get('ref')
             item=next((v for v in N.read_peers().values() if v[1]==ref),None)
-            if not item:
-                row=T.open_xray(st).get(ref)
-                if row:
-                    if row['paused']:return dict(target='block',blocked=True)
-                    item=(row['name'],ref)
             require(item and isinstance(q.get('host'),str),'Выберите клиента и укажите домен или IPv4.')
             code=N.classify(item[0],st)
             if code not in st['active'] or ref in st.get('paused',[]):return dict(target='block',blocked=True)
@@ -360,11 +395,18 @@ def domains(q):
             result=preview(d)
             if not N.domain_enabled(st):
                 result['saved']=dict(target=resolve('client'),off=True)
-            elif N.separate_routes(d)!=N.separate_routes(st['domainRouting']):
+            elif N.separate_routes(d)!=client_policy(st['domainRouting'],links):
                 result['saved']=preview(st['domainRouting'])
             return result
         if d['enabled'] and N.domain_direct(d):
             require(q.get('allowDirect') is True,'Подтвердите прямой выход с вашего сервера.')
+        if links:
+            # Keep any dormant v1.5.0 entries until the link is bound or removed.
+            old=st.get('domainRouting',{}).get('rules',[])
+            ids={item['id'] for item in d['lists']}
+            dormant=[r for r in old if r['client'] in links and r['list'] in ids and
+                     'client' not in links[r['client']]]
+            if dormant:d=N.domain_settings(dict(d,rules=d['rules']+dormant))
         st['domainRouting']=d
         if d['enabled']:N.domain_config(st,N.read_peers())
     # Keep the monitoring loop running during the optional download.
@@ -393,7 +435,7 @@ def run(q):
     if op=='update_status':return dict(version=U.current(),update=U.status())
     require(not T.journal().exists(),'Служба завершает изменение настроек. Обновите данные чуть позже.')
     if op=='xray_sub':return xray_sub(q.get('token'))
-    if op in ('xray_save','xray_remove','xray_link','xray_pause','xray_resume','xray_test','xray_rotate','add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','update_check','update_install','addresses','domains','domain_preview','settings_restore','restore'):
+    if op in ('xray_save','xray_remove','xray_link','xray_original','xray_pause','xray_resume','xray_test','xray_rotate','add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','update_check','update_install','addresses','domains','domain_preview','settings_restore','restore'):
         if not busy.acquire(False): raise Reject('Уже выполняется другая операция. Повторите чуть позже.')
         try:
             require(not U.running(),'Идёт обновление панели. Дождитесь завершения.')
@@ -580,7 +622,7 @@ def monitor():
                     contents=N.host_block(paths,port)
                     if put(ROOT/'fresh.nft',contents) or not cmd('nft','list','table','inet','mp_fresh',soft=True): N.nft(contents)
                 peers=N.read_peers()
-                value=(pid,st['rev'],N.assignments(st,peers),peers if N.domain_enabled(st) else None)
+                value=(pid,st['rev'],N.assignments(st,peers),peers if N.domain_enabled(st) or st.get('xray') else None)
                 if N.domain_enabled(st) and not N.domain_ready(ns):stamp=None
                 if st.get('xray') and not N.xray_ready(st):stamp=None
                 if stamp!=value or not cmd(*ns,'nft','list','table','inet','mp_select',soft=True) or ticks%24==0:
@@ -589,6 +631,8 @@ def monitor():
                 (ROOT/'sync').touch()
                 ticks+=1
         except Exception:
+            # A missing Amnezia table cannot establish current Xray authorization.
+            with lock:N.stop_xray()
             if stamp is not None or ticks==0: print('Waiting for Amnezia ingress or route guard',flush=True)
             ticks=1; stamp=None
         time.sleep(5)
