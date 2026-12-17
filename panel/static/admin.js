@@ -983,10 +983,10 @@
     }else fields.append(bt('Готово',close))
   }
   window.addEventListener('pagehide',()=>fields.replaceChildren())
-  function domainEditor(){
+  function domainEditor({pageState,saved=''}={}){
     const d=JSON.parse(JSON.stringify(db.domainRouting||{enabled:false,default:'client',confirmed:'client',unknown:'client',lists:[],rules:[]}))
     const initial=JSON.stringify(d)
-    const modes=[['client','Обычный шлюз клиента'],['direct','Напрямую с вашего сервера'],['block','Блокировать']]
+    const modes=[['client','Основной маршрут клиента'],['direct','Напрямую с вашего сервера'],['block','Блокировать']]
     const targets=[...modes,...locations().map(([code,name])=>['country:'+code,name])]
     const routeClients=db.clients
     const clients=routeClients.map(c=>[c.ref,c.name+' · '+c.address+(c.paused||!active(c.code)?' · заблокирован':'')])
@@ -1003,7 +1003,7 @@
     const savedConsent=directEnabled()
     let approved=savedConsent
     const expanded=new Set()
-    const pageSize=6,pages={lists:0,rules:0}
+    const pageSize=6,pages=pageState||{lists:0,rules:0}
     const pageOf=index=>Math.max(0,Math.floor(index/pageSize))
     const ordered=()=>[...d.rules.filter(r=>r.client),...d.rules.filter(r=>!r.client)]
     let position=0
@@ -1060,26 +1060,104 @@
       if(g&&!used)fields.append(bt('Удалить список',()=>{d.lists=d.lists.filter(x=>x!==g);home()},'mp-danger'))
       if(used)detail('Для удаления списка сначала удалите или переназначьте связанные правила.')
     }
+    function exitIcon(t){
+      const id={client:'user',direct:'server',block:'lock',paused:'lock'}[t]||'globe'
+      const svg=document.createElementNS('http://www.w3.org/2000/svg','svg')
+      const use=document.createElementNS(svg.namespaceURI,'use')
+      svg.setAttribute('class','mp-ic')
+      svg.setAttribute('aria-hidden','true')
+      use.setAttribute('href','#mpl-'+id)
+      svg.append(use)
+      return svg
+    }
+    function exitPicker(selected){
+      const box=make('fieldset','mp-rule-picker')
+      box.append(make('legend','','Выход'))
+      const choices=make('div','mp-rule-options')
+      const details={
+        client:'У каждого клиента свой шлюз',
+        direct:db.endpoint?.ip?'Сайт увидит IP '+db.endpoint.ip:'Сайт увидит IP вашего сервера',
+        block:'Закрыть доступ к адресам из списка',
+        paused:'Выберите выход, чтобы включить правило'
+      }
+      for(const [t,name] of outputsFor(selected)){
+        const item=make('label','mp-rule-option')
+        const radio=make('input')
+        radio.type='radio';radio.name='rule-exit';radio.value=t;radio.checked=t===selected
+        const node=t.startsWith('country:')&&active(t.slice(8))
+        item.dataset.kind=node?'country':t
+        const text=make('span','',name)
+        if(details[t]||node?.ip)text.append(make('small','',details[t]||node.ip))
+        item.append(exitIcon(t),text,radio)
+        choices.append(item)
+      }
+      box.append(choices);fields.append(box)
+      return ()=>box.querySelector('input:checked').value
+    }
     function editRule(r){
       back(r?'Изменить правило':'Новое правило')
-      const list=select('Список доменов и IP',d.lists.map(v=>[v.id,v.name]),r?.list)
-      const who=[['','Все клиенты'],...clients]
-      if(r?.client&&!clients.some(([v])=>v===r.client))who.push([r.client,clientLabel(r.client)])
-      const client=select('Для кого',[['-','Выберите клиента'],...who],r?.client??'')
-      const empty=client.options[0]
-      empty.disabled=true
+      const list=select('Список доменов и IP',[])
+      const assigned=new Set(d.rules.map(v=>v.list))
+      const shared=new Set(d.rules.filter(v=>!v.client).map(v=>v.list))
+      const groups=['Без правил','Только персональные правила','Есть правило для всех'].map(name=>{
+        const g=make('optgroup');g.label=name
+        return g
+      })
+      for(const g of d.lists){
+        const index=shared.has(g.id)?2:assigned.has(g.id)?1:0
+        groups[index].append(new Option(g.name,g.id))
+      }
+      for(const g of groups)if(g.children.length)list.append(g)
+      if(r)list.value=r.list
+      const audience=make('fieldset','mp-rule-picker')
+      const tabs=make('div','mp-rule-tabs')
+      let personal=!!r?.client
+      const all=bt('Все клиенты',()=>{personal=false;refreshAudience()})
+      const some=bt('Выбрать клиентов',()=>{personal=true;refreshAudience()})
+      tabs.append(all,some)
+      const picker=make('div','mp-recipients')
+      const search=make('input')
+      search.type='search';search.placeholder='Поиск по имени или IP'
+      search.setAttribute('aria-label',search.placeholder)
+      const counter=make('span')
+      counter.setAttribute('aria-live','polite')
+      const head=row(counter,make('span','','Основной маршрут'))
+      const rows=make('div','mp-recipient-list')
+      const none=txt('Клиентов не найдено')
+      const people=[...routeClients]
+      if(r?.client&&!people.some(c=>c.ref===r.client))people.push({ref:r.client,name:clientLabel(r.client)})
+      for(const c of people){
+        const label=make('label','mp-recipient')
+        const box=make('input')
+        box.type='checkbox';box.value=c.ref;box.checked=r?.client===c.ref
+        const who=make('span','',c.name)
+        if(c.address)who.append(make('small','',c.address))
+        const node=c.code&&!c.paused&&active(c.code)
+        const via=make('span','mp-recipient-via',node?target(c.code):c.address?'Заблокирован':'—')
+        if(node?.ip)via.append(make('small','',node.ip))
+        const taken=make('span','mp-taken','Уже есть правило')
+        label.append(box,who,via,taken)
+        rows.append(label)
+      }
+      search.hidden=people.length<=5
+      search.oninput=()=>{
+        const term=search.value.trim().toLowerCase()
+        let count=0
+        for(const [i,c] of people.entries()){
+          const show=(c.name+' '+(c.address||'')).toLowerCase().includes(term)
+          rows.children[i].hidden=!show
+          if(show)count++
+        }
+        none.hidden=!!count
+      }
+      search.oninput()
+      picker.append(search,head,rows,none)
       const scope=txt('')
       scope.setAttribute('aria-live','polite')
-      fields.append(scope)
-      const available=outputsFor(r?.target)
-      const dest=select('Выход',available,r?.target)
-      const hint=txt('')
-      fields.append(hint)
-      dest.onchange=()=>{
-        hint.textContent=dest.value==='paused'?'Раньше это правило было приостановлено. Чтобы включить его, выберите выход.':
-          dest.value==='client'?'Останется выход, назначенный по имени клиента.':dest.value==='direct'?'Сайт увидит IP вашего входного сервера. На пути от него до сайта может быть видно имя домена.':dest.value==='block'?'Соединения с адресами из списка будут заблокированы.':'Используется основной сервер выбранной страны. При обрыве соединение блокируется.'
-      }
-      dest.onchange()
+      audience.append(make('legend','','Для кого'),tabs,picker,scope)
+      fields.append(audience)
+      const destination=exitPicker(r?.target||'client')
+
       // Only rules with the same recipient can compete within one group.
       // Changing a rule's position must never promote it above a personal rule.
       const peers=r?d.rules.filter(v=>v.client===r.client):[]
@@ -1095,47 +1173,68 @@
         orderSelect.selectedIndex=peers.indexOf(r)
         label.append(orderSelect);overlap.append(label);fields.append(overlap)
       }
+      const chosen=()=>personal?[...rows.querySelectorAll('input:checked:enabled')].map(box=>box.value):['']
+      const used=()=>new Map(d.rules.filter(v=>v!==r&&v.list===list.value).map(v=>[v.client,v.target]))
+      const room=256-d.rules.length+(r?1:0)
       const submit=bt(r?'Готово':'Добавить правило',()=>{
-        if(client.selectedIndex<1||client.selectedOptions[0].disabled)return
-        const entry={list:list.value,client:client.value,target:dest.value}
-        if(d.rules.some(v=>v!==r&&v.list===entry.list&&v.client===entry.client))return notice('error','Такое правило уже есть. Измените его выход.')
-        if(r&&entry.client===r.client&&peers.length>1&&orderSelect.selectedIndex!==peers.indexOf(r)){
+        const refs=chosen(),busy=used()
+        if(!refs.length||refs.length>room||refs.some(ref=>busy.has(ref)))return
+        const target=destination()
+        const entries=refs.map(client=>({list:list.value,client,target}))
+        // Keep the original recipient's place when adding more people while editing.
+        const original=entries.find(v=>v.client===r?.client)
+        if(original&&peers.length>1&&orderSelect.selectedIndex!==peers.indexOf(r)){
           peers.splice(peers.indexOf(r),1)
           peers.splice(orderSelect.selectedIndex,0,r)
           let i=0
           d.rules=d.rules.map(v=>v.client===r.client?peers[i++]:v)
         }
-        if(r)Object.assign(r,entry)
-        else d.rules.push(entry)
-        pages.rules=pageOf(ordered().indexOf(r||entry))
+        if(r&&original){
+          Object.assign(r,original)
+          d.rules.push(...entries.filter(v=>v!==original))
+        }else{
+          if(r)d.rules=d.rules.filter(v=>v!==r)
+          d.rules.push(...entries)
+        }
+        pages.rules=pageOf(ordered().indexOf(original?r:entries[0]))
         home()
       },'mp-mainbtn')
       fields.append(submit)
-      function choicesForList(){
-        const used=new Map(d.rules.filter(v=>v!==r&&v.list===list.value).map(v=>[v.client,v.target]))
-        const current=client.value
-        let free=0
-        who.forEach(([ref,label],i)=>{
-          const option=client.options[i+1]
-          option.disabled=used.has(ref)
-          option.textContent=label+(option.disabled?' · уже есть правило':'')
-          if(!option.disabled)free++
-        })
-        // Never substitute another client when the previous choice is taken.
-        client.value=used.has(current)?'-':current
-        empty.textContent=free?'Выберите клиента':'Все варианты заняты'
-        client.disabled=!free
-        submit.disabled=dest.disabled=hint.hidden=client.selectedIndex<1
-        overlap.hidden=client.value!==r?.client
-        scope.textContent=!free?'Для всех вариантов уже есть правила. Вернитесь к таблице и нажмите нужную строку, чтобы изменить выход.':
-          used.has('')?'Общее правило уже есть — «'+routeLabel(used.get(''))+'». '+(client.value==='-'?'Выберите клиента для персонального правила.':'Для этого клиента сработает персональное правило.'):
-          client.value===''&&used.size?'У клиентов с личным правилом сохранится свой выход.':''
+      function refreshAudience(){
+        const refs=chosen()
+        const full=personal&&people.length&&!rows.querySelector('input:enabled')
+        press(all,!personal);press(some,personal)
+        picker.hidden=!personal
+        counter.textContent='Выбрано · '+(personal?refs.length:0)
+        submit.disabled=!refs.length||refs.length>room
+        overlap.hidden=!refs.includes(r?.client)
+        scope.textContent=full&&all.disabled?'Для этого списка все правила уже заданы. Откройте нужное правило в таблице.':
+          refs.length>room?'Лимит — 256 правил. Можно добавить ещё '+room+'.':
+          r&&refs.length&&!refs.includes(r.client)?'Это заменит правило для «'+clientLabel(r.client)+'».':
+          all.disabled?'Для всех — «'+routeLabel(used().get(''))+'». Персональные правила важнее.':
+          !personal&&rows.querySelector('input:disabled')?'У клиентов с персональным правилом сохранится свой выход.':
+          personal&&refs.length>1?'У каждого будет своё правило. Их можно менять отдельно.':''
         scope.hidden=!scope.textContent
       }
-      list.onchange=client.onchange=choicesForList
+      function choicesForList(){
+        const busy=used()
+        all.disabled=busy.has('')
+        if(all.disabled)personal=true
+        for(const label of rows.children){
+          const box=label.querySelector('input')
+          box.disabled=busy.has(box.value)
+          if(box.disabled)box.checked=false
+          label.querySelector('.mp-taken').hidden=!box.disabled
+          label.querySelector('.mp-recipient-via').hidden=box.disabled
+        }
+        refreshAudience()
+      }
+      list.onchange=choicesForList
+      rows.onchange=refreshAudience
       choicesForList()
       if(r)fields.append(bt('Удалить правило',()=>{d.rules=d.rules.filter(v=>v!==r);home()},'mp-danger'))
     }
+
     function checkRule(){
       back('Расчёт маршрута')
       detail('Показывает маршрут по настройкам. Доступность сайта не проверяется.')
@@ -1337,16 +1436,19 @@
         const client=r.client&&routeClients.find(c=>c.ref===r.client)
         const person=make('span','mp-rule-who',client?client.name:who)
         if(client)person.append(make('small','',client.address+(client.paused||!active(client.code)?' · заблокирован':'')))
-        const out=make('span','mp-rule-out',target)
+        const out=make('span','mp-rule-out',({client:'Основной маршрут',direct:'Напрямую',block:'Блокировка'})[r.target]||target)
         const index=targets.findIndex(([t])=>t===r.target)
         out.dataset.tone=index<0?'muted':index<3?r.target:String((index-3)%5)
         if(r.target==='client'&&client&&!client.paused&&active(client.code)){
           out.append(make('small','',routeLabel('country:'+client.code)))
+        }else if(r.target==='direct'&&db.endpoint?.ip){
+          out.append(make('small','',db.endpoint.ip))
         }else if(r.target.startsWith('country:')&&active(r.target.slice(8))){
           const code=r.target.slice(8)
           out.textContent=country(code)
           out.append(make('span','mp-rule-server',active(code).name))
         }
+        out.prepend(exitIcon(r.target))
         const line=bt('',()=>editRule(r),'mp-rule-line mp-rule-link')
         line.setAttribute('aria-label','Изменить правило '+name+' · '+who+' · '+target)
         line.append(make('span','mp-rule-name',name),person,out)
@@ -1354,6 +1456,8 @@
       })
     }
     function home(){
+      // The previous editor is still on screen after saving. Capture its open
+      // sections and scroll position before drawing the server's fresh state.
       rememberHome()
       screen('Маршрутизация по доменам и IP','MyProxy',true)
       el('back').onclick=()=>{if(initial===JSON.stringify(d)||confirm('Выйти без сохранения изменений?'))transfer()}
@@ -1418,12 +1522,28 @@
       const save=bt('Сохранить',()=>task(async()=>{
         if(directEnabled()&&!approved)throw Error('Подтвердите прямой выход или выберите другой маршрут.')
         await api({op:'domains',config:d,allowDirect:directEnabled()&&approved},'/api/transfer')
-        await load(d.enabled?'Маршрутизация по доменам и IP включена.':'Списки и правила сохранены. Маршрутизация по доменам и IP выключена.')
+        const message=d.enabled?'Сохранено. Правила применены.':'Сохранено. Маршрутизация выключена.'
+        // Reload normalized lists and rev before the next preview or save.
+        async function reloadEditor(){
+          try{db=await api({op:'state'})}
+          catch{
+            state.hidden=false
+            state.textContent='Настройки сохранены. Не удалось получить свежие данные.'
+            save.textContent='Загрузить сохранённые настройки'
+            save.onclick=()=>task(reloadEditor)
+            sections.inert=enable.parentElement.inert=warning.parentElement.inert=true
+            if(actions.firstChild!==save)actions.firstChild.hidden=true
+            return
+          }
+          domainEditor({pageState:{...pages},saved:message})
+        }
+        await reloadEditor()
       },'Проверяю и сохраняю настройки. При первом включении загрузка с GitHub может занять до трёх минут…'),'mp-mainbtn')
       actions.append(save)
       const state=txt('','mp-route-draft')
+      state.setAttribute('role','status')
       fields.append(actions,state)
-      const short=t=>({client:'Шлюз клиента',direct:'Напрямую',block:'Блокировка'})[t]||routeLabel(t)
+      const short=t=>({client:'Основной маршрут клиента',direct:'Напрямую',block:'Блокировка'})[t]||routeLabel(t)
       function refresh(){
         d.enabled=enable.checked
         draft.hidden=d.enabled
@@ -1431,8 +1551,11 @@
         risk.hidden=d.unknown!=='direct'
         warning.checked=approved
         warning.parentElement.hidden=!directEnabled()||savedConsent
-        state.hidden=initial===JSON.stringify(d)
-        state.textContent=d.enabled?'Изменения не сохранены. При применении возможен короткий перерыв.':'Изменения не сохранены.'
+        const dirty=initial!==JSON.stringify(d)
+        if(dirty)saved=''
+        state.hidden=!dirty&&!saved
+        state.classList.toggle('mp-saved',!!saved)
+        state.textContent=saved||(d.enabled?'Изменения не сохранены. При применении возможен короткий перерыв.':'Изменения не сохранены.')
         save.textContent=d.enabled?'Сохранить и применить':'Сохранить'
       }
       enable.onchange=refresh

@@ -141,6 +141,23 @@ def api(root):
     assert rules[1]['auth_user']==sorted(rows) and rules[1]['outbound']=='exit1'
     for ref,code in [(cz,'CZ'),(il,'IL')]:
         assert run('domain_preview',config=d,ref=ref,host='www.example.org')['target']=='country:'+code
+    # One selection in the editor produces one normal rule per owner. A
+    # client's own gateway must still follow that client on both transports.
+    multi=dict(d,rules=[dict(list='test',client='',target='block')]+[
+        dict(list='test',client=ref,target='client') for ref in (cz,il)])
+    for ref,code in [(cz,'CZ'),(il,'IL')]:
+        result=run('domain_preview',config=multi,ref=ref,host='www.example.org')
+        assert result['target']=='country:'+code
+    for server in (1,4):
+        sample=dict(st,active=dict(st['active'],IL=server),domainRouting=multi)
+        for raw,field,left,right in [
+            (N.domain_config(sample,N.read_peers())[0],'source_ip_cidr',addr+'/32','10.8.1.1/32'),
+            (N.xray_config(sample,rows)[0],'auth_user',a,b)
+        ]:
+            matches=[r for r in json.loads(raw)['route']['rules'] if r.get('domain_suffix')]
+            assert matches[0][field]==[left] and matches[0]['outbound']=='exit3'
+            assert matches[1][field]==[right] and matches[1]['outbound']=='exit'+str(server)
+            assert all(r['action']=='reject' for r in matches[2:]) and len(matches)>2
     for params in (dict(format='json'),dict(phrase='temporary-test-archive-password')):
         archive=run('export',**params)['archive']
         assert (source in archive)==('format' in params)
