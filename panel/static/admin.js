@@ -156,7 +156,7 @@
     if(exitHeading)exitHeading.textContent=domains?.enabled?'Обычный выход':'Выход'
     el('domains').hidden=!domains?.enabled
     el('domains').onclick=domainEditor
-    if(domains?.enabled)say('domains','Маршрутизация по доменам и IP · правил — '+domains.rules.length+'. На схеме показан обычный выход.')
+    if(domains?.enabled)say('domains',domains.ipPolicy?'Отдельный выход для IP включён · Настройки':'Маршрутизация по доменам и IP · правил — '+domains.rules.length+'. На схеме показан обычный выход.')
     say('gateway',db.endpoint?.ip||location.hostname)
     notice('sync',db.sync?'':'Не удалось подтвердить маршруты клиентов. Проверьте подключение Amnezia и обновите данные.')
     say('default',target(db.default)+' · клиентов без префикса — '+db.clients.filter(c=>!/^[^\s-]*-/.test(c.name.trim())).length)
@@ -302,7 +302,8 @@
       if(db.default===s.code)refs.push('без префикса')
       const routes=db.domainRouting
       if(routes){
-        const count=[routes.default,routes.unknown,...routes.rules.map(r=>r.target)].filter(t=>t==='country:'+s.code).length
+        const rest=routes.ipPolicy?Object.values(routes.ipPolicy):[routes.default,routes.unknown]
+        const count=[...rest,...routes.rules.map(r=>r.target)].filter(t=>t==='country:'+s.code).length
         if(count)refs.push('правил по доменам и IP — '+count)
       }
       summary('Клиентов по этому маршруту — '+db.clients.filter(v=>v.code===s.code).length+'. Назначения — '+(refs.join(', ')||'нет')+'.')
@@ -819,10 +820,13 @@
     const clients=db.clients.map(c=>[c.ref,c.name+' · '+c.address+(c.paused||!active(c.code)?' · заблокирован':'')])
     const routeLabel=t=>targets.find(([k])=>t===k)?.[1]||country(t.slice(8))+' · нет выхода, блокировка'
     const outputsFor=t=>t&&!targets.some(([k])=>t===k)?[...targets,[t,routeLabel(t)]]:targets
+    const guarded=t=>outputsFor(t).filter(([v])=>v!=='direct')
+    const strictDraft=d.ipPolicy||{confirmed:'direct',uncertain:'client'}
     const group=id=>d.lists.find(g=>g.id===id)
     const isIP=v=>/^(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:\/(?:[0-9]|[12][0-9]|3[0-2]))?$/.test(v)
     const clientLabel=ref=>!ref?'Все клиенты':clients.find(([id])=>id===ref)?.[1]||'Нет клиента · правило не действует'
-    const hasDirect=()=>d.enabled&&([d.default,d.unknown].includes('direct')||d.rules.some(r=>r.target==='direct'))
+    const hasDirect=()=>d.enabled&&(d.ipPolicy?d.ipPolicy.confirmed==='direct':
+      [d.default,d.unknown].includes('direct')||d.rules.some(r=>r.target==='direct'))
     function back(title){
       screen(title,'Маршрутизация по доменам и IP',true)
       say('back','← К спискам и правилам')
@@ -872,11 +876,14 @@
       const who=[['','Все клиенты'],...clients]
       if(r?.client&&!clients.some(([v])=>v===r.client))who.push([r.client,clientLabel(r.client)])
       const client=select('Для кого',who,r?.client)
-      const dest=select('Выход',outputsFor(r?.target),r?.target)
+      const available=d.ipPolicy?guarded(r?.target):outputsFor(r?.target)
+      if(d.ipPolicy&&r?.target==='direct')available.push(['direct','Напрямую · приостановлено'])
+      const dest=select('Выход',available,r?.target)
       const hint=txt('')
       fields.append(hint)
       dest.onchange=()=>{
-        hint.textContent=dest.value==='client'?'Останется выход, назначенный по имени клиента.':dest.value==='direct'?'Сайт увидит IP вашего входного сервера. На пути от него до сайта может быть видно имя домена.':dest.value==='block'?'Соединения с адресами из списка будут заблокированы.':'Используется основной сервер выбранной страны. При обрыве соединение блокируется.'
+        hint.textContent=dest.value==='direct'&&d.ipPolicy?'Это правило приостановлено, пока включён отдельный выход для IP.':
+          dest.value==='client'?'Останется выход, назначенный по имени клиента.':dest.value==='direct'?'Сайт увидит IP вашего входного сервера. На пути от него до сайта может быть видно имя домена.':dest.value==='block'?'Соединения с адресами из списка будут заблокированы.':'Используется основной сервер выбранной страны. При обрыве соединение блокируется.'
       }
       dest.onchange()
       main(r?'Готово':'Добавить правило',()=>{
@@ -908,6 +915,7 @@
         dest.value=''
         dest.parentElement.hidden=!ipRules||!value||isIP(value)
         hint.textContent=!value?'Оставьте поле пустым, чтобы проверить соединение без имени и без совпадения по IP.':
+          isIP(value)&&d.ipPolicy?'Покажем маршруты для HTTP и HTTPS.':
           isIP(value)?'Проверяется один адрес без имени сайта. Для проверки подсети введите IP из неё.':
           ipRules?'Без IP проверим только имя. Если адрес есть в списках, он тоже может повлиять на выход.':'Если приложение скроет имя, результат может отличаться.'
       }
@@ -916,11 +924,47 @@
         const data={op:'domain_preview',config:d,host:host.value,ref:who.value}
         if(!dest.parentElement.hidden&&dest.value.trim())data.destination=dest.value.trim()
         const result=await api(data,'/api/transfer')
-        answer.textContent=result.blocked?'Клиент заблокирован. Правила не применяются.':
-          (result.name?'Список «'+result.name+'»':!host.value.trim()||isIP(host.value.trim())?'Все IP без видимого домена':'Домен вне правил')+' → '+routeLabel(result.target)
+        if(result.confirmed){
+          answer.replaceChildren()
+          for(const [prefix,target] of [['http',result.confirmed],['https',result.target]]){
+            const line=make('div','mp-ip-preview')
+            line.append(make('span','mp-mono',prefix+'://'+host.value.trim()),make('b','',routeLabel(target)))
+            answer.append(line)
+          }
+        }else answer.textContent=result.blocked?'Клиент заблокирован. Правила не применяются.':
+          (result.name?'Список «'+result.name+'»':d.ipPolicy?'Остальные соединения':!host.value.trim()||isIP(host.value.trim())?'Все IP без видимого домена':'Домен вне правил')+' → '+routeLabel(result.target)
         answer.hidden=false
       }))
       fields.append(answer)
+    }
+    function ipHelp(){
+      const dialog=make('dialog','mp-ip-help')
+      dialog.setAttribute('aria-labelledby','mpl-ip-title')
+      const box=make('div','mp-ip-body')
+      const title=make('h2','','Как работает выход для IP?')
+      title.id='mpl-ip-title'
+      const close=bt('×',()=>dialog.close(),'mp-ip-close')
+      close.setAttribute('aria-label','Закрыть подсказку')
+      box.append(row(title,close),make('p','',d.ipPolicy?'Допустим, для 1.1.1.1 нет правил в списках. Тогда посмотрите на начало адреса.':'Включите эту настройку, чтобы выбрать два выхода. Вот пример без правил из списков.'))
+      function sample(url,target,description){
+        const item=make('div','mp-ip-example')
+        item.append(make('span','mp-mono',url),make('b','',routeLabel(target)),make('p','',description))
+        box.append(item)
+      }
+      sample('http://1.1.1.1',strictDraft.confirmed,'Сервер видит IP в открытом запросе и проверяет, что запрос идёт именно туда.')
+      sample('https://1.1.1.1',strictDraft.uncertain,'Буква s означает, что запрос зашифрован. Даже если вы набрали IP вручную, выбирается второй выход.')
+      const more=make('details')
+      more.append(make('summary','','Что будет с сайтами и приложениями?'),
+        make('p','','Сначала действуют ваши блокировки и правила через шлюзы. Остальные сайты, в том числе со скрытым именем, идут по второму пути. Если шлюз недоступен, соединение блокируется.'),
+        make('p','','«Обычный шлюз клиента» — страна, назначенная по имени клиента или по умолчанию. Чтобы узнать маршрут конкретного адреса, нажмите «Проверить правило».'),
+        make('p','','Правила «Напрямую» временно пропускаются. Вернутся, когда вы отключите отдельный выход для IP и сохраните настройки. Обычный DNS на порту 53 идёт через шлюз клиента.'),
+        make('p','','Первый выход доступен только для простых открытых запросов HTTP без тела. При переходе с HTTP на HTTPS маршрут выбирается заново. Провайдер может прочитать открытый HTTP.'))
+      box.append(more,bt('Понятно',()=>dialog.close(),'mp-mainbtn'))
+      dialog.append(box)
+      dialog.onclick=e=>{if(e.target===dialog)dialog.close()}
+      dialog.onclose=()=>dialog.remove()
+      fields.append(dialog)
+      dialog.showModal()
     }
     function home(){
       screen('Маршрутизация по доменам и IP','MyProxy',true)
@@ -950,7 +994,8 @@
           const item=make('div','mp-domain-rule')
           const edit=bt('',()=>editRule(r),'mp-setting')
           edit.setAttribute('aria-label','Изменить правило '+group(r.list).name+' · '+clientLabel(r.client))
-          edit.append(make('b','',group(r.list).name+' → '+routeLabel(r.target)),make('small','',clientLabel(r.client)))
+          const inactive=d.ipPolicy&&r.target==='direct'
+          edit.append(make('b','',group(r.list).name+' → '+routeLabel(r.target)),make('small','',clientLabel(r.client)+(inactive?' · приостановлено':'')))
           item.append(edit)
           if(i){
             const up=bt('↑',()=>{
@@ -964,13 +1009,34 @@
         })
       }
       fields.append(make('h2','mp-divider','Остальные соединения'))
-      detail('Для всех клиентов, если ни одно правило из списков не подошло.')
-      const fallback=select('Домен виден, но правило не подошло',outputsFor(d.default),d.default)
-      const unknown=select('Все IP без видимого домена',outputsFor(d.unknown),d.unknown)
-      detail('Сюда попадают запросы по IP, например к 1.1.1.1, и другие соединения, в которых не удалось увидеть имя сайта. Чтобы разрешить только один IP, оставьте блокировку и добавьте его в список.')
-      detail('Если браузер скрыл домен (ECH), иногда видно другое имя. Обычные запросы DNS на порт 53 идут через шлюз клиента.')
+      const strict=toggle('Отдельный выход для IP','',!!d.ipPolicy)
+      const help=bt('',ipHelp,'mp-ip-question')
+      help.append(make('span','','?'))
+      help.setAttribute('aria-label','Как работает выход для IP?')
+      help.setAttribute('aria-haspopup','dialog')
+      const switchRow=make('div','mp-ip-choice')
+      switchRow.append(strict.parentElement,help)
+      fields.append(switchRow)
+      strict.onchange=()=>{
+        const y=strict.getBoundingClientRect().top
+        if(strict.checked)d.ipPolicy=strictDraft
+        else delete d.ipPolicy
+        home()
+        const next=fields.querySelector('.mp-ip-choice input')
+        next.focus({preventScroll:true})
+        window.scrollBy(0,next.getBoundingClientRect().top-y)
+      }
+      const rest=d.ipPolicy||d,first=d.ipPolicy?'confirmed':'default',second=d.ipPolicy?'uncertain':'unknown'
+      let fallback,unknown
+      if(d.ipPolicy){
+        fallback=select('Открытый HTTP по IP',outputsFor(rest.confirmed),rest.confirmed)
+        unknown=select('HTTPS и всё остальное',guarded(rest.uncertain),rest.uncertain)
+      }else{
+        fallback=select('Домен виден, но правило не подошло',outputsFor(d.default),d.default)
+        unknown=select('Все IP без видимого домена',outputsFor(d.unknown),d.unknown)
+      }
       if(clients.length)fields.append(bt('Проверить правило',checkRule,'mp-switch'))
-      const warning=toggle('Я разрешаю прямой выход','Сайты увидят IP вашего сервера. Провайдер может увидеть домен. Это касается и скрытых имён, если выбрано соответствующее правило.',false)
+      const warning=toggle('Я разрешаю прямой выход',d.ipPolicy?'Провайдер может прочитать открытый HTTP.':'Сайт увидит IP входного сервера. Это возможно и при скрытом имени сайта.',false)
       const note=txt('')
       fields.append(note)
       const save=bt('Сохранить',()=>task(async()=>{
@@ -980,10 +1046,11 @@
       },'Проверяю и сохраняю настройки. При первом включении загрузка с GitHub может занять до трёх минут…'),'mp-mainbtn')
       fields.append(save)
       function refresh(){
-        d.enabled=enable.checked;d.default=fallback.value;d.unknown=unknown.value
+        d.enabled=enable.checked;rest[first]=fallback.value;rest[second]=unknown.value
         warning.checked=false;warning.parentElement.hidden=!hasDirect()
         state.textContent=initial!==JSON.stringify(d)?'Есть несохранённые изменения. Нажмите «'+(d.enabled?'Сохранить и применить':'Сохранить')+'» внизу.':d.enabled?'Включено. Применяются сохранённые правила.':'Выключено. Можно подготовить списки и правила заранее.'
-        note.textContent=d.enabled?'При первом включении сервер загрузит и проверит sing-box с GitHub. При изменении правил соединения клиентов могут переподключиться.':'Выключение сохранит списки и правила.'
+        note.hidden=initial===JSON.stringify(d)
+        note.textContent=d.enabled?'Соединения могут кратко прерваться.':'Списки и правила сохранятся.'
         save.textContent=d.enabled?'Сохранить и применить':'Сохранить'
       }
       enable.onchange=fallback.onchange=unknown.onchange=refresh

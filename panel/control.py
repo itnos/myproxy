@@ -198,8 +198,12 @@ def domains(q):
             code=N.classify(item[0],st)
             choice,name=N.domain_decision(d,ref,q['host'],q.get('destination',''))
             if code not in st['active'] or ref in st.get('paused',[]):return dict(target='block',blocked=True)
-            if choice=='client':choice='country:'+code
-            return dict(target=choice,name=name)
+            def resolve(t):return 'country:'+code if t=='client' else t
+            result=dict(target=resolve(choice),name=name)
+            # This is a simulation. The browser can never declare real traffic verified.
+            if 'ipPolicy' in d and name is None and N.is_ipv4_item(q['host'].strip()):
+                result['confirmed']=resolve(d['ipPolicy']['confirmed'])
+            return result
         if d['enabled'] and N.domain_direct(d):
             require(q.get('allowDirect') is True,'Подтвердите прямой выход с вашего сервера.')
         st['domainRouting']=d

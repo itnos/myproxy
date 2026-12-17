@@ -1,8 +1,10 @@
 """Independent, fail-closed per-exit routing. No edits to Docker or Amnezia files."""
 import ipaddress as ip, json, os, re, sys, time, hashlib, subprocess
 from pathlib import Path
-import relay as R
-from relay import cmd, need, put
+_http_worker=__name__=='__main__' and sys.argv[1:]==['http-ip']
+if not _http_worker:
+    import relay as R
+    from relay import cmd, need, put
 ROOT=Path('/etc/myproxy-panel')
 BASE=Path('/opt/myproxy-panel')
 B=BASE/'bin'
@@ -18,7 +20,7 @@ def use_ingress(data):
     d=checked(data)
     CT=d['name'];AWGIF=d['interface'];CONFNAME=d['config']
     FOLDER=d['folder'];INSIDE=d['inside'];OUTSIDE=d['outside']
-if Path(__file__).resolve().parent==BASE and (ROOT/'ingress.json').is_file():
+if not _http_worker and Path(__file__).resolve().parent==BASE and (ROOT/'ingress.json').is_file():
     use_ingress(json.loads((ROOT/'ingress.json').read_text()))
 def settings():
     return json.loads(CONF.read_text())
@@ -294,10 +296,15 @@ def domain_target(value):
                                       re.fullmatch('country:[A-Z]{2}',value) is not None)
 
 def domain_settings(d):
-    domain_check(isinstance(d,dict) and set(d)=={'enabled','default','unknown','lists','rules'} and
+    domain_check(isinstance(d,dict) and set(d)-{'ipPolicy'}=={'enabled','default','unknown','lists','rules'} and
                  type(d['enabled']) is bool and domain_target(d['default']) and
                  domain_target(d['unknown']) and isinstance(d['lists'],list) and
                  isinstance(d['rules'],list))
+    if 'ipPolicy' in d:
+        mode=d['ipPolicy']
+        domain_check(isinstance(mode,dict) and set(mode)=={'confirmed','uncertain'} and
+                     all(domain_target(t) for t in mode.values()) and mode['uncertain']!='direct',
+                     'Для неподтверждённых запросов выберите шлюз, страну или блокировку.')
     domain_check(len(d['lists'])<=64 and len(d['rules'])<=256,'Доступно до 64 списков и 256 правил.')
     lists={};names=set();used=set()
     for group in d['lists']:
@@ -330,6 +337,7 @@ def domain_settings(d):
     return result
 
 def domain_direct(d):
+    if 'ipPolicy' in d:return d['ipPolicy']['confirmed']=='direct'
     return 'direct' in (d['default'],d['unknown']) or any(r['target']=='direct' for r in d['rules'])
 
 def domain_matchers(d):
@@ -367,10 +375,22 @@ def domain_decision(d,client,hostname,destination=''):
             (name and (name in m.get('domain',()) or
                        any(name==v or name.endswith('.'+v) for v in m.get('domain_suffix',()))))):
             return rule['target'],groups[rule['list']]['name']
+    if 'ipPolicy' in d:return d['ipPolicy']['uncertain'],None
     return d['default' if name else 'unknown'],None
 
 def domain_order(d):
-    return sorted(d['rules'],key=lambda r:not r['client'])
+    # Never let an old direct exception or a shared CDN address bypass verification.
+    rules=(r for r in d['rules'] if 'ipPolicy' not in d or r['target']!='direct')
+    return sorted(rules,key=lambda r:not r['client'])
+
+def route_node(st,target,client):
+    if target=='client':n=client
+    elif target=='direct':n=DIRECT
+    elif target.startswith('country:'):n=st['active'].get(target[8:])
+    else:n=None
+    if n is not None:
+        need(type(n) is int and (0<=n<=220 or n==DIRECT and target=='direct'),'Node ID')
+    return n
 
 def domain_config(st,peers):
     d=domain_settings(st['domainRouting'])
@@ -383,15 +403,11 @@ def domain_config(st,peers):
         sources={}
         for addr,client in permitted.items():
             if who and peers[addr][1]!=who:continue
-            if target=='client':n=client
-            elif target=='direct':n=DIRECT
-            elif target.startswith('country:'):n=st['active'].get(target[8:])
-            else:n=None
+            n=route_node(st,target,client)
             sources.setdefault(n,[]).append(addr+'/32')
         for n,addresses in sources.items():
             action=reject
             if n is not None:
-                need(type(n) is int and (0<=n<=220 or n==DIRECT and target=='direct'),'Node ID')
                 exits.add(n)
                 action=dict(action='route',outbound='exit'+str(n))
             rules.append(dict(match,source_ip_cidr=sorted(addresses),**action))
@@ -402,10 +418,29 @@ def domain_config(st,peers):
                   dict(network='udp',port=443,action='sniff',sniffer=['quic'],timeout='750ms')])
     for rule in domain_order(d):
         routes(rule['target'],rule['client'],**matches[rule['list']])
-    routes(d['default'],domain_regex=['.+'])
-    routes(d['unknown'])
-    rules.append(reject)
     outs=[]
+    if 'ipPolicy' in d:
+        mode=d['ipPolicy']
+        fallback=mode['uncertain']
+        # Even a visible TLS name may be an ECH cover. The HTTP sniffer strips
+        # numeric hosts, so a missing domain is never itself proof of an IP.
+        routes(fallback,domain_regex=['.+'])
+        groups={}
+        for addr,client in permitted.items():
+            pair=tuple(route_node(st,mode[k],client) for k in ('confirmed','uncertain'))
+            if pair[0]!=pair[1]:groups.setdefault(pair,[]).append(addr+'/32')
+        for (yes,no),addresses in groups.items():
+            tag='http-ip-'+str(yes)+'-'+str(no)
+            # Loopback port and one-time credentials are filled only at launch.
+            outs.append(dict(type='socks',tag=tag,server='127.0.0.1',server_port=1,
+                             version='5',username=tag,password='pending',network='tcp'))
+            rules.append(dict(network='tcp',protocol='http',source_ip_cidr=sorted(addresses),
+                              action='route',outbound=tag))
+        routes(fallback)
+    else:
+        routes(d['default'],domain_regex=['.+'])
+        routes(d['unknown'])
+    rules.append(reject)
     for n in sorted(exits):
         out=dict(type='direct',tag='exit'+str(n))
         # Node zero uses the separately guarded legacy Docker path.
@@ -416,7 +451,7 @@ def domain_config(st,peers):
     conf=dict(log=dict(disabled=True),inbounds=[tun],outbounds=outs,route=dict(rules=rules))
     raw=json.dumps(conf,sort_keys=True,separators=(',',':'))
     domain_check(len(raw)<=4_000_000,'Эти списки повторяются в слишком многих правилах. Сократите их или задайте общее правило.')
-    return raw,permitted,DIRECT in exits
+    return raw,permitted,DIRECT in exits or bool(permitted and 'ipPolicy' in d and domain_direct(d))
 
 def domain_binary(download=False):
     import tarfile,tempfile
@@ -507,24 +542,200 @@ table inet mp_direct {{
 }}
 """
 
+# The optional worker runs as nobody, inside the ingress namespace. It sees
+# ONLY the TCP streams identified by sing-box as HTTP without a DNS name.
+# No keys, user settings, external listener, DNS lookups or request logs.
+_HTTP_LIMIT=16384
+def verified_http(header,host,port):
+    """Return a single bodyless origin request, or None for the protected path."""
+    if len(header)>_HTTP_LIMIT or not header.endswith(b'\r\n\r\n'):return None
+    lines=header[:-4].split(b'\r\n')
+    if not re.fullmatch(rb'(GET|HEAD) /(?!/)[\x21-\x7e]* HTTP/1\.1',lines[0]):return None
+    if b'\\' in lines[0] or b'#' in lines[0]:return None
+    if type(port) is not int or not 1<=port<=65535:return None
+    try:
+        address=public_v4(host).encode('ascii')
+    except DomainError:
+        return None
+    allowed={address+b':'+str(port).encode('ascii')}
+    if port==80:allowed.add(address)
+    seen=set()
+    send=[lines[0]]
+    for line in lines[1:]:
+        key,sep,value=line.partition(b':')
+        key=key.lower()
+        if (not sep or not re.fullmatch(rb'[a-z0-9-]+',key) or key in seen or
+            not re.fullmatch(rb'[\x20-\x7e]*',value)):return None
+        seen.add(key)
+        value=value.strip(b' ')
+        if key==b'host' and value not in allowed:return None
+        if key==b'content-length' and value!=b'0':return None
+        if (key in (b'transfer-encoding',b'te',b'upgrade',b'trailer',b'expect',b'forwarded',
+                    b'x-forwarded-host',b'x-original-host',b'http2-settings') or key.startswith(b'proxy-')):return None
+        if key==b'connection':
+            if value.lower() not in (b'close',b'keep-alive'):return None
+            continue
+        send.append(line)
+    if b'host' not in seen:return None
+    # A second request, upgrade or body on this connection can never inherit
+    # the confirmed exit. Only the checked bytes are written upstream.
+    return b'\r\n'.join(send)+b'\r\nConnection: close\r\n\r\n'
+
+def http_worker():
+    import asyncio,hmac,socket
+    settings=json.load(sys.stdin)
+    passwords=settings['routes']
+    parent=os.getppid()
+    active=0
+    def bound_socket(node):
+        sock=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+        try:
+            sock.setblocking(False)
+            if node!=0:
+                sock.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,b(node).encode()+b'\0')
+                sock.setsockopt(socket.SOL_SOCKET,socket.SO_MARK,int(mark(node)))
+                sock.bind((stub(node),0))
+            return sock
+        except BaseException:
+            sock.close()
+            raise
+    async def connect(node,addr,port):
+        sock=bound_socket(node)
+        try:
+            await asyncio.get_running_loop().sock_connect(sock,(addr,port))
+            return await asyncio.open_connection(sock=sock)
+        except BaseException:
+            sock.close()
+            raise
+    async def accept(reader,writer):
+        # SOCKS5 is only the private hand-off of the original destination.
+        # Require per-route credentials and a literal public v4 destination.
+        read=reader.readexactly
+        ver,count=await read(2)
+        if ver!=5 or 2 not in await read(count):return
+        writer.write(b'\x05\x02')
+        ver,size=await read(2)
+        if ver!=1:return
+        name=(await read(size)).decode('ascii')
+        token=await read((await read(1))[0])
+        if name not in passwords:return
+        expected,yes,no=passwords[name]
+        if not hmac.compare_digest(token,expected.encode('ascii')):return
+        if no==DIRECT:return
+        writer.write(b'\x01\x00')
+        if await read(4)!=b'\x05\x01\x00\x01':return
+        addr=public_v4(str(ip.IPv4Address(await read(4))))
+        port=int.from_bytes(await read(2),'big')
+        if port in (0,53):return
+        writer.write(b'\x05\x00\x00\x01'+b'\0'*6)
+        return addr,port,yes,no
+    async def copy(reader,writer):
+        while True:
+            data=await asyncio.wait_for(reader.read(65536),60)
+            if not data:break
+            writer.write(data)
+            await asyncio.wait_for(writer.drain(),30)
+        if writer.can_write_eof():writer.write_eof()
+    async def handle(reader,writer):
+        nonlocal active
+        if active>=192:
+            writer.close()
+            return
+        active+=1
+        remote=None
+        tasks=[]
+        try:
+            args=await asyncio.wait_for(accept(reader,writer),4)
+            if not args:return
+            addr,port,yes,no=args
+            try:
+                header=await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'),3)
+            except (asyncio.LimitOverrunError,asyncio.TimeoutError):
+                # readuntil leaves unconsumed bytes available for the gateway.
+                header=b''
+            checked=verified_http(header,addr,port)
+            node=yes if checked is not None else no
+            if node is None:return
+            upstream,remote=await asyncio.wait_for(connect(node,addr,port),10)
+            remote.write(checked if checked is not None else header)
+            await asyncio.wait_for(remote.drain(),10)
+            if checked is None:
+                tasks.append(asyncio.create_task(copy(reader,remote)))
+            await copy(upstream,writer)
+        except (OSError,ValueError,EOFError,DomainError,asyncio.TimeoutError,ConnectionError):
+            pass
+        finally:
+            for task in tasks:task.cancel()
+            if tasks:await asyncio.gather(*tasks,return_exceptions=True)
+            if remote:remote.close()
+            writer.close()
+            active-=1
+    async def serve():
+        if os.getuid()==0:raise RuntimeError('Unexpected user')
+        # Test required socket options before acknowledging startup. A failed
+        # bind must never be retried using the system default route.
+        for node in {n for _,yes,no in passwords.values() for n in (yes,no) if n is not None}:
+            bound_socket(node).close()
+        server=await asyncio.start_server(handle,'127.0.0.1',0,limit=_HTTP_LIMIT)
+        print(server.sockets[0].getsockname()[1],flush=True)
+        async with server:
+            while os.getppid()==parent and parent!=1:
+                await asyncio.sleep(1)
+    asyncio.run(serve())
+
+def http_start(ns,raw):
+    global _http_proc
+    import select,secrets
+    config=json.loads(raw)
+    tunnels=[o for o in config['outbounds'] if o['type']=='socks']
+    if not tunnels:return raw
+    routes={}
+    for outbound in tunnels:
+        tag=outbound['tag']
+        nodes=[None if v=='None' else int(v) for v in tag.split('-')[-2:]]
+        need(all(n is None or 0<=n<=DIRECT for n in nodes) and nodes[1]!=DIRECT,'HTTP policy')
+        outbound['password']=secrets.token_hex(32)
+        routes[tag]=[outbound['password'],*nodes]
+    # CAP_NET_RAW allows SO_MARK on Linux 5.17+. No admin capabilities,
+    # configuration files or credentials on the command line.
+    _http_proc=subprocess.Popen([*ns,'setpriv','--reuid=nobody','--regid=nogroup','--clear-groups',
+        '--bounding-set=-all,+net_raw','--inh-caps=+net_raw','--ambient-caps=+net_raw',
+        '--no-new-privs',sys.executable,'-I','-B','-S',str(Path(__file__).resolve()),'http-ip'],
+        cwd='/',stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+    try:
+        with _http_proc.stdin as stream:
+            stream.write(json.dumps(dict(routes=routes)).encode())
+        with _http_proc.stdout as out:
+            if not select.select([out],[],[],5)[0]:raise TimeoutError()
+            port=int(out.readline(10))
+            if not 1024<=port<=65535:raise ValueError()
+    except (ValueError,OSError):
+        raise DomainError('Не запустилась проверка IP. Проверьте поддержку SO_MARK для CAP_NET_RAW в ядре Linux.') from None
+    for outbound in tunnels:outbound['server_port']=port
+    return json.dumps(config,separators=(',',':'))
+
+_http_proc=None
 _domain_proc=None
 _domain_key=None
 def domain_wan():return ROOT/'domain-wan'
 def domain_running():
-    return _domain_proc is not None and _domain_proc.poll() is None
+    return (_domain_proc is not None and _domain_proc.poll() is None and
+            (_http_proc is None or _http_proc.poll() is None))
 
 def domain_ready(ns):
     return domain_running() and cmd(*ns,'ip','link','show','dev',DOMAIN_DEVICE,soft=True) is not None
 
 def stop_domains():
-    global _domain_proc,_domain_key
-    if domain_running():
-        _domain_proc.terminate()
-        try:_domain_proc.wait(timeout=2)
+    global _domain_proc,_domain_key,_http_proc
+    for proc in (_domain_proc,_http_proc):
+        if proc is None or proc.poll() is not None:continue
+        proc.terminate()
+        try:proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
-            _domain_proc.kill();_domain_proc.wait(timeout=2)
+            proc.kill();proc.wait(timeout=2)
     _domain_key=None
     _domain_proc=None
+    _http_proc=None
 
 def remove_direct(ns):
     if not domain_wan().exists():return
@@ -589,7 +800,11 @@ def apply_domains(st,pid,ns,peers):
         nft(guard)
         attach(DIRECT,pid,ns,wan)
     else:remove_direct(ns)
-    if restart:domain_start(exe,ns,raw)
+    if restart:
+        try:domain_start(exe,ns,http_start(ns,raw))
+        except Exception:
+            stop_domains()
+            raise
     domain_policy(ns)
     need(domain_ready(ns),'Domain router')
     nft(data,ns)
@@ -629,7 +844,8 @@ def status(n):
     last=int(raw.split()[1])
     return int(time.time())-last if last else None
 if __name__=='__main__':
-    if sys.argv[1]=='fresh':
+    if _http_worker:http_worker()
+    elif sys.argv[1]=='fresh':
         p=ROOT/'fresh.nft'
         if p.exists(): nft(p.read_text())
     else: startup(int(sys.argv[2]),sys.argv[1])

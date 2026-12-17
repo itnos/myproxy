@@ -15,7 +15,7 @@ assert not cmd('ip','route','show','default')
 N.B=Path('/usr/local/bin')
 children=[]
 def child():
-    p=subprocess.Popen(['unshare','-n','sleep','130'])
+    p=subprocess.Popen(['unshare','-n','sleep','240'])
     children.append(p)
     for _ in range(60):
         if os.readlink('/proc/'+str(p.pid)+'/ns/net')!=os.readlink('/proc/self/ns/net'):break
@@ -73,10 +73,17 @@ def test(i,host,want,tls=False,destination='8.8.8.8'):
     if want and not result:print(probe.stderr)
     print(proto,i,host,result or 'blocked',flush=True)
     assert result==want,(host,want,result)
-def quic():
+def http_host(request_host,want,extra=()):
+    result=cmd(*cs,'curl','-q','--noproxy','*','--http1.1','-4fsS','--max-time','3',
+               '--interface','10.8.1.2','-H','Host: '+request_host,*extra,
+               'http://1.1.1.2/cdn-cgi/trace',soft=True)
+    print('HTTP Host',request_host,extra,result or 'blocked',flush=True)
+    assert result==want,(request_host,want,result)
+def quic(name='a.example.com'):
     # A real QUIC Initial with a visible name. Capture the arrival of the
     # first packet, without completing an HTTP/3 handshake or using DNS.
-    p=subprocess.Popen(cs+['openssl','s_client','-quic','-alpn','h3','-servername','a.example.com',
+    quic_log.unlink(missing_ok=True)
+    p=subprocess.Popen(cs+['openssl','s_client','-quic','-alpn','h3','-servername',name,
                             '-connect','8.8.8.8:443'],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
     try:
         for _ in range(40):
@@ -185,12 +192,58 @@ try:
     test(4,'1.1.1.1',None,True)
     udp(53,'CZ','1.1.1.1');udp(9889,'IL','1.1.1.1')
     print('PASS literal IPv4, mixed rules, CIDR, no-name guard and DNS exception')
+    d.update(unknown='direct',ipPolicy=dict(confirmed='direct',uncertain='country:IL'))
+    d['lists'][1]['domains'].append('1.1.1.2')
+    N.apply(st)
+    test(2,'1.1.1.2',entry)
+    test(2,'1.1.1.2',il,True)
+    test(2,'local.example',il,True)
+    test(2,'cloudflare-ech.com',il,True)
+    quic('cover.example')
+    http_host('1.1.1.2:80',entry)
+    http_host('1.1.1.1',il)
+    http_host('1.1.1.2:81',il)
+    http_host('local.example',il)
+    http_host('1.1.1.2',il,('-H','Upgrade: websocket'))
+    http_host('1.1.1.2',il,('--http1.0',))
+    test(2,'1.1.1.1',cz,True)
+    test(2,'1.1.1.1',cz)
+    test(1,'1.0.0.1',il)
+    udp(53,'CZ');udp(9889,'IL')
+    test(3,'1.1.1.2',None)
+    test(4,'1.1.1.2',None)
+    N._http_proc.kill();N._http_proc.wait()
+    assert not N.domain_ready(ns)
+    test(2,'1.1.1.2',None)
+    test(2,'1.1.1.2',il,True)
+    N.apply(st)
+    test(2,'1.1.1.2',entry)
+    print('PASS strict IPv4, old direct rules suspended, worker failure and recovery')
+    d['ipPolicy']=dict(confirmed='direct',uncertain='block')
+    N.apply(st)
+    test(2,'1.1.1.2',None,True)
+    http_host('1.1.1.1',None)
+    test(2,'1.1.1.2',entry)
+    d['ipPolicy']=dict(confirmed='country:IL',uncertain='client')
+    N.apply(st)
+    test(2,'1.1.1.2',il)
+    test(2,'1.1.1.2',cz,True)
+    assert not N.domain_wan().exists()
+    d['ipPolicy']=dict(confirmed='direct',uncertain='country:IL')
+    N.apply(st)
+    cmd('ip','link','del','mpawg2')
+    test(2,'1.1.1.2',None,True)
+    test(2,'local.example',None,True)
+    http_host('1.1.1.1',None)
+    test(2,'1.1.1.2',entry)
+    test(2,'1.1.1.1',cz,True)
+    print('PASS strict IP policy, gateway down without direct fallback')
+    del d['ipPolicy']
+    d['lists'][1]['domains'].remove('1.1.1.2')
     d['default']='client'
     d['unknown']='country:IL'
     N.apply(st)
-    test(2,'1.1.1.2',il,True)
-    test(2,'1.1.1.1',cz,True)
-    cmd('ip','link','del','mpawg2')
+    assert N._http_proc is None
     test(2,'1.1.1.2',None,True)
     test(1,'1.1.1.1',None,True)
     test(2,'1.1.1.1',cz,True)

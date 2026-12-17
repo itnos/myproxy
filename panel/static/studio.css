@@ -342,3 +342,23 @@ body.private{background:light-dark(#f5f7fb,#101724)}
 #mp-route-lab .mp-form .mp-choice[hidden],#mp-route-lab #mpl-domains[hidden]{display:none}
 #mp-route-lab #mpl-domains{white-space:normal;justify-self:start;text-align:left}
 #mp-route-lab .mp-form .mp-label select{min-width:0;max-width:100%}
+#mp-route-lab .mp-ip-choice{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-block:-9px}
+#mp-route-lab .mp-ip-choice .mp-choice{flex:1;min-width:0;align-items:center;min-height:44px;grid-template-columns:auto minmax(0,1fr)}
+#mp-route-lab .mp-ip-choice .mp-choice small:empty{display:none}
+#mp-route-lab :is(.mp-ip-question,.mp-ip-close){width:44px;height:44px;flex:none;padding:0;color:var(--ac);border-radius:50%;margin-right:-6px}
+#mp-route-lab .mp-ip-question span{width:23px;height:23px;border:1.5px solid currentColor;display:grid;place-items:center;border-radius:50%;font-weight:650;font-size:15px}
+#mp-route-lab .mp-ip-close{font-size:25px;font-weight:400;color:var(--soft)}
+#mp-route-lab .mp-ip-help{width:min(460px,calc(100vw - 24px));max-width:none;max-height:90vh;max-height:90dvh;margin:auto;padding:0;color:var(--ink);background:var(--sheet);border:1px solid var(--edge);border-radius:18px;box-shadow:0 18px 80px #050d2338;overflow:auto;overscroll-behavior:contain}
+#mp-route-lab .mp-ip-help::backdrop{background:rgb(4 11 24 / 66%)}
+#mp-route-lab .mp-ip-body{display:grid;gap:13px;min-width:0;padding:clamp(14px,4vw,22px);overflow-wrap:anywhere}
+#mp-route-lab .mp-ip-body .mp-byline{flex-wrap:nowrap;gap:4px;margin-block:-7px}
+#mp-route-lab .mp-ip-body h2{font-size:19px}
+#mp-route-lab .mp-ip-body p{font-size:14px;line-height:1.45;color:var(--soft)}
+#mp-route-lab :is(.mp-ip-example,.mp-ip-preview){display:grid;gap:4px}
+#mp-route-lab .mp-ip-example{background:var(--mat);border:1px solid var(--edge);border-radius:12px;padding:12px 14px}
+#mp-route-lab .mp-ip-body .mp-mono,#mp-route-lab .mp-ip-preview .mp-mono{color:var(--ac);font-size:13px}
+#mp-route-lab .mp-ip-example b,#mp-route-lab .mp-ip-preview b{font-size:15px;font-weight:600;color:var(--ink)}
+#mp-route-lab .mp-ip-body summary{cursor:pointer;color:var(--ac);padding-block:9px;font-weight:550}
+#mp-route-lab .mp-ip-body details p+p{margin-top:8px}
+#mp-route-lab .mp-ip-preview{padding-block:4px}
+#mp-route-lab .mp-ip-preview+.mp-ip-preview{margin-top:6px;padding-top:10px;border-top:1px solid var(--line)}

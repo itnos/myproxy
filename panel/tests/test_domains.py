@@ -59,6 +59,52 @@ def ip_lists(d,one,two,st,peers):
     assert all('domain' not in r and 'domain_suffix' not in r for r in rules if r.get('ip_cidr')==['1.0.0.10/32'])
     return dict(config,unknown='country:IL')
 
+def http_policy(mixed,st,peers,one,two):
+    mode=dict(confirmed='direct',uncertain='client')
+    d=N.domain_settings(dict(mixed,ipPolicy=mode,default='direct',unknown='direct'))
+    assert N.domain_direct(d)
+    assert N.domain_decision(d,two,'1.0.0.10')==('client','Microsoft')
+    for name in ('','1.1.1.2','only.example','cover.example'):
+        assert N.domain_decision(d,two,name)==('client',None)
+    assert N.domain_decision(d,one,'microsoft.com')==('country:IL','Microsoft')
+    for bad in (None,[],{},dict(mode,uncertain='direct'),dict(mode,uncertain='country:IL2'),
+                dict(mode,confirmed='guess'),dict(mode,confirmed=1),dict(mode,extra=1)):
+        reject(N.domain_settings,dict(d,ipPolicy=bad))
+    for yes,no in [('direct','client'),('direct','block'),('country:IL','client'),
+                   ('country:ZZ','block'),('client','client'),('block','country:IL')]:
+        candidate=N.domain_settings(dict(d,ipPolicy=dict(confirmed=yes,uncertain=no)))
+        raw,allowed,direct=N.domain_config(dict(st,domainRouting=candidate),peers)
+        cfg=json.loads(raw)
+        assert set(allowed)=={'10.8.1.1','10.8.1.2'}
+        assert direct==N.domain_direct(candidate)==(yes=='direct')
+        assert 'exit221' not in raw
+        checks=[r for r in cfg['route']['rules'] if r.get('outbound','').startswith('http-ip-')]
+        assert all(r['protocol']=='http' and r['network']=='tcp' for r in checks)
+        assert bool(checks)==(N.route_node(st,yes,1)!=N.route_node(st,no,1))
+        assert cfg['route']['rules'][-1]['action']=='reject'
+        assert all(o['server']=='127.0.0.1' for o in cfg['outbounds'] if o['type']=='socks')
+    check=N.verified_http
+    valid=b'GET /x?q=test HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: keep-alive\r\n\r\n'
+    assert check(valid,'1.1.1.1',80)==valid.replace(b'keep-alive',b'close')
+    assert check(b'HEAD / HTTP/1.1\r\nhOsT: 1.1.1.1:8080\r\n\r\n','1.1.1.1',8080)
+    assert check(valid,'1.1.1.2',80) is None
+    assert check(valid,'1.1.1.1',8080) is None
+    assert check(valid.replace(b'1.1.1.1',b'127.0.0.1'),'127.0.0.1',80) is None
+    for bad in [b'',b'example.com',b'1.1.1.1:443',b'01.1.1.1',b'1.1.1.1.',b'1.1.1.1:080',
+                b'1.1.1.1\r\nHOST: 1.1.1.1',b'1.1.1.1\r\nHost: test.org',b'1.1.1.1\nHost:test.org']:
+        assert check(valid.replace(b'1.1.1.1',bad),'1.1.1.1',80) is None
+    for extra in [b'Content-Length: 1',b'Transfer-Encoding: chunked',b'Upgrade: websocket',
+                  b'Proxy-Connection: keep-alive',b'X-Forwarded-Host: site.example',b' Host: 1.1.1.1',
+                  b'Connection: Upgrade',b'X-Test: '+b'x'*17000]:
+        assert check(valid[:-2]+extra+b'\r\n\r\n','1.1.1.1',80) is None
+    for req in [b'GET //site.example HTTP/1.1',b'GET http://site.example/x HTTP/1.1',
+                b'POST / HTTP/1.1',b'CONNECT 1.1.1.1:80 HTTP/1.1',b'GET / HTTP/1.0']:
+        assert check(req+valid[valid.index(b'\r\n'):],'1.1.1.1',80) is None
+    assert check(valid+valid,'1.1.1.1',80) is None
+    assert check(b'GET / HTTP/1.1\r\n\r\n','1.1.1.1',80) is None
+    print('PASS strict IP, direct rule isolation, conservative HTTP parsing and protected fallback')
+    return d
+
 def main():
     one,two,blocked='a'*24,'b'*24,'c'*24
     peers={'10.8.1.1':('CZ-Alex',one),'10.8.1.2':('CZ-Test',two),'10.8.1.3':('ZZ-New',blocked)}
@@ -71,6 +117,7 @@ def main():
                dict(list='b',target='direct',client='')])
     d=N.domain_settings(d)
     mixed=ip_lists(d,one,two,st,peers)
+    strict=http_policy(mixed,st,peers,one,two)
     assert d['lists'][0]['domains']==['microsoft.com','office.com','live.com','xn--e1afmkfd.xn--p1ai']
     assert N.domain_settings(d)==d
     for v in ['microsoft.com','a.b.microsoft.com','LOGIN.OFFICE.COM.','пример.рф','live.com']:
@@ -116,6 +163,10 @@ def main():
             assert C.run(dict(p,config=mixed,host='1.1.1.2'))['target']=='country:IL'
             assert C.run(dict(p,config=dict(mixed,unknown='block'),host='1.1.1.2'))['target']=='block'
             assert C.run(dict(p,config=mixed,host='other.org',destination='1.0.0.2'))['target']=='country:IL'
+            assert C.run(dict(p,config=strict,host='1.1.1.2'))==dict(confirmed='direct',target='country:CZ',name=None)
+            assert C.run(dict(p,config=strict,host='1.1.1.1'))==dict(target='country:IL',name='Microsoft')
+            assert C.run(dict(p,config=strict,host='1.1.1.2',ref=blocked))==dict(blocked=True,target='block')
+            reject(C.run,dict(q,rev=10,config=dict(strict,enabled=True)))
             assert C.run(dict(p,ref=blocked))['blocked']
             assert C.run(dict(p,ref=two,host='other.test'))['target']=='country:CZ'
             assert not fetch.called
@@ -153,14 +204,14 @@ def main():
     import test_settings
     with tempfile.TemporaryDirectory() as root:
         original,events,_,_=test_settings.fixture(Path(root))
-        saved=dict(original,domainRouting=dict(mixed,enabled=True))
+        saved=dict(original,domainRouting=dict(strict,enabled=True))
         blob=T.seal(T.serial(saved),phrase:=secrets.token_urlsafe(22))
         def restore(op,**kw):return C.run(dict(op=op,rev=7,archive=blob,phrase=phrase,**kw))
         assert restore('settings_preview')['domains']==3
         sel=dict(servers=[],rules=[],default=False,domains=True)
         review=restore('settings_plan',selection=sel)
         restore('settings_restore',selection=sel,token=review['token'],confirm=True)
-        assert N.settings()['domainRouting']==mixed and N.settings()['nodes']==original['nodes']
+        assert N.settings()['domainRouting']==strict and N.settings()['nodes']==original['nodes']
         print('PASS IPv4, CIDR validation, overlapping personal rules, literal fallback, preview and backup')
         print('PASS bulk domain lists, privacy, rule order, preview, fail closed, rollback, session, independent restore')
 if __name__=='__main__':main()
