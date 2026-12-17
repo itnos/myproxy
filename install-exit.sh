@@ -1,8 +1,8 @@
 #!/bin/bash
-# MyProxy v1.1.0. Only verified regular files are materialized.
+# MyProxy v1.1.1. Only verified regular files are materialized.
 set -euo pipefail
 umask 077
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+if [[ ${1:-} != --check ]]; then export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; fi
 export LC_ALL=C.UTF-8
 
 if [[ ${1:-} != --check ]]; then
@@ -10,8 +10,11 @@ if [[ ${1:-} != --check ]]; then
   [[ "$(uname -s)" = Linux && "$(uname -m)" = x86_64 && -c /dev/net/tun && -d /run/systemd/system ]] || { echo 'Сервер не подходит. Нужен VPS с Debian 13 на Intel или AMD. Попросите хостинг проверить поддержку TUN и systemd.'; exit 1; }
   if ! command -v python3 >/dev/null || ! command -v curl >/dev/null || ! command -v ip >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
     export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
-    apt-get -qq update
-    apt-get -y --no-remove --no-install-recommends install python3 curl iproute2 ca-certificates
+    echo 'MyProxy · Устанавливаю недостающие программы для загрузки и проверки файлов.'
+    if ! apt-get -qq update || ! apt-get -y --no-remove --no-install-recommends install python3 curl iproute2 ca-certificates; then
+      echo 'Не удалось установить нужные программы. Проверьте доступ сервера к репозиториям Debian и повторите запуск.' >&2
+      exit 1
+    fi
   fi
   dir=$(mktemp -d /root/mp-install.XXXXXXXX)
 else
@@ -19,7 +22,13 @@ else
 fi
 trap 'rm -rf -- "$dir"' EXIT
 cd "$dir"
-curl --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 --max-filesize 4194304 -fsSL 'https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.1.0' -o source.tar.gz
+archive='https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.1.1'
+if command -v curl >/dev/null; then
+  curl -q --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 --max-filesize 4194304 -fsSL "$archive" -o source.tar.gz
+else
+  wget --https-only -nv -T 30 -t 3 -O source.tar.gz "$archive"
+  [[ $(wc -c <source.tar.gz) -le 4194304 ]] || exit 1
+fi
 python3 -IB - <<'PY'
 import hashlib, pathlib, tarfile
 files={
@@ -40,7 +49,7 @@ with tarfile.open('source.tar.gz','r:gz') as arc:
         path.parent.mkdir(parents=True,exist_ok=True)
         path.write_bytes(data)
 if files:raise SystemExit('Missing files: '+str(list(files)))
-print('PASS MyProxy v1.1.0 SHA-256')
+print('PASS MyProxy v1.1.1 SHA-256')
 PY
 if [[ ${1:-} = --check ]]; then exit 0; fi
 [[ "$#" -ge 3 && -t 0 ]] || { echo 'Используйте команду из панели в интерактивной консоли выходного VPS.'; exit 1; }

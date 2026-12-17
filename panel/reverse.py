@@ -24,13 +24,9 @@ def release():
     meta=json.loads((N.BASE/'repository.json').read_text())
     check(re.fullmatch('[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',meta['repo']) and
           re.fullmatch(r'v\d+\.\d+\.\d+',meta['ref']) and re.fullmatch('[0-9a-f]{64}',meta['sha256']),'Проверьте настройки релиза.')
-    return 'https://raw.githubusercontent.com/'+meta['repo']+'/'+meta['ref']+'/install-exit.sh',meta['sha256']
+    return 'https://raw.githubusercontent.com/'+meta['repo']+'/'+meta['ref']+'/setup.sh'
 def command(*args):
-    url,sha=release()
-    return ('(set -eu; umask 077; f=$(mktemp); trap \'rm -f -- "$f"\' EXIT; '
-            'curl --proto "=https" --tlsv1.2 -fsSL --retry 2 -o "$f" '+url+
-            ' && echo "'+sha+'  $f" | sha256sum -c - && bash "$f" '+
-            shlex.join([gateway(),*map(str,args)])+')')
+    return 'bash <(wget -nv -O- '+release()+') --exit '+shlex.join([gateway(),*map(str,args)])
 def store(q):
     f=N.ROOT/'pending.json'
     if q is None:f.unlink(missing_ok=True)

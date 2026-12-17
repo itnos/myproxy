@@ -1,8 +1,8 @@
 #!/bin/bash
-# MyProxy v1.1.0. Only verified regular files are materialized.
+# MyProxy v1.1.1. Only verified regular files are materialized.
 set -euo pipefail
 umask 077
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+if [[ ${1:-} != --check ]]; then export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; fi
 export LC_ALL=C.UTF-8
 if [[ ${1:-} != --check && ${1:-} != --reset-password && "$(id -u)" = 0 ]]; then
   if ! command -v docker >/dev/null || [[ -z "$(docker ps -q 2>/dev/null)" ]]; then
@@ -16,8 +16,11 @@ if [[ ${1:-} != --check ]]; then
   [[ "$(uname -s)" = Linux && "$(uname -m)" = x86_64 && -c /dev/net/tun && -d /run/systemd/system ]] || { echo 'Сервер не подходит. Нужен VPS с Debian 13 на Intel или AMD. Попросите хостинг проверить поддержку TUN и systemd.'; exit 1; }
   if ! command -v python3 >/dev/null || ! command -v curl >/dev/null || ! command -v ip >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
     export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
-    apt-get -qq update
-    apt-get -y --no-remove --no-install-recommends install python3 curl iproute2 ca-certificates
+    echo 'MyProxy · Устанавливаю недостающие программы для загрузки и проверки файлов.'
+    if ! apt-get -qq update || ! apt-get -y --no-remove --no-install-recommends install python3 curl iproute2 ca-certificates; then
+      echo 'Не удалось установить нужные программы. Проверьте доступ сервера к репозиториям Debian и повторите запуск.' >&2
+      exit 1
+    fi
   fi
   dir=$(mktemp -d /root/mp-install.XXXXXXXX)
 else
@@ -25,7 +28,13 @@ else
 fi
 trap 'rm -rf -- "$dir"' EXIT
 cd "$dir"
-curl --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 --max-filesize 4194304 -fsSL 'https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.1.0' -o source.tar.gz
+archive='https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.1.1'
+if command -v curl >/dev/null; then
+  curl -q --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 --max-filesize 4194304 -fsSL "$archive" -o source.tar.gz
+else
+  wget --https-only -nv -T 30 -t 3 -O source.tar.gz "$archive"
+  [[ $(wc -c <source.tar.gz) -le 4194304 ]] || exit 1
+fi
 python3 -IB - <<'PY'
 import hashlib, pathlib, tarfile
 files={
@@ -43,8 +52,8 @@ files={
   "network.py": "4ba1ccdc5862e6e15de3eeefd0c82ebc9a0493d5b03184c313be585e1a9d3f28",
   "nginx-ip.in": "46b9219e2d5969bf41357d2c3e4777600f94c13d2ea3f12f4be5a21eebc5049d",
   "relay.py": "6f969eaf890b097c634b0ff60001a2d7c91e77ed6e4961d727816890b47a5e10",
-  "repository.json": "61b7bcf16a3797a411a37eaa42578bcd9f3ce7752c6540db6abc5f8d4ed0b674",
-  "reverse.py": "f0ca1a1c4049bf36df49b0fe91058d6a37a6efcf0830835d351d03ddb8eb7d07",
+  "repository.json": "53d8a99e1ef3fefa0b215af5229098a713a0443b5fc70ac9bdaa3af00f41433e",
+  "reverse.py": "dbeeeaa69c6341464ea94fbbebbe776300d6db36e04be41bed85ceea8a3db165",
   "reverse_exit.py": "b8890d6e8529363819be0666d6875c23b5dac24893273c0325d64ba9ccf0b8c1",
   "sshops.py": "ee3a913ea77b97f1b1f5ce0c9c81af446b174d478686bcc8cf45a126fa2ea0f7",
   "static/admin.html": "018919517cf79f08225eb06cbd77e55decd285489ea2eb13cf9098cbf4818aad",
@@ -52,7 +61,7 @@ files={
   "static/studio.css": "398733a131275c2449966ffb92ac6c1fdfc97917785b5f41d9d238d10a9e50f2",
   "static/studio.html": "5a50fa854efee26a36c5de4137e9d990b5e3a5538465753e34f3768de2276975",
   "static/studio.js": "578914f1916222138b8e89feb8770c2428bf2ea546b23df717fbf705f573061f",
-  "tests/test_features.py": "3459afc9c074fa1ef9c343e81f692461632deeb84d247a12e91aab8c4afeee17",
+  "tests/test_features.py": "5c7a38938542c854d21bfa079fd5cd6da01d6d15293b9d4495bd8d76899ed727",
   "tests/test_ingress.py": "c545d4d450b18c26b5eb081628aeca357d1e00f571a2c28d78804523fd814683",
   "tests/test_net.py": "045db29920ba83c4ee6d7631b7d95b50ebb16039c9533e7784cb7b5b46016dab",
   "tests/test_pair.py": "b265fb134a56da0c23c82b709eee055076698e2a36db39c74627535bceb3beae",
@@ -76,7 +85,7 @@ with tarfile.open('source.tar.gz','r:gz') as arc:
         path.parent.mkdir(parents=True,exist_ok=True)
         path.write_bytes(data)
 if files:raise SystemExit('Missing files: '+str(list(files)))
-print('PASS MyProxy v1.1.0 SHA-256')
+print('PASS MyProxy v1.1.1 SHA-256')
 PY
 if [[ ${1:-} = --check ]]; then exit 0; fi
 mode=install

@@ -32,6 +32,9 @@ def main(d):
     C.probe=lambda n,s:True
     request=dict(op='invite',host='9.9.9.9',name='CZ-01',code='CZ',prefix='CZ',rev=1)
     result=C.run(request)
+    assert result['command'].startswith('bash <(wget -nv -O- https://raw.githubusercontent.com/')
+    assert '/setup.sh) --exit 8.8.8.8 join 9.9.9.9 ' in result['command']
+    assert 'sha256sum' not in result['command']
     denied(C.run,request)
     assert result['token'] not in result['command']+(d/'pending.json').read_text()+str(P.view())
     C.run(dict(op='revoke',id=result['pending']['id'],rev=1))
