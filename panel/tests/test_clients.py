@@ -76,6 +76,7 @@ def clients(root):
     files,runtime,events=load_lab(root)
     before=T.live_files()
     assert len(N.client_rows(N.settings()))==4
+    assert all(row['entry'] is None for row in N.client_rows(N.settings()))
     rejected(request,'client_add',name='IL-A')
     rejected(request,'client_add',name='Name\n[Peer]')
     assert before==T.live_files()
@@ -88,6 +89,7 @@ def clients(root):
     assert runtime[key]==client['client_ip']
     item=N.client_rows(N.settings())[-1]
     assert item['code']=='CZ' and item['ref']==N._ref(key)
+    assert item['entry']==created['endpoint']
     print('PASS shared table, new /32, key pair, guest-only vpn URL, QR sequence, router configuration and AWG fields')
     # Simulate a change made in the official app while the browser was open.
     q=dict(ref=item['ref'],previous=item['name'],address=item['address'])
@@ -97,6 +99,7 @@ def clients(root):
     rejected(request,'client_pause',**q)
     q['previous']='IL-Changed'
     assert N.client_rows(N.settings())[-1]['code']=='IL'
+    assert N.client_rows(N.settings())[-1]['entry']==created['endpoint']
     conf=files[0][T.FILES[0]]
     request('client_rename',name='CZ-New',**q)
     q['previous']='CZ-New'
@@ -107,13 +110,18 @@ def clients(root):
     assert N.assignments(N.settings(),N.read_peers())[q['address']] is None and key in runtime
     assert q['address'] not in N.classifier(N.assignments(N.settings(),N.read_peers()))
     data=T.serial(N.settings())
-    assert T.with_pauses({},data,[q['ref']])['paused']==[q['ref']] and T.with_pauses({},data,[])=={}
+    restored=T.with_client_state({},data,[q['ref']])
+    assert restored['paused']==[q['ref']] and T.with_client_state({},data,[])=={}
+    assert restored['clientEntries']=={q['ref']:created['endpoint']}
     request('client_resume',**q)
     assert N.assignments(N.settings(),N.read_peers())[q['address']]==3
     assert conf==files[0][T.FILES[0]]
     request('client_pause',**q)
     prev=T.live_files()
+    N.save(dict(N.settings(),endpoint=dict(domain='new.example.com',useVPN=True)))
     preview=request('client_prepare',**q)
+    assert preview['endpoint']=='new.example.com:51001'
+    assert N.client_rows(N.settings())[-1]['entry']==created['endpoint']
     changed=check_profile(preview,prev)
     token=preview['replacement']
     assert changed['client_pub_key']==token['public'] and changed['client_priv_key']!=client['client_priv_key']
@@ -124,12 +132,14 @@ def clients(root):
     with patch.object(N,'save',side_effect=OSError('disk full')):
         rejected(request,'client_rotate',**confirm)
     assert T.live_files()==prev and key in runtime and token['public'] not in runtime
+    assert N.settings()['clientEntries']=={q['ref']:created['endpoint']}
     request('client_rotate',**confirm)
     rejected(request,'client_rotate',**confirm)
     assert key not in runtime and len(runtime)==5
     key=token['public']
     assert runtime[key]==q['address'] and N.client_rows(N.settings())[-1]['paused']
     q['ref']=N._ref(key)
+    assert N.settings()['clientEntries']=={q['ref']:preview['endpoint']}
     request('client_resume',**q)
     assert N.assignments(N.settings(),N.read_peers())[q['address']]==3
     print('PASS inactive replacement, tamper/expiry checks, same address, preserved pause, rollback and replay rejection')
@@ -139,12 +149,52 @@ def clients(root):
         rejected(request,'client_delete',confirm='CZ-New',**q)
     assert T.live_files()==old and key in runtime
     request('client_delete',confirm='CZ-New',**q)
+    assert not N.settings().get('clientEntries')
     assert key not in runtime and len(runtime)==4 and key not in json.dumps(T.live_files())
     assert T.profile_parts(T.live_files())[1].keys()==T.profile_parts(before)[1].keys()
     assert T.protocol('S3 = 0\nH4 = 120-150\n')[1]=='2'
     assert T.protocol('# I1 = <r 5>\n')[1]=='1.5'
     print('PASS app edits, stale data, rename without private key, pause/resume, delete confirmation and rollback')
     assert len(events)>0
+
+def issued(root):
+    files,runtime,events=load_lab(root)
+    st=N.settings()
+    old=copy.deepcopy(files)
+    items=N.client_rows(st)
+    item=items[0]
+    q=dict(ref=item['ref'],previous=item['name'],address=item['address'])
+    initial=P.gateway()+':51001'
+    st['endpoint']=dict(domain='vpn.example.com',useVPN=True)
+    N.save(st)
+    entry='vpn.example.com:51001'
+    assert not any(c['entry'] for c in N.client_rows(st))
+    with patch.object(N,'apply',side_effect=AssertionError('must not apply routes')), \
+         patch.object(T,'live_files',side_effect=AssertionError('must not read private files')):
+        for bad in [dict(ref=items[1]['ref']),dict(previous='wrong'),dict(address=items[1]['address']),
+                    dict(endpoint=initial),dict(endpoint='other.example.com:51001')]:
+            rejected(request,'client_issued',**dict(dict(q,endpoint=entry),**bad))
+        request('client_issued',**q,endpoint=entry)
+        with patch.object(N,'save',side_effect=AssertionError('duplicate')):
+            request('client_issued',**q,endpoint=entry)
+        assert N.settings()['rev']==st['rev']
+        assert N.settings()['clientEntries']=={item['ref']:entry}
+        N.save(dict(N.settings(),endpoint=dict(domain='vpn.example.com',useSite=True,useVPN=False)))
+        assert N.client_rows(N.settings())[0]['entry']==entry
+        rejected(request,'client_issued',**q,endpoint=entry)
+        request('client_issued',**q,endpoint=initial)
+        assert N.client_rows(N.settings())[0]['entry']==initial
+        assert files==old
+    other=items[1]['ref']
+    data=dict(routes=dict(clientEntries={item['ref']:entry,other:initial}))
+    assert T.with_client_state({},data,[other])['clientEntries']=={other:initial}
+    assert T.with_client_state({},dict(routes={}),[other])=={}
+    assert T.with_client_state(data['routes'],dict(routes={}),[other])['clientEntries']=={item['ref']:entry}
+    for bad in ['x',None,'https://vpn.example.com:53','example.com:0','vpn.example.com:65536','1.2.3.999:8000']:
+        data['routes']['clientEntries'][other]=bad
+        rejected(T.with_client_state,{},data,[other])
+    print('PASS per-key endpoints, unknown existing profiles, local export, no private files or route changes, validated restore')
+
 def sites(root):
     files,active,events=load_lab(root)
     I.WEBROOT=root/'webroot';I.WEBROOT.mkdir()
@@ -230,12 +280,14 @@ def move(root):
     files,active,events=load_lab(root)
     st=N.settings()
     st['endpoint']=dict(domain='vpn.example.com',useVPN=True,useSite=True,port=51826)
+    st['clientEntries']={r['ref']:'old.example.com:51826' for r in N.client_rows(st)}
     N.save(st)
     password=lab.secrets.token_urlsafe(24)
     archive=request('export',phrase=password)['archive']
     request('settings_reset',confirm='ОЧИСТИТЬ')
     fresh=N.settings()
     assert fresh.pop('endpoint')==st['endpoint']
+    assert fresh.pop('clientEntries')==st['clientEntries']
     N.save(fresh)
     key=lab.key()
     files[0]=dict(zip(T.FILES,[f'[Interface]\nAddress = 10.8.1.0/24\nListenPort = 50501\nPrivateKey = {key}\n',
@@ -253,8 +305,9 @@ def move(root):
         reply=request('restore',**q,confirm=P.gateway(),token=a['token'],clients=[a['profiles'][0]['id']],keepPort=True)
         assert reply['port']==51826 and port.call_args.args==(51826,)
         assert N.settings()['endpoint']==dict(domain='vpn.example.com',useSite=False,useVPN=False,port=51826)
+        assert N.settings()['clientEntries']=={a['profiles'][0]['id']:'old.example.com:51826'}
     print('PASS migration with optional previous UDP port, conflict refusal, domain off until DNS is ready')
 
 if __name__=='__main__':
-    for test in (clients,sites,move):
+    for test in (clients,issued,sites,move):
         with tempfile.TemporaryDirectory() as tmp:test(Path(tmp))

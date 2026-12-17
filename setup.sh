@@ -1,13 +1,13 @@
 #!/bin/bash
-# MyProxy v1.3.1. Parse the whole function before running anything.
+# MyProxy v1.3.2. Parse the whole function before running anything.
 myproxy_setup() (
   set -euo pipefail
   umask 077
-  local file=install.sh expected='f79c60c563a605c8ab4435137ab7d0aeee1cb276300631bb65e431a14785b740' url tmp
+  local file=install.sh expected='c6b40bd8aa83fc484a472fb6d0a31cc7dde2dc64edf037ea38358d6ac0420047' url tmp
   if [[ "$#" -gt 0 && "$1" == --exit ]]; then
     shift
     file=install-exit.sh
-    expected='30ee05892089f160235f772d7fcbda5413ce0ee01b0aa5e8d673d34dbd19a1bf'
+    expected='cc164845b1dfeae5efc442e4e98cb8638ee9ec83ad887a5a0d78eed515300d19'
   fi
   if [[ "$#" -eq 0 || "$1" != --check ]]; then
     export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -31,10 +31,10 @@ fi
       apt-get -y --no-remove --no-install-recommends install wget ca-certificates
     fi
   fi
-  url="https://raw.githubusercontent.com/itnos/myproxy/v1.3.1/$file"
+  url="https://raw.githubusercontent.com/itnos/myproxy/v1.3.2/$file"
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
-  echo "MyProxy v1.3.1 · Загружаю и проверяю установщик."
+  echo "MyProxy v1.3.2 · Загружаю и проверяю установщик."
   if command -v wget >/dev/null; then
     wget --https-only -nv -T 30 -t 3 -O "$tmp/run.sh" "$url" || {
       echo 'Не удалось скачать установщик с GitHub. Проверьте интернет на сервере и повторите запуск.' >&2

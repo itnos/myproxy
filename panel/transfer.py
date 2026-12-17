@@ -242,7 +242,7 @@ def restore_clients(q,data,st):
     verify_profile_token(q,current)
     check(q.get('confirm') is True and q.get('clients'),'Подтвердите возврат выбранных клиентов.')
     selected=selected_profiles(q['clients'],items,existing)
-    return append_profiles(with_pauses(st,data,q['clients']),current,existing,selected)
+    return append_profiles(with_client_state(st,data,q['clients']),current,existing,selected)
 def public_key(sk):
     return cmd(N.B/'musl',N.B/'awg','pubkey',data=R.key(sk)+'\n',masked=True)
 def global_ip(value,v):
@@ -372,6 +372,7 @@ def replace_settings(st,fresh,links,keep,reset=False):
     # Store originals of affected local tunnels temporarily, never Amnezia files
     # or the uploaded backup. Existing matching tunnels continue to run.
     if 'paused' in st:fresh['paused']=st['paused']
+    if 'clientEntries' in st:fresh['clientEntries']=st['clientEntries']
     if 'endpoint' in st:fresh['endpoint']=st['endpoint']
     undo={}
     for key in sorted((set(st['nodes'])|set(fresh['nodes']))-keep):
@@ -563,7 +564,7 @@ def transfer(q,st,c):
     check(q['op']=='restore' and q.get('confirm')==P.gateway(),'Введите IPv4 нового входа.')
     verify_profile_token(q,previous)
     files=subset(files,q.get('clients'))
-    fresh=with_pauses(fresh,data,q['clients'])
+    fresh=with_client_state(fresh,data,q['clients'])
     keep=q.get('keepPort') is True
     if keep:
         check(summary['canKeep'],'Старый порт недоступен. Снимите галочку сохранения порта или проверьте копию заново.')
@@ -600,14 +601,40 @@ def transfer(q,st,c):
 
 # The Amnezia application is another writer. Always read its current files,
 # use its clientId and /32 peer format, and compare both files before saving.
-CLIENT_OPS=('client_add','client_rename','client_pause','client_resume','client_delete','client_prepare','client_rotate')
+CLIENT_OPS=('client_add','client_rename','client_pause','client_resume','client_delete','client_prepare','client_rotate','client_issued')
 AWG_FIELDS='Jc Jmin Jmax S1 S2 S3 S4 H1 H2 H3 H4 I1 I2 I3 I4 I5 HeaderProtectionKey ContentPaddingAddition RekeyAfterTime RekeyTimeout RejectAfterTime KeepaliveTimeout MaxHandshakeAttempts RandomTrailers DisableCookies'.split()
 
-def with_pauses(st,data,selected):
+def valid_entry(value):
+    if not isinstance(value,str) or len(value)>226:return False
+    host,_,port=value.rpartition(':')
+    if not re.fullmatch('[1-9][0-9]{0,4}',port) or int(port)>65535:return False
+    try:return str(ip.IPv4Address(host))==host
+    except ValueError:
+        try:return I.domain_name(host)==host
+        except I.Stop:return False
+
+def with_entry(st,ref,value):
+    # A profile's Endpoint is a snapshot, not the current VPN preference or
+    # the peer's observed remote address. Never store any client key here.
+    entries=dict(st.get('clientEntries',{}))
+    if value is None:entries.pop(ref,None)
+    else:entries[ref]=value
+    return dict(st,clientEntries=entries)
+
+def with_client_state(st,data,selected):
     paused=data.get('routes',{}).get('paused',[])
     check(type(paused) is list and all(valid_ref(x) for x in paused),'Повреждён список приостановленных клиентов.')
     refs=set(st.get('paused',()))|set(paused).intersection(selected)
-    return dict(st,paused=sorted(refs)) if refs else st
+    if refs:st=dict(st,paused=sorted(refs))
+    saved=data.get('routes',{}).get('clientEntries',{})
+    check(isinstance(saved,dict),'Повреждены адреса входа в копии.')
+    labels={ref:saved[ref] for ref in selected if ref in saved}
+    check(all(valid_ref(k) and valid_entry(v) for k,v in labels.items()),'Проверьте адреса входа выбранных клиентов в копии.')
+    if labels or st.get('clientEntries'):
+        entries=dict(st.get('clientEntries',{}))
+        for ref in selected:entries.pop(ref,None)
+        st=dict(st,clientEntries={**entries,**labels})
+    return st
 
 def valid_ref(s):
     return isinstance(s,str) and re.fullmatch('[0-9a-f]{24}',s)
@@ -685,31 +712,32 @@ def encode_profile(name,net,addr,head,files,host,port):
     row=dict(clientId=public,userData=dict(clientName=name,creationDate=created))
     return guest,dict(name=name,address=addr,row=row,block=block,key=public)
 
-def rotation_token(st,current,ref,public,until):
+def rotation_token(st,current,ref,public,until,entry):
     # Only a short-lived proof and the new PUBLIC key come back from the browser.
-    payload=json.dumps([st['rev'],ref,public,until,current],sort_keys=True).encode()
+    payload=json.dumps([st['rev'],ref,public,until,entry,current],sort_keys=True).encode()
     return hmac.new(PREVIEW_KEY,b'rotate:'+payload,'sha256').hexdigest()
 
 def rotate_profile(q,st,current,items,head,ref):
     target=items[ref]
     endpoint=I.endpoint(st)
     check(endpoint['ready'],'Проверьте порт VPN перед заменой ключа.')
+    entry=f"{endpoint['host']}:{endpoint['port']}"
     if q['op']=='client_prepare':
         net=ip.IPv4Interface(fields(head)['Address'])
         guest,v=encode_profile(target['name'],net,target['address'],head,current,endpoint['host'],endpoint['port'])
         until=int(time.time())+600
         public=v['key']
-        guest['replacement']=dict(until=until,public=public,token=rotation_token(st,current,ref,public,until))
+        guest['replacement']=dict(until=until,public=public,token=rotation_token(st,current,ref,public,until,entry))
         return guest
     public=q.get('public');until=q.get('until');token=q.get('token')
     check(q.get('confirm')==target['name'],'Для замены ключа введите имя клиента.')
     check(type(until) is int and time.time()<until and isinstance(public,str) and len(public)==44 and
-          isinstance(token,str) and hmac.compare_digest(token.encode(),rotation_token(st,current,ref,public,until).encode()),
+          isinstance(token,str) and hmac.compare_digest(token.encode(),rotation_token(st,current,ref,public,until,entry).encode()),
           'Срок подтверждения истёк или данные изменились. Не используйте этот файл. Подготовьте новый ключ ещё раз.')
     check(N._ref(public) not in items,'Такой клиент уже есть.')
     psk=R.key(current[FILES[4]].strip())
     block=f"[Peer]\nPublicKey = {public}\nPresharedKey = {psk}\nAllowedIPs = {target['address']}/32\n\n"
-    return edit_profile(st,current,items,head,ref,None,dict(target,key=public,block=block))
+    return edit_profile(st,current,items,head,ref,None,dict(target,key=public,block=block,entry=entry))
 
 def edit_profile(st,current,items,head,ref,new_name,replacement=None):
     target=items[ref]
@@ -719,8 +747,10 @@ def edit_profile(st,current,items,head,ref,new_name,replacement=None):
     result=current.copy()
     fresh=dict(st,rev=st['rev']+1)
     if new_name is None:
+        fresh=with_entry(fresh,ref,None)
         peers=[v for k,v in items.items() if k!=ref]
         if replacement:
+            fresh=with_entry(fresh,N._ref(replacement['key']),replacement['entry'])
             peers.append(replacement)
             for row in rows:
                 if row['clientId']==key:row['clientId']=replacement['key']
@@ -765,6 +795,21 @@ def edit_profile(st,current,items,head,ref,new_name,replacement=None):
 
 def manage_client(q,st,c):
     op=q['op']
+    if op=='client_issued':
+        # The old file and the rewritten one stay in the browser. Accept only
+        # the endpoint already configured for this revision, never an arbitrary label.
+        ref=q.get('ref')
+        peers=N.read_peers()
+        check(valid_ref(ref) and isinstance(q.get('address'),str) and
+              peers.get(q['address'])==(q.get('previous'),ref),'Клиент изменился. Обновите данные.')
+        prefs=I.endpoint(st)
+        entry=f"{prefs['host']}:{prefs['port']}"
+        check(prefs['ready'] and q.get('endpoint')==entry,'Адрес входа изменился. Подготовьте конфиг заново.')
+        if st.get('clientEntries',{}).get(ref)!=entry:
+            # Serialized by the controller lock. This annotation does not
+            # change the routing revision or cause a firewall refresh.
+            N.save(with_entry(st,ref,entry))
+        return dict(ok=True)
     current=live_files()
     head,items=profile_parts(current)
     if op=='client_add':
@@ -774,7 +819,7 @@ def manage_client(q,st,c):
         endpoint=I.endpoint()
         check(endpoint['ready'],'Проверьте внешний порт в настройках подключения.')
         guest,v=encode_profile(name,net,address,head,current,endpoint['host'],endpoint['port'])
-        append_profiles(st,current,items,[v])
+        append_profiles(with_entry(st,N._ref(v['key']),guest['endpoint']),current,items,[v])
         return guest
     ref=q.get('ref')
     check(valid_ref(ref) and ref in items and q.get('address')==items[ref]['address'] and

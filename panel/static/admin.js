@@ -114,6 +114,12 @@
     stamp.append(make('small','mp-mini',handshakeDate.format(date)))
     return stamp
   }
+  function clientCell(css,caption,value){
+    const cell=make('td',css),label=make('span','mp-caption',caption)
+    label.setAttribute('aria-hidden','true')
+    cell.append(label,value)
+    return cell
+  }
   function renderClients(){
     const body=el('clients'), rows=document.createDocumentFragment()
     const n=db.clients.length
@@ -126,14 +132,14 @@
       const name=make('th','mp-client-name')
       name.append(bt(c.name,()=>clientCard(c),'mp-peer-link'))
       name.scope='row'
-      const dest=make('td','mp-dest',c.paused?'На паузе':target(c.code))
+      const entry=clientCell('mp-peer-entry','Вход',c.entry||'—')
+      entry.title=c.entry?'Адрес в последнем конфиге MyProxy':'Нет данных о выданном конфиге'
+      if(!c.entry)entry.classList.add('mp-muted')
+      const dest=clientCell('mp-dest','Выход',c.paused?'На паузе':target(c.code))
       if(c.paused||!c.code||!active(c.code))dest.classList.add('mp-muted')
-      tr.append(name,make('td','mp-mono',c.address),dest)
+      tr.append(name,make('td','mp-mono',c.address),entry,dest)
       for(const [caption,value] of [['Скачано',traffic(c.downloadBytes)],['Отправлено',traffic(c.uploadBytes)],['Последняя связь',lastContact(c.lastHandshake)]]){
-        const cell=make('td','mp-figure'),label=make('span','mp-caption',caption)
-        label.setAttribute('aria-hidden','true')
-        cell.append(label,value)
-        tr.append(cell)
+        tr.append(clientCell('mp-figure',caption,value))
       }
       rows.append(tr)
     }
@@ -609,7 +615,7 @@
     }
   }
   async function rewriteLocal(original,c,a){
-    const info={name:c.name,address:c.address,endpoint:a.host+':'+a.port,local:true,paused:c.paused}
+    const info={name:c.name,address:c.address,endpoint:a.host+':'+a.port,local:true,paused:c.paused,ref:c.ref}
     let profile,awg,client,conf=original
     if(original.trim().startsWith('vpn://')){
       const payload=bytes64(original.trim().slice(6))
@@ -661,7 +667,8 @@
   }
   function clientCard(c){
     screen(c.name,'Клиент Amnezia')
-    summary(c.address+' · '+(c.paused?'На паузе':target(c.code)))
+    summary('IP в VPN · '+c.address+'\nВход · '+(c.entry||'—')+'\nВыход · '+(c.paused?'На паузе':target(c.code)))
+    fields.lastElementChild.style.whiteSpace='pre-line'
     option('Скачать конфиг','Для AmneziaVPN или роутера. Адрес и порт берутся из настроек.',()=>clientConfig(c))
     option('Переименовать','Изменить имя и маршрут по префиксу.',()=>clientEditor(c))
     option(c.paused?'Возобновить доступ':'Приостановить доступ',
@@ -705,9 +712,28 @@
     const router=mode==='router'
     const pending=info.replacement,original=info.original
     screen(pending?'Новый ключ готов':info.local?'Скачать конфиг':'Клиент создан',pending?'Ещё не активирован':info.local?'Ключ сохранён':'Сохраните ключ')
+    // Locally rewritten profiles never leave this browser. Record only the
+    // address on export. A preview, a cancelled rotation or a rejected file
+    // must not replace the previously issued address.
+    function issued(){
+      if(!info.local||info.recording)return
+      info.recording=api({op:'client_issued',...identity(info),endpoint:info.endpoint})
+        .then(()=>{
+          if(info.recordError){info.recordError='';notice('error','')}
+        },()=>{
+          info.recording=null
+          info.recordError='Не удалось сохранить адрес в списке клиентов. Обновите данные и проверьте настройки входа.'
+          notice('error',info.recordError)
+        })
+    }
+    function download(name,value){
+      saveKey(name,value)
+      issued()
+    }
     const close=()=>task(async()=>{
+      if(info.recording)await info.recording
       fields.replaceChildren()
-      await load(pending?'Замена отменена. Прежний ключ сохранён.':info.local?'Ключ на сервере остался прежним.':'Клиент добавлен в Amnezia.')
+      await load(info.recordError||(pending?'Замена отменена. Прежний ключ сохранён.':info.local?'Ключ на сервере остался прежним.':'Клиент добавлен в Amnezia.'))
     })
     el('back').onclick=close
     summary(info.name+' · '+info.address+'\n'+info.endpoint+' · '+(original?.paused||info.paused?'На паузе':target(routeFor(info.name))))
@@ -723,14 +749,18 @@
     if(info.vpn)fields.append(tabs)
     const file=info.name.replace(/[^A-Za-z0-9_-]/g,'').slice(0,15)||'AmneziaWG'
     if(router){
-      main('Скачать .conf',()=>saveKey(file+'.conf',info.conf))
+      main('Скачать .conf',()=>download(file+'.conf',info.conf))
       detail('Импортируйте файл в роутер с поддержкой этой версии AmneziaWG. Обычный WireGuard не поддерживает все параметры.')
     }else{
       main('Скопировать ключ vpn://',async()=>{
-        try{await navigator.clipboard.writeText(info.vpn);notice('error','');say('wait','Ключ скопирован. Вставьте его в AmneziaVPN.')}
-        catch{copyBox('Ключ для AmneziaVPN',info.vpn);fields.querySelector('textarea').select()}
+        try{await navigator.clipboard.writeText(info.vpn);issued();notice('error','');say('wait','Ключ скопирован. Вставьте его в AmneziaVPN.')}
+        catch{
+          copyBox('Ключ для AmneziaVPN',info.vpn)
+          const box=fields.querySelector('textarea')
+          box.addEventListener('copy',issued,{once:true});box.select()
+        }
       })
-      fields.append(bt('Скачать .vpn',()=>saveKey(file+'.vpn',info.vpn),'mp-switch'))
+      fields.append(bt('Скачать .vpn',()=>download(file+'.vpn',info.vpn),'mp-switch'))
     }
     const codes=router?[info.conf]:info.qr
     const area=make('div','mp-codes')
@@ -740,6 +770,7 @@
     function frame(i){
       try{drawCode(codes[i],holder)}
       catch{holder.replaceChildren();actions.replaceChildren();note.textContent='Не удалось построить QR-код. Скачайте файл.';return}
+      if(i===codes.length-1)issued()
       note.textContent=codes.length===1?'Отсканируйте код в приложении.':'Код '+(i+1)+' из '+codes.length+'. Отсканируйте все части по очереди, не закрывая сканер AmneziaVPN.'
       actions.replaceChildren()
       if(i>0)actions.append(bt('Предыдущий код',()=>frame(i-1),'mp-switch'))

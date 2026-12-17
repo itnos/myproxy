@@ -179,8 +179,10 @@ def client_rows(st):
         # Server RX is the client's upload. Keep missing values distinct from zero.
         up,down=traffic.get(key,(None,None))
         last=handshakes.get(key,(None,))[0]
-        paused=_ref(key) in st.get('paused',())
-        rows.append(dict(address=addr,name=name,ref=_ref(key),paused=paused,code=classify(name,st),
+        ref=_ref(key)
+        paused=ref in st.get('paused',())
+        rows.append(dict(address=addr,name=name,ref=ref,paused=paused,code=classify(name,st),
+                         entry=st.get('clientEntries',{}).get(ref),
                          downloadBytes=down,uploadBytes=up,lastHandshake=last))
     return rows
 def namespace():

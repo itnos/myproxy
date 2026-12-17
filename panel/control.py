@@ -100,6 +100,7 @@ def probe(n,st):
 def public(st):
     out=json.loads(json.dumps(st))
     out.pop('paused',None)
+    out.pop('clientEntries',None)
     try:out['endpoint']=I.endpoint(st)
     except (I.Stop,OSError,ValueError):out['endpoint']=None
     out['pending']=P.view()
