@@ -569,3 +569,12 @@ body.private{background:light-dark(#f5f7fb,#101724)}
 #mp-route-lab .mp-dns-primary .mp-ic{width:27px;height:27px;padding:4px;border-radius:8px;color:var(--green);background:color-mix(in srgb,var(--green) 10%,transparent)}
 #mp-route-lab [data-route=dns] .mp-server-order:has(.mp-priorities:empty){padding:0;border:0;background:none}
 #mp-route-lab [data-route=dns] .mp-server-order .mp-priority-ops button:last-child{color:var(--bad)}
+#mp-route-lab .mp-dns-controls:empty{display:none}
+#mp-route-lab .mp-dns-order{background:var(--mat);border:1px solid var(--edge);border-radius:10px;padding:4px 11px}
+#mp-route-lab .mp-dns-order .mp-priorities{padding:0;margin:6px 0 10px;list-style:none}
+#mp-route-lab .mp-dns-order .mp-priority{grid-template-columns:23px minmax(0,1fr)}
+#mp-route-lab .mp-dns-order .mp-details{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 8px}
+#mp-route-lab .mp-dns-order .mp-info{margin-bottom:6px}
+#mp-route-lab .mp-dns-help{border-top:1px solid var(--edge);padding:5px 3px 0}
+#mp-route-lab .mp-dns-help .mp-info+.mp-info{margin-top:10px}
+#mp-route-lab [data-route=dns] .mp-failover-help summary{font-size:14px;padding-block:7px}

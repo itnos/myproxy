@@ -547,10 +547,40 @@ class ExitHealth:
 health=ExitHealth()
 dns_health=ExitHealth()
 _applied={}
-def dns_nodes(st):
+def dns_order(st):
+    # Older installations have no creation dates. Adopt numeric slot order
+    # once, then append registrations, including reuse of lower slot numbers.
+    available={int(k) for k in st.get('nodes',{}) if re.fullmatch(r'0|[1-9][0-9]{0,2}',str(k)) and int(k)<=220}
+    saved=st.get('dnsOrder',[])
+    order=[]
+    for n in saved if isinstance(saved,list) else ():
+        if type(n) is int and n in available:
+            order.append(n)
+            available.remove(n)
+    return order+sorted(available)
+
+def register_exit(st,n,row):
+    need(type(n) is int and 0<=n<=220,'Invalid exit ID')
+    order=dns_order(st)
+    if n not in order:order.append(n)
+    st['nodes'][str(n)]=row
+    st['dnsOrder']=order
+
+def dns_auto(d):
+    # The original setting was optional. Configured lists remain manual.
+    return 'dns' not in d or d['dns']=={'mode':'auto'}
+
+def dns_policy(st):
     d=st.get('domainRouting',{})
-    if not d.get('enabled') or 'dns' not in d:return set()
-    return set(d['dns']['servers']) | set(st['active'].values())
+    if not d.get('enabled'):return None
+    if dns_auto(d):return dict(mode='auto',servers=dns_order(st),delay=60)
+    policy=d['dns']
+    return policy if policy['servers'] else None
+
+def dns_nodes(st):
+    policy=dns_policy(st)
+    if not policy:return set()
+    return set(policy['servers']) | set(st['active'].values())
 
 def dns_probe(n):
     # The socket is pinned before any packet is sent. Never call the host
@@ -576,18 +606,18 @@ def dns_probe(n):
     except (OSError,ValueError,KeyError,AttributeError,RuntimeError):return False
 
 def dns_key(primary,policy):
+    if policy.get('mode')=='auto':return ('dns-auto',primary)
     return ('dns',primary,tuple(policy['servers']),policy['delay'])
 
 def applied_dns(st,primary):
     if primary is None:return None
-    policy=st['domainRouting']['dns']
-    return _applied.get(dns_key(primary,policy))
+    policy=dns_policy(st)
+    return _applied.get(dns_key(primary,policy)) if policy else primary
 
 def dns_node(st,primary):
     if type(primary) is not int or not 0<=primary<=220:return None
-    d=st.get('domainRouting',{})
-    if not d.get('enabled') or 'dns' not in d:return primary
-    policy=d['dns']
+    policy=dns_policy(st)
+    if not policy:return primary
     order=(primary,*(n for n in policy['servers'] if n!=primary))
     if any(type(n) is not int or not 0<=n<=220 or str(n) not in st['nodes'] for n in order):return None
     live=snapshot(st)['_healthy']['dns']
@@ -612,7 +642,7 @@ def snapshot(st):
     # Both listeners and all rules in this transaction use the same decision.
     if '_healthy' in st:return st
     live=observed(health,monitored(st),st)
-    if domain_enabled(st) and 'dns' in st['domainRouting']:
+    if dns_policy(st):
         live['dns']=observed(dns_health,dns_nodes(st),st)
     return dict(st,_healthy=live)
 
@@ -682,11 +712,12 @@ def domain_settings(d):
                  type(d['enabled']) is bool and domain_target(d['default']) and
                  domain_target(d['unknown']) and isinstance(d['lists'],list) and
                  isinstance(d['rules'],list))
-    if 'dns' in d:
+    if not dns_auto(d):
         dns=d['dns']
         domain_check(isinstance(dns,dict) and set(dns)=={'servers','delay'} and
                      type(dns['delay']) is int and dns['delay'] in DELAYS and
-                     isinstance(dns['servers'],list) and 1<=len(dns['servers'])<=32 and
+                     isinstance(dns['servers'],list) and len(dns['servers'])<=32 and
+                     (dns['servers'] or dns['delay']==60) and
                      all(type(n) is int and 0<=n<=220 for n in dns['servers']) and
                      len(set(dns['servers']))==len(dns['servers']),
                      'Для DNS выберите разные резервные серверы и задержку 1, 2 или 5 минут.')
@@ -1415,7 +1446,10 @@ def xray_config(st,rows,clients=None):
     def tags(addresses):
         return sorted(tag for addr in addresses for tag in owners[peers[addr][1]])
     enabled=domain_enabled(st)
-    config=st if enabled else dict(st,domainRouting=dict(enabled=True,default='client',unknown='client',lists=[],rules=[]))
+    # A transport-only Xray listener needs the ordinary gateway even when
+    # the optional site router (and its automatic DNS policy) is disabled.
+    config=st if enabled else dict(st,domainRouting=dict(
+        enabled=True,default='client',unknown='client',lists=[],rules=[],dns=dict(servers=[],delay=60)))
     config=snapshot(config)
     raw,permitted,_=domain_config(config,peers)
     users=[dict(name=k,uuid=rows[k]['uuid']) for k in sorted(allowed)]
@@ -1435,7 +1469,7 @@ def xray_config(st,rows,clients=None):
         tag='resolver'+str(n)
         dns.append(dict(type='udp',tag=tag,server='1.1.1.1',detour='exit'+str(n)))
         resolve.append(dict(auth_user=who,action='resolve',strategy='ipv4_only',server=tag,disable_cache=True))
-    if 'dns' in config['domainRouting']:
+    if dns_policy(config):
         # Never let sing-box pick another owner's resolver, the default
         # interface or the OS resolver when all exits are down.
         dns.insert(0,dict(type='hosts',tag='dns-closed',path=['/dev/null']))
@@ -1711,9 +1745,10 @@ def apply(st,force=False):
         nft(data,ns)
     sync_xray(st,peers)
     chosen={t:route_node(st,t,None) for t in fixed_targets(st)} if domain_enabled(st) else {}
-    if domain_enabled(st) and 'dns' in st['domainRouting']:
+    policy=dns_policy(st)
+    if policy:
         for primary in set(st['active'].values()):
-            chosen[dns_key(primary,st['domainRouting']['dns'])]=dns_node(st,primary)
+            chosen[dns_key(primary,policy)]=dns_node(st,primary)
     _applied.clear()
     _applied.update(chosen)
     return peers

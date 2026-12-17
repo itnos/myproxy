@@ -123,6 +123,14 @@ def test(base):
     stage([None,None])
     for t in (210,240,270,300,330):clock[0]=t;record([1])
     stage(['1/1',None])
+    # Automatic mode allows the second owner's DNS to use exit 1 without
+    # changing either HTTP path. This also covers upgrade from an empty list.
+    del policy['dns']
+    stage(['1/1','2/1'])
+    policy['dns']=dict(mode='auto')
+    stage(['1/1','2/1'])
+    for t in (360,390,420):clock[0]=t;record([])
+    stage([None,None])
 
 try:
     with tempfile.TemporaryDirectory() as temp:test(Path(temp))

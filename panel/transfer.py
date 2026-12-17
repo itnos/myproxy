@@ -47,8 +47,11 @@ def snapshot_hash(value):
     return hashlib.sha256(raw).hexdigest()
 
 def dns_label(st):
-    dns=st.get('domainRouting',{}).get('dns')
-    if not dns:return 'Только шлюз клиента'
+    d=st.get('domainRouting',{})
+    if N.dns_auto(d):
+        return 'Автоматически · если шлюз клиента не отвечает 1 мин, выбирается первый доступный сервер в порядке добавления'
+    dns=d['dns']
+    if not dns['servers']:return 'Только шлюз клиента'
     sequence=['Шлюз клиента',*(st['nodes'][str(n)]['name'] for n in dns['servers'])]
     return ' → '.join(sequence)+' · резерв через '+str(dns['delay']//60)+' мин'
 
@@ -60,6 +63,7 @@ def overview(data):
         return code+' · '+(node['name'] if node else 'нет выхода, блокировка')
     result={'Выход без префикса':label(st['default']),
             'Префиксы':{p+'-':label(code) for p,code in st['rules'].items()},
+            'Резерв DNS':dns_label(st),
             'Доступ SSH':{st['nodes'][k]['name']:'ssh → '+k+' → secret' for k in data.get('ssh',{})}}
     if data.get('outbounds'):
         result['Импортированные выходы']={st['nodes'][k]['name']:'outbounds → '+k for k in data['outbounds']}
@@ -80,7 +84,6 @@ def overview(data):
             return route
         return {'client':'Шлюз клиента','block':'Блокировка','direct':'Напрямую','paused':'Приостановлено'}[t]
     result['Маршрутизация по доменам и IP']='Включена' if d['enabled'] else 'Выключена'
-    if 'dns' in d:result['Резерв DNS']=dns_label(st)
     result['Правила']=[{'Список':names[r['list']],
         'Для кого':(clients.get(r['client']) or r['client']) if r['client'] else 'Все клиенты',
         'Выход':exit_name(r['target'])} for r in sorted(d['rules'],key=lambda r:not r['client'])]
@@ -295,6 +298,7 @@ def restore_outbounds(data,fresh,ids):
 
 def serial(st):
     routes=copy.deepcopy(st)
+    if 'dnsOrder' in routes:routes['dnsOrder']=N.dns_order(st)
     data={'version':1,'time':int(time.time()),'gateway':P.gateway(),'published':N.OUTSIDE,'routes':routes,'ssh':{},'peers':link_keys(st),'amnezia':live_files()}
     if routes.pop('xray',None):data['xray']=open_xray(st)
     for key,node in routes['nodes'].items():
@@ -313,7 +317,7 @@ def restore_ssh(data,fresh,ids):
             store_ssh(node,data['ssh'][key])
 
 def routing_info(st):
-    result=dict(servers=len(st['nodes']),prefixes=len(st['rules']),default=st['default'])
+    result=dict(servers=len(st['nodes']),prefixes=len(st['rules']),default=st['default'],dns=dict(mode='auto'))
     if 'domainRouting' in st:
         d=st['domainRouting']
         personal=sum(bool(r['client']) for r in d['rules'])
@@ -656,6 +660,14 @@ def route_plan(data,st,c,*,local):
         fresh['nodes'][str(n)]=node
         fresh['next']=max(fresh['next'],n+1)
         links.append((n,cfg,sk,pk,shared))
+    if 'dnsOrder' in old:
+        order=old['dnsOrder']
+        check(type(order) is list and len(order)<=221 and all(type(n) is int and 0<=n<=220 for n in order)
+              and len(set(order))==len(order),'Проверьте порядок добавления серверов в копии.')
+    if 'dnsOrder' in old or 0 in ids:
+        # This is the order the servers were added in, not a list of fixed DNS routes.
+        remapped=[ids[n] for n in N.dns_order(old)]
+        if 'dnsOrder' in old or remapped!=N.dns_order(fresh):fresh['dnsOrder']=remapped
     for key,val in old['active'].items():
         check(type(val) is int and val in ids and fresh['nodes'][str(ids[val])]['code']==key,'Не найден активный узел.')
         fresh['active'][c.code(key)]=ids[val]
@@ -679,7 +691,7 @@ def route_plan(data,st,c,*,local):
             for key in ('default','confirmed','unknown'):
                 if key in routes:remap(routes,key)
             for key in routes.get('ipPolicy',{}):remap(routes['ipPolicy'],key)
-            if 'dns' in routes:
+            if 'servers' in routes.get('dns',{}):
                 dns=routes['dns']
                 dns['servers']=[ids[n] for n in dns['servers']]
         fresh['domainRouting']=dict(routes,enabled=False)
@@ -828,6 +840,13 @@ def merge_selection(selection,st,source,options,links,c):
         if opt['primary'] and opt['action']!='access':fresh['active'][node['code']]=int(key)
         changed.append(dict(name=server_label(node),action=opt['action'],primary=opt['primary'],sshKind=opt['sshKind'],
                             replaced=[server_label(st['nodes'][k]) for k in opt['conflicts']]))
+    if servers:
+        # A partial restore preserves local history and appends the imported
+        # servers in their original order, independently of checkbox order.
+        order=[n for n in N.dns_order(st) if str(n) in keep]
+        order.extend(n for n in N.dns_order(source) if str(n) in servers and str(n) not in keep)
+        if 'dnsOrder' in source or 'dnsOrder' in st or order!=N.dns_order(fresh):
+            fresh['dnsOrder']=order
     for code,n in fresh['active'].items():
         check(fresh['nodes'].get(str(n),{}).get('code')==code and
               (str(n) not in removed or source['active'].get(code)==n),
@@ -852,8 +871,7 @@ def merge_selection(selection,st,source,options,links,c):
         state='включено' if N.domain_enabled(fresh) else 'выключено'
         if N.domain_enabled(fresh) and N.domain_direct(fresh['domainRouting']):state+=', разрешён прямой выход'
         routes.append(['Маршрутизация по доменам и IP','Текущие списки и правила','Списки и правила из копии, '+state])
-        if any('dns' in config.get('domainRouting',{}) for config in (st,fresh)):
-            routes.append(['Резерв DNS',dns_label(st),dns_label(fresh)])
+        routes.append(['Резерв DNS',dns_label(st),dns_label(fresh)])
     elif removed:
         check(not any(str(n) in removed for n in st.get('domainRouting',{}).get('dns',{}).get('servers',())),
               'Заменяемый сервер используется для резерва DNS. Измените список резерва или восстановите правила вместе с серверами.')

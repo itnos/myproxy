@@ -131,8 +131,8 @@ def claim(q,st,c):
     try:
         configure(n,cfg,private,their_key,keys)
         start(n)
-        st['nodes'][str(n)]=dict(name=d['name'],code=d['code'],ip=addr,v6=None,builtIn=False,
-            transport='reverse4',suggest=d['prefix'],fingerprint=fingerprint(their_key),ownerKey=fingerprint(pub),externalPort=cfg['peerport'])
+        N.register_exit(st,n,dict(name=d['name'],code=d['code'],ip=addr,v6=None,builtIn=False,
+            transport='reverse4',suggest=d['prefix'],fingerprint=fingerprint(their_key),ownerKey=fingerprint(pub),externalPort=cfg['peerport']))
         st['next']=max(st['next'],n+1)
         st['rev']+=1
         N.save(st)

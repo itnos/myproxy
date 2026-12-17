@@ -192,7 +192,7 @@ try:
     N.read_peers=lambda:{'10.8.1.'+str(i):(name,str(i)*24) for i,name in enumerate(('CZ-First','CZ-Second','ZZ-Test','CZ-Paused'),1)}
     def group(k,name,sub=True):return dict(id=k,name=k,domains=[name],subdomains=sub)
     def rule(k,to,who=''):return dict(list=k,target=to,client=who)
-    d=dict(enabled=True,default='client',unknown='block',
+    d=dict(enabled=True,default='client',unknown='block',dns=dict(servers=[],delay=60),
            lists=[group('service','example.com'),group('home','local.example',False),group('lost','gone.example')],
            rules=[rule('service','client'),rule('service','country:IL','1'*24),rule('home','direct'),rule('lost','country:DE')])
     st=dict(rules=dict(CZ='CZ',IL='IL'),nodes={'1':{},'2':{}},default=None,active=dict(CZ=1,IL=2),domainRouting=d,paused=['4'*24])
@@ -304,8 +304,59 @@ try:
     dns_after(N.RETURN_SECONDS-30,{1:'CZ',2:'IL'})
     dns_link(3,True)
     dns_after(N.RETURN_SECONDS,{1:'CZ',2:'IL'})
-    N.read_peers=original_peers
     print('PASS DNS UDP/TCP, client primaries, delay, standby, all down, recovery and zero direct packets')
+
+    # A legacy policy with no DNS field uses automatic ordering by numeric
+    # ID. In contrast, explicitly selecting no reserves needs no probes.
+    dns_clock[0]=0
+    N.dns_health=N.ExitHealth(lambda:dns_clock[0])
+    dns_samples.clear()
+    N.apply(st)
+    dns_checks({1:'CZ',2:'IL'})
+    auto=dict(enabled=True,default='direct',unknown='direct',lists=[],rules=[])
+    dns_state=dict(st,nodes={'3':{},'2':{},'1':{}},domainRouting=auto)
+    assert N.dns_nodes(dns_state)=={1,2,3}
+    N.apply(dns_state)
+    dns_checks({1:None,2:None})
+    for n in (1,2,3):dns_poll(n,True)
+    dns_after(0,{1:'CZ',2:'IL'})
+    dns_link(1,False)
+    dns_after(30,{1:None,2:'IL'})
+    dns_after(30,{1:'IL',2:'IL'})
+    # Explicit order overrides both numeric IDs and dictionary iteration.
+    # The real servers remain on the network so using a stale route would
+    # be observable as a successful answer from the wrong server.
+    auto['dns']=dict(mode='auto')
+    dns_state['dnsOrder']=[1,3,2]
+    dns_after(0,{1:'DE',2:'IL',3:None,4:None})
+    del dns_state['nodes']['3']
+    dns_state['dnsOrder'].remove(3)
+    dns_samples.pop(3)
+    N.dns_health.forget(3)
+    assert N.dns_nodes(dns_state)=={1,2}
+    dns_after(0,{1:'IL',2:'IL'})
+    dns_link(2,False)
+    dns_after(60,{1:None,2:None})
+    test(1,'unlisted.example',entry)
+    udp(9889,'entry')
+    # Add an exit without editing routing. It cannot be used until the
+    # first successful DNS check. No user or IP rule can open DNS directly.
+    N.register_exit(dns_state,3,{})
+    assert N.dns_nodes(dns_state)=={1,2,3} and dns_state['dnsOrder']==[1,2,3]
+    dns_after(0,{1:None,2:None})
+    dns_poll(3,True)
+    dns_after(0,{1:'DE',2:'DE',3:None,4:None})
+    dns_link(3,False)
+    dns_after(60,{1:None,2:None})
+    dns_link(1,True)
+    dns_after(30,{1:None,2:None})
+    dns_after(N.RETURN_SECONDS-30,{1:'CZ',2:'CZ'})
+    dns_link(2,True)
+    dns_after(N.RETURN_SECONDS,{1:'CZ',2:'IL'})
+    dns_link(3,True)
+    dns_after(N.RETURN_SECONDS,{1:'CZ',2:'IL'})
+    N.read_peers=original_peers
+    print('PASS automatic DNS, numeric and insertion order, removal and addition, delay, recovery and zero direct packets')
 
     N.apply(st)
     proc=N._domain_proc

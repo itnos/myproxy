@@ -143,7 +143,7 @@ def add(request):
         try:
             P.configure(n,cfg,private,R.key(data['pub']),keys)
             P.start(n)
-            st['nodes'][str(n)]=dict(name=title,code=target,ip=v4,v6=v6,builtIn=False,suggest=p,transport='ssh6',ownerKey=P.fingerprint(pub),externalPort=cfg['peerport'])
+            N.register_exit(st,n,dict(name=title,code=target,ip=v4,v6=v6,builtIn=False,suggest=p,transport='ssh6',ownerKey=P.fingerprint(pub),externalPort=cfg['peerport']))
             if request.get('remember'):remember(st['nodes'][str(n)],ssh,data['kind'])
             st['next']=max(st['next'],n+1); st['rev']+=1
             N.save(st)
@@ -290,6 +290,7 @@ def public(st):
         out['xrayReady']=False
     out.pop('paused',None)
     out.pop('clientEntries',None)
+    out['dnsOrder']=N.dns_order(st)
     if 'domainRouting' in out:out['domainRouting']=client_policy(out['domainRouting'],{x['ref'] for x in out['xray']})
     try:out['endpoint']=I.endpoint(st)
     except (I.Stop,OSError,ValueError):out['endpoint']=None
@@ -309,7 +310,7 @@ def public(st):
         v['usage']=N.exit_usage.describe(int(k),v)
         v['health'],v['exitIp']=N.health.read(int(k),st['nodes'][k]) if int(k) in watching else (None,None)
         if int(k) in dns_watching:
-            v['dnsHealth']=N.dns_health.read(int(k),st['nodes'][k],st['domainRouting']['dns']['delay'])[0]
+            v['dnsHealth']=N.dns_health.read(int(k),st['nodes'][k],N.dns_policy(st)['delay'])[0]
         entry=v.pop('sshAccess',None)
         if entry:v['ssh']={f:entry[f] for f in ('host','port','user','fingerprint','kind','locked')}
         v['sshHosts']=[x for x in (v['ip'],v.pop('v6',None)) if x]
@@ -387,6 +388,7 @@ def remove_node(q,st,n):
         cmd('systemctl','disable','--now','awg-link.service')
         for file in ('private','link.conf','shared'):(LEG.parent/file).unlink(missing_ok=True)
     del st['nodes'][str(n)]
+    if 'dnsOrder' in st:st['dnsOrder']=N.dns_order(st)
     st['rev']+=1
     N.save(st)
     return {'ok':True}
@@ -435,7 +437,7 @@ def put_imports(st,prepared,*,tested=None):
             if tested is None:P.check_slot(st,n)
             changed.append(n)
             N.start_import(n,node)
-            st['nodes'][str(n)]=node
+            N.register_exit(st,n,node)
             st['next']=max(st['next'],n+1)
         if changed:
             if tested is not None:

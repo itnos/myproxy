@@ -40,7 +40,8 @@
   }
   const namedServer=id=>db.nodes[id]?.name||'Нет сервера'
   const viaServer=t=>serverIds(t).map(namedServer).join(' → ')
-  const dnsReserve=id=>db.domainRouting?.dns?.servers?.includes(id)
+  const autoDns=policy=>!policy||policy.mode==='auto'
+  const dnsReserve=id=>!autoDns(db.domainRouting?.dns)&&db.domainRouting.dns.servers.includes(id)
   const assignments=id=>{
     const d=db.domainRouting
     if(!d)return []
@@ -1064,7 +1065,7 @@
   function clientCard(c){
     screen(c.name,'Клиент')
     summary('IP в VPN · '+c.address+'\nВход · '+(c.entry||'—')+'\nВыход · '+(c.paused?'На паузе':target(c.code)))
-    if(db.domainRouting?.enabled&&db.domainRouting.dns&&c.dnsExit!==undefined){
+    if(db.domainRouting?.enabled&&c.dnsExit!==undefined){
       const server=!c.paused&&c.dnsExit!==null&&db.nodes[c.dnsExit]
       const role=server&&(c.dnsExit===db.active[c.code]?'основной':'резерв')
       fields.lastElementChild.textContent+='\nDNS · '+(server?server.name+' ('+role+')':'Запросы заблокированы')
@@ -1228,6 +1229,7 @@
     }
     const savedConsent=directEnabled()
     let approved=savedConsent
+    let manualDns=autoDns(d.dns)?{servers:[],delay:60}:d.dns
     const expanded=new Set(showDns?['dns']:[])
     let position=0
     function rememberHome(){
@@ -1304,14 +1306,15 @@
       const timing=make('div','mp-failover')
       const delay=select(dns?'Переключить DNS после сбоя':'Переключить после сбоя',
         [['60','1 мин'],['120','2 мин'],['300','5 мин']],dns?String(start?.delay||60):failureWait(start),timing)
-      const value=()=>dns?(ids.length?{servers:ids.map(Number),delay:Number(delay.value)}:null):orderedTarget(ids,delay.value)
+      const value=()=>dns?{servers:ids.map(Number),delay:Number(delay.value)}:orderedTarget(ids,delay.value)
       delay.onchange=()=>changed(value())
-      const help=make('details','mp-failover-help')
-      help.append(make('summary','',dns?'Как переключается DNS?':'Как работает резерв?'),
-        txt(dns?'Примерно каждые 30 секунд MyProxy проверяет ответ DNS от 1.1.1.1 через каждый выход. Если основной перестал отвечать, после выбранной задержки запросы пойдут через первый доступный резерв сверху. Для каждого клиента повтор его основного сервера пропускается.':
-          'MyProxy проверяет связь примерно каждые 30 секунд. Если сервер не отвечает всё выбранное время, новые соединения пойдут через следующий доступный сервер в списке.'),
-        txt('MyProxy вернётся на более приоритетный сервер после 2 минут устойчивой связи.'))
-      timing.append(help)
+      if(!dns){
+        const help=make('details','mp-failover-help')
+        help.append(make('summary','','Как работает резерв?'),
+          txt('MyProxy проверяет связь примерно каждые 30 секунд. Если сервер не отвечает всё выбранное время, новые соединения пойдут через следующий доступный сервер в списке.'),
+          txt('MyProxy вернётся на более приоритетный сервер после 2 минут устойчивой связи.'))
+        timing.append(help)
+      }
       function update(focus){
         list.replaceChildren()
         for(const [index,id] of ids.entries()){
@@ -1345,7 +1348,7 @@
         add.hidden=add.options.length===1||ids.length>=32
         timing.hidden=ids.length<(dns?1:2)
         if(dns&&!ids.length)delay.value='60'
-        hint.textContent=dns?'Если ни один выход не отвечает, DNS блокируется. Прямого выхода нет.':
+        hint.textContent=dns?'Основной сервер каждого клиента в списке пропускается.':
           ids.length>1?'При сбое возможен перерыв в связи. Если все серверы недоступны, трафик блокируется без прямого выхода.':
           'При смене основного сервера страны этот выход сохранится. Если он недоступен, трафик блокируется без прямого выхода.'
         hint.hidden=!ids.length
@@ -1368,22 +1371,83 @@
       return {box,value}
     }
     function dnsEditor(section,refresh){
-      const main=make('div','mp-dns-primary')
+      const off=txt('Маршрутизация выключена. Настройки DNS пока не действуют.','mp-info mp-waiting')
+      const tabs=make('div','mp-rule-tabs')
+      tabs.setAttribute('role','group')
+      tabs.setAttribute('aria-label','Выбор резерва DNS')
+      const automatic=bt('Автоматически',()=>choose(true))
+      const manual=bt('Вручную',()=>choose(false))
+      tabs.append(automatic,manual)
+      const primary=make('div','mp-dns-primary')
       const info=make('div','mp-details')
-      info.append(make('strong','','Сначала через основной шлюз клиента'),
-        make('small','','Обычные запросы DNS на порту 53 и поиск адресов в Xray. На DoH и DoT эта настройка не влияет.'))
-      main.append(exitIcon('client'),info)
-      section.body.append(main)
-      if(!specific.length&&!d.dns){
-        section.body.append(txt('Добавьте выходные серверы, чтобы настроить резерв.'))
-        return
-      }
-      const reserves=serverOrder(d.dns,next=>{
-        if(next)d.dns=next
-        else delete d.dns
+      const brief=make('small')
+      info.append(make('strong','','Сначала через основной сервер клиента'),brief)
+      primary.append(exitIcon('client'),info)
+      const controls=make('div','mp-dns-controls')
+      const help=make('details','mp-failover-help mp-dns-help')
+      const example=txt(''),behavior=txt('')
+      help.append(make('summary','','Зачем это нужно?'),
+        txt('DNS находит IP сайта по его имени. Если DNS не отвечает, сайты могут не открываться даже при работающем VPN.'),
+        example,
+        txt('Одна настройка для всех клиентов. Резерв DNS меняет только путь запроса адреса. Сам сайт открывается по своим правилам. При изменении правил сайтов дублировать их здесь не нужно.'),
+        behavior,
+        txt('Если все разрешённые выходы недоступны, запросы DNS блокируются. Напрямую с вашего сервера они не отправляются.'),
+        txt('Настройка действует для обычного DNS на порту 53 и для поиска адресов в Xray. На защищённый DNS в браузере или приложении (DoH и DoT) она не влияет.'))
+      section.body.append(off,tabs,primary,controls,help)
+      const order=db.dnsOrder||Object.keys(db.nodes).map(Number)
+      function choose(auto){
+        if(auto===autoDns(d.dns))return
+        d.dns=auto?{mode:'auto'}:manualDns
+        draw()
         refresh()
-      },{canClear:true,dns:true})
-      section.body.append(reserves.box)
+      }
+      function draw(){
+        const auto=autoDns(d.dns)
+        press(automatic,auto);press(manual,!auto)
+        controls.replaceChildren()
+        if(!auto){
+          controls.append(serverOrder(manualDns,next=>{
+            d.dns=manualDns=next
+            refresh()
+          },{canClear:true,dns:true}).box)
+          return
+        }
+        if(!order.length)return
+        const details=make('details','mp-failover-help mp-dns-order')
+        details.append(make('summary','','Порядок серверов · '+order.length))
+        const list=make('ol','mp-priorities')
+        for(const [i,id] of order.entries()){
+          const node=db.nodes[id],item=make('li','mp-priority')
+          const desc=make('div','mp-details')
+          desc.append(make('strong','',namedServer(id)),
+            make('small','',node?[country(node.code),transport(node),healthLabel[node.dnsHealth]].filter(Boolean).join(' · '):'Сервер удалён'))
+          item.append(make('span','mp-priority-index',String(i+1)),desc)
+          list.append(item)
+        }
+        details.append(list,txt('По порядку добавления. У каждого клиента свой основной сервер, его пропускаем.'))
+        controls.append(details)
+      }
+      draw()
+      return ()=>{
+        const auto=autoDns(d.dns)
+        const ids=auto?order:d.dns.servers
+        const spare=auto?ids.length>1:ids.length>0
+        const delay=(auto?60:d.dns.delay)/60
+        off.hidden=d.enabled
+        const names=auto?'':' · '+ids.slice(0,3).map(namedServer).join(' → ')+(ids.length>3?' и ещё '+(ids.length-3):'')
+        const reserve=spare?' · резерв через '+delay+' мин'+names:specific.length?' · только основной сервер':' · нет серверов'
+        section.caption.textContent=(d.enabled?'':'Выключено · ')+(auto?'Автоматически':'Вручную')+reserve
+        if(!specific.length)brief.textContent='Добавьте выходные серверы, чтобы настроить резерв DNS.'
+        else if(auto)brief.textContent=spare?'Если DNS не отвечает 1 минуту, выбираем первый доступный сервер по порядку добавления. Список обновляется сам.':
+          'Добавьте ещё один выходной сервер, и он автоматически станет резервом DNS.'
+        else brief.textContent=spare?'Если DNS не отвечает, выбираем первый доступный резерв сверху.':'Без резерва. При сбое основного сервера запросы DNS блокируются.'
+        example.textContent='Например, у клиента основной сервер в Чехии. Если через него не удаётся узнать адрес сайта, резервом может стать Израиль.'+
+          (auto?' В автоматическом режиме участвуют все подключённые серверы, включая сторонние VPN. Новый сервер попадает в конец списка, удалённый исчезает из него.':
+          ' Вручную вы выбираете резервные серверы и их порядок. Можно добавить и сторонний VPN. Если оставить список пустым, будет работать только основной сервер.')
+        behavior.hidden=!auto&&!spare
+        behavior.textContent='Примерно каждые 30 секунд MyProxy проверяет, отвечает ли DNS на 1.1.1.1 через каждый выбранный сервер.'+
+          ' От первой неудачной проверки ждём '+delay+' мин. Если ответа по-прежнему нет, переключаемся на доступный резерв. В это время возможен перерыв. Возвращаемся на прежний сервер после 2 минут устойчивой связи.'
+      }
     }
     function exitPicker(selected,changed){
       const box=make('fieldset','mp-rule-picker')
@@ -1884,7 +1948,7 @@
       const risk=txt('Напрямую пойдут и сайты без видимого домена. Они увидят IP вашего сервера.','mp-route-risk')
       unnamed.append(risk)
       const dns=section('dns','Маршрутизация DNS')
-      dnsEditor(dns,refresh)
+      const refreshDns=dnsEditor(dns,refresh)
       const warning=toggle('Я разрешаю прямой выход','Сайт увидит IP входного сервера.',approved)
       warning.onchange=()=>{approved=warning.checked}
       const actions=make('div','mp-route-actions')
@@ -1918,10 +1982,7 @@
         d.enabled=enable.checked
         draft.hidden=d.enabled
         fallback.caption.textContent='Домен виден · '+short(d.default)+'\nHTTP по IP · '+short(d.confirmed)+'\nHTTPS по IP и прочее · '+short(d.unknown)
-        const order=d.dns?.servers
-        dns.caption.textContent=order?'Резерв через '+(d.dns.delay/60)+' мин · '+order.slice(0,3).map(namedServer).join(' → ')+(order.length>3?' и ещё '+(order.length-3):''):
-          'Основной шлюз клиента · без резерва'
-        if(order&&!d.enabled)dns.caption.textContent='Выключено · '+dns.caption.textContent
+        refreshDns()
         risk.hidden=d.unknown!=='direct'
         warning.checked=approved
         warning.parentElement.hidden=!directEnabled()||savedConsent
@@ -2215,7 +2276,9 @@
   const restoreActions={same:'Уже есть',add:'Добавить',replace:'Заменить',activate:'Сделать основным',switch:'Добавить и сделать основным',access:'Вернуть доступ SSH'}
   const serverName=node=>node.name+' ('+node.ip+')'
   function ruleTotals(stats){
-    const dns=stats.dns?' · серверов в резерве DNS — '+stats.dns.servers.length+' · переключение через '+stats.dns.delay/60+' мин':''
+    const dns=autoDns(stats.dns)?' · автоматический резерв DNS':
+      stats.dns.servers.length?' · серверов в резерве DNS — '+stats.dns.servers.length+' · переключение через '+stats.dns.delay/60+' мин':
+      ' · DNS только через основной сервер'
     return 'Списков — '+stats.lists+' · персональных правил — '+stats.personal+' · общих — '+stats.shared+dns
   }
   function resumeChoice(stats,checked=false){

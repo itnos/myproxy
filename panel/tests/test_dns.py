@@ -20,7 +20,7 @@ def reject(fn,*args):
 def validation():
     for bad in (None,False,{},[],dict(servers=[1]),dict(servers=[1],delay=60,target='direct')):
         reject(N.domain_settings,dict(d,dns=bad))
-    for bad in ([],[1,1],[None],['1'],[False],[2.0],[3,'direct'],[-1],[221],list(range(33)),'direct'):
+    for bad in ([1,1],[None],['1'],[False],[2.0],[3,'direct'],[-1],[221],list(range(33)),'direct'):
         reject(N.domain_settings,dict(d,dns=dict(servers=bad,delay=60)))
     for bad in (0,True,60.,'60',30,600,None):
         reject(N.domain_settings,dict(d,dns=dict(servers=[1],delay=bad)))
@@ -32,8 +32,8 @@ def validation():
     reject(C.remove_node,dict(confirm='N3'),off,3)
     old=copy.deepcopy(st)
     del old['domainRouting']['dns']
-    assert not N.dns_nodes(old) and N.dns_node(old,2)==2
-    assert N.dns_node(old,0)==0 and N.dns_node(st,None) is None
+    assert N.dns_nodes(old)=={1,2,3} and N.dns_node(old,2) is None
+    assert N.dns_node(old,0) is None and N.dns_node(st,None) is None
     assert N.dns_node(st,N.DIRECT) is None
     assert N.dns_nodes(st)=={1,2,3} and not N.monitored(st)
     assert 'th dport 53 counter drop' in N.direct_guard('wan','8.8.4.4')
@@ -97,6 +97,65 @@ def timing(delay):
     assert N.dns_node(swapped,1)==2
     now[0]+=96
     assert N.dns_node(st,1) is None
+def automatic():
+    # Updating an enabled installation without saved reserves uses all exits.
+    orig=copy.deepcopy(st)
+    del orig['domainRouting']['dns']
+    assert N.dns_order(orig)==[1,2,3] and N.dns_nodes(orig)=={1,2,3}
+    assert N.referenced_nodes(orig)==set()
+    policy=orig['domainRouting']
+    explicit=dict(orig,domainRouting=dict(policy,dns={'mode':'auto'}))
+    assert N.dns_policy(explicit)==N.dns_policy(orig)
+    assert N.domain_settings(explicit['domainRouting'])==explicit['domainRouting']
+    for bad in [dict(mode='disabled'),dict(mode='auto',servers=[2]),dict(mode='auto',delay=60),
+                dict(mode='auto',target='direct'),dict(mode='direct'),dict(servers=[],delay=300)]:
+        reject(N.domain_settings,dict(policy,dns=bad))
+    off=dict(orig,domainRouting=dict(policy,enabled=False))
+    main=dict(orig,domainRouting=dict(policy,dns=dict(servers=[],delay=60)))
+    N.domain_settings(main['domainRouting'])
+    for item in (main,off):
+        assert not N.dns_nodes(item) and N.dns_node(item,2)==2
+        assert N.referenced_nodes(item)==set()
+        with patch.object(N.R,'route',return_value=('wan','8.8.4.4')):
+            model=json.loads(N.xray_config(item,links,clients)[0])
+        assert {r['tag'] for r in model['dns']['servers']}=={'resolver1','resolver2'}
+    now=[0]
+    N._applied.clear()
+    N.dns_health=N.ExitHealth(lambda:now[0])
+    check(N.snapshot(orig),[None,None])
+    for n in [1,2,3]:N.dns_health.record(n,orig['nodes'][str(n)],True)
+    check(N.snapshot(orig),[1,2])
+    for t in [30,60,90]:
+        now[0]=t
+        for n in [1,2,3]:N.dns_health.record(n,orig['nodes'][str(n)],n!=1)
+        check(N.snapshot(orig),[1 if t<90 else 2,2])
+    orig['dnsOrder']=[3,1,2]
+    check(N.snapshot(orig),[3,2])
+    assert N.dns_order(dict(orig,dnsOrder=[221,'2',3,3,False,0]))==[3,1,2]
+    sample=copy.deepcopy(orig)
+    sample['rev']=5
+    sample['nodes']['3'].update(code='FR',imported='xray')
+    with patch.object(N,'namespace',return_value=(0,[],[],0)),patch.object(N,'detach'),patch.object(N,'save') as save:
+        assert C.remove_node(dict(confirm='N3'),sample,3)['ok']
+        assert save.called and sample['dnsOrder']==[1,2]
+    check(N.snapshot(sample),[2,2])
+    # Reusing a low number must not move the new arrival ahead of older exits.
+    sample['nodes'].pop('1')
+    N.register_exit(sample,12,dict(uid='x'))
+    N.register_exit(sample,1,dict(uid='y'))
+    assert N.dns_order(sample)==[2,12,1]
+    N.register_exit(sample,12,dict(uid='replaced'))
+    assert N.dns_order(sample)==[2,12,1]
+    assert N.dns_nodes(sample)=={1,2,12}
+    assert N.dns_node(sample,1)==2
+    sample['domainRouting']=dict(policy,dns=dict(servers=[12],delay=120))
+    N.register_exit(sample,4,dict(uid='z'))
+    assert 4 not in N.dns_nodes(sample) and N.referenced_nodes(sample)=={12}
+    assert N.dns_node(sample,1) is None
+    print('PASS automatic DNS, legacy defaults, explicit manual, removal and slot reuse')
+
+
 validation()
+automatic()
 for wait in N.DELAYS:timing(wait)
 print('PASS DNS validation, references, owner priority, fail-closed, Xray, delays and recovery')

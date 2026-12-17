@@ -26,6 +26,10 @@ Endpoint = 1.0.0.1:5500
         assert T.open_outbound(node)==(rec,source)
         current['nodes'][str(i)]=node
     current['next']=7
+    current['dnsOrder']=[6,4,3,5,1]
+    auto=dict(mode='auto')
+    only=dict(servers=[],delay=60)
+    assert T.routing_info(current)['dns']==auto
     d=dict(enabled=True,default='chain:5,1,6',unknown='chain:1,5@300',confirmed='node:6',
            dns=dict(servers=[4,5],delay=120),
            lists=[dict(id='a',name='Сайты',subdomains=True,domains=['example.org'])],
@@ -44,6 +48,8 @@ Endpoint = 1.0.0.1:5500
     refused(T.open_outbound,dict(node,outboundBox=current['nodes']['5']['outboundBox']))
     data=T.serial(current)
     assert set(data['peers'])=={'1','3','4'} and set(data['outbounds'])=={'5','6'}
+    assert data['routes']['dnsOrder']==current['dnsOrder']
+    assert T.serial(dict(current,dnsOrder=[6,4,9]))['routes']['dnsOrder']==[6,4,1,3,5]
     plain=T.plain_copy(data)
     assert all(x in plain for x in (private,secret,testid)) and 'outboundBox' not in plain
     overview=json.loads(plain)['overview']
@@ -71,22 +77,27 @@ Endpoint = 1.0.0.1:5500
     assert all(o['action']=='same' for o in out['servers'])
     by_id={o['key']:o for o in out['servers']}
     assert by_id['5']['imported']=='xray' and by_id['5']['subscription'] and not by_id['6']['subscription']
-    # A pre-DNS archive has no implicit backup. Show that difference before
-    # the operator replaces all lists, and keep existing DNS for other selections.
+    # Missing DNS is automatic. It does not expand into fixed target IDs.
     old=copy.deepcopy(data)
     del old['routes']['domainRouting']['dns']
-    plain_old=T.plain_copy(old)
-    assert 'Резерв DNS' not in json.loads(plain_old)['overview']
-    assert 'dns' not in run('settings_preview',archive=plain_old)['routing']
+    del old['routes']['dnsOrder']
+    legacy_doc=json.loads(T.plain_copy(old))
+    auto_label=legacy_doc['overview'].pop('Резерв DNS')
+    assert 'Автоматически' in auto_label and '1 мин' in auto_label and 'VPN-5' not in auto_label
+    del legacy_doc['sha256']
+    legacy_doc['sha256']=T.snapshot_hash(legacy_doc)
+    plain_old=json.dumps(legacy_doc)
+    assert run('settings_preview',archive=plain_old)['routing']['dns']==auto
+    assert T.unpack(plain_old)==old
     assert T.unseal(T.seal(old,phrase),phrase)==old
     old_review=run('settings_plan',archive=plain_old,selection=dict(choice(),domains=True))
-    assert ['Резерв DNS',overview['Резерв DNS'],'Только шлюз клиента'] in old_review['routes']
+    assert ['Резерв DNS',overview['Резерв DNS'],auto_label] in old_review['routes']
     with patch.object(N,'apply'):
         run('settings_restore',archive=plain_old,selection=dict(choice(),domains=True),confirm=True,token=old_review['token'])
         assert N.settings()['domainRouting']==dict(old['routes']['domainRouting'],enabled=False)
         encrypted=dict(archive=locked,phrase=phrase,format='encrypted',selection=dict(choice(),domains=True,resumeRouting=True))
         review=run('settings_plan',**encrypted)
-        assert review['routes'][-1]==['Резерв DNS','Только шлюз клиента',overview['Резерв DNS']]
+        assert review['routes'][-1]==['Резерв DNS',auto_label,overview['Резерв DNS']]
         run('settings_restore',**encrypted,confirm=True,token=review['token'])
         assert N.settings()['domainRouting']==d
     changed=copy.deepcopy(current)
@@ -97,6 +108,11 @@ Endpoint = 1.0.0.1:5500
     with patch.object(N,'apply'):
         run('settings_restore',archive=plain_old,selection=old_sel,token=token,confirm=True)
     assert N.settings()['domainRouting']['dns']==d['dns']
+    assert N.settings()['dnsOrder']==current['dnsOrder']
+    for order in (None,'bad',[1,False],[6,6],[221],[-1],['4']):
+        bad=copy.deepcopy(data)
+        bad['routes']['dnsOrder']=order
+        refused(T.route_plan,bad,current,C,local=True)
     # Slot 4 is only referenced as a DNS backup. A different server in the
     # same slot is not a match even if every ordinary destination is present.
     changed=copy.deepcopy(current)
@@ -107,12 +123,12 @@ Endpoint = 1.0.0.1:5500
     review=plan(dict(choice(['4']),domains=True))
     assert review['routes'][-1]==['Резерв DNS','Шлюз клиента → Other → VPN-5 · резерв через 2 мин',overview['Резерв DNS']]
     N.save(current)
-    for servers,seconds in [([4],60),([6,4,1],300)]:
+    for servers,seconds in [([],60),([4],60),([6,4,1],300)]:
         saved=copy.deepcopy(data)
         saved['routes']['domainRouting']['dns']=dict(servers=servers,delay=seconds)
         checked,_=T.route_plan(T.unpack(T.plain_copy(saved)),current,C,local=True)
         assert checked['domainRouting']['dns']==dict(servers=servers,delay=seconds)
-    for servers,seconds in [([],60),([4,4],60),([4,7],60),([True],60),(['5'],300),([1],90),([6],False)]:
+    for servers,seconds in [([],120),(None,60),([4,4],60),([4,7],60),([True],60),(['5'],300),([1],90),([6],False)]:
         bad=copy.deepcopy(data)
         bad['routes']['domainRouting']['dns']=dict(servers=servers,delay=seconds)
         try:T.route_plan(bad,current,C,local=True)
@@ -154,6 +170,33 @@ Endpoint = 1.0.0.1:5500
     assert N.settings()['domainRouting']==d
     reset()
     assert N.settings()['nodes']=={} and not T.journal().exists()
+    automatic=copy.deepcopy(data)
+    automatic['routes']['domainRouting']=dict(enabled=True,default='client',unknown='block',confirmed='client',
+                                             dns=auto,lists=[],rules=[])
+    automatic_raw=T.plain_copy(automatic)
+    assert run('settings_preview',archive=automatic_raw)['routing']['dns']==auto
+    assert T.unseal(T.seal(automatic,phrase),phrase)==automatic
+    assert not N.referenced_nodes(automatic['routes'])
+    def restore_auto(selection,archive=automatic_raw):
+        token=run('settings_plan',archive=archive,selection=selection)['token']
+        with patch.object(N,'apply'):
+            run('settings_restore',archive=archive,selection=selection,token=token,confirm=True)
+    # The source starts with 6,4,3,5,1. Missing servers must neither prevent
+    # restore nor be copied into the effective list of available backups.
+    restore_auto(dict(choice(['5','6']),domains=True,resumeRouting=True))
+    assert N.settings()['dnsOrder']==[6,5] and N.settings()['domainRouting']['dns']==auto
+    assert N.dns_policy(N.settings())==dict(mode='auto',servers=[6,5],delay=60)
+    restore_auto(choice(['1','4']))
+    assert N.settings()['dnsOrder']==[6,5,4,1] and N.settings()['domainRouting']['dns']==auto
+    assert N.dns_policy(N.settings())==dict(mode='auto',servers=[6,5,4,1],delay=60)
+    automatic['routes']['domainRouting']['dns']=only
+    disabled_raw=T.plain_copy(automatic)
+    assert run('settings_preview',archive=disabled_raw)['routing']['dns']==only
+    assert json.loads(disabled_raw)['overview']['Резерв DNS']=='Только шлюз клиента'
+    restore_auto(dict(choice(),domains=True,resumeRouting=True),disabled_raw)
+    assert N.settings()['dnsOrder']==[6,5,4,1] and N.settings()['domainRouting']['dns']==only
+    assert N.dns_policy(N.settings()) is None
+    reset()
     vault.unlink()
     assert 'сервер' in refused(plan,dict(choice(['1','3','5']),domains=True))
     assert not vault.exists()
@@ -162,6 +205,7 @@ Endpoint = 1.0.0.1:5500
     with patch.object(N,'apply'):restore(sel)
     restored=N.settings()
     assert restored['domainRouting']==dict(d,enabled=False)
+    assert restored['dnsOrder']==current['dnsOrder']
     assert vault.read_bytes()!=original and T.open_outbound(restored['nodes']['5'])==(xray,url)
     assert T.open_outbound(restored['nodes']['6'])==(awg,'')
     assert not N.path(5).exists() and not N.path(6).exists()
@@ -184,12 +228,14 @@ Endpoint = 1.0.0.1:5500
         run('restore',confirm=P.gateway(),clients=[v['id'] for v in preview['profiles']],token=preview['token'])
     migrated=N.settings()
     assert migrated['domainRouting']==dict(d,enabled=False)
+    assert migrated['dnsOrder']==current['dnsOrder']
     assert T.open_outbound(migrated['nodes']['5'])==(xray,url)
     assert T.open_outbound(migrated['nodes']['6'])==(awg,'')
     assert not any(migrated['nodes'][k].get(field) for k in ('5','6') for field in ('ownerKey','relocated','sshAccess'))
     legacy=copy.deepcopy(data)
     source=legacy['routes']
     source['nodes']['0']=source['nodes'].pop('1')
+    source['dnsOrder']=[6,4,3,5,0]
     legacy['peers']['0']=dict(legacy['peers'].pop('1'),oldport=51822)
     source['active']['IL']=0
     source['domainRouting'].update(default='chain:5,0,6@300',unknown='node:0')
@@ -206,6 +252,17 @@ Endpoint = 1.0.0.1:5500
     assert restored['dns']==dict(servers=[4,2,5],delay=300)
     assert summary['routing']['dns']==restored['dns'] and summary['routing']['enabled'] and not restored['enabled']
     assert source['domainRouting']['dns']['servers']==[4,0,5]
+    assert moved['dnsOrder']==[6,4,3,5,2]
+    for mode in (auto,only):
+        source['domainRouting']['dns']=mode
+        summary,_,_,_,moved=T.plan(legacy,empty,C)
+        assert summary['routing']['dns']==moved['domainRouting']['dns']==mode
+        assert moved['dnsOrder']==[6,4,3,5,2]
+    del source['dnsOrder']
+    del source['domainRouting']['dns']
+    summary,_,_,_,moved=T.plan(legacy,empty,C)
+    assert summary['routing']['dns']==auto and N.dns_order(moved)==[2,3,4,5,6]
+    print('PASS automatic DNS, old defaults, explicit primary only, partial append order, stale slots and remap')
     print('PASS DNS backup order and delay, old archives, missing/conflicting exits, full transfer and slot zero migration')
     print('PASS migration to a new ingress, fresh local key, no network fetch during preview or restore')
 
