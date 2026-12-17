@@ -123,7 +123,10 @@ def logout():
 def manage():
     if not authorized(): return err('Сеанс завершён. Войдите снова.',401)
     q=request.get_json(silent=True)
-    if not isinstance(q,dict) or q.get('op') not in ('state','default','rule','delete','probe','activate','remove','fingerprint','add','invite','revoke'): return err()
+    if not isinstance(q,dict) or q.get('op') not in ('state','default','rule','delete','probe','activate','remove','fingerprint','add','invite','revoke','update_check','update_install','update_status'): return err()
+    if q['op'].startswith('update_'):
+        allowed={'op','rev','target','token'} if q['op']=='update_install' else {'op','rev'}
+        if set(q)!=allowed:return err('Неверный формат обновления.',400)
     return send_control(q)
 @app.post('/api/enroll')
 def enroll():

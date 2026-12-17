@@ -96,6 +96,7 @@ PY
 echo 'MyProxy · Проверяю подключение и защиту на тестовых данных.'
 /usr/bin/python3 -B tests/test_panel.py
 /usr/bin/python3 -B tests/test_ingress.py
+/usr/bin/python3 -B tests/test_update.py
 unshare -n /usr/bin/python3 -B tests/test_net.py
 chmod 0755 bin/awg bin/musl bin/amneziawg-go
 unshare -mn --propagation private /usr/bin/python3 -B tests/test_pair.py
@@ -117,7 +118,7 @@ install -m 0644 static/admin.* "$PROD/static/"
 for src in ./*.py; do
   if [[ "$src" != ./web.py ]]; then install -m 0644 "$src" "$PROD/"; fi
 done
-install -m 0644 myproxy-control.service myproxy-fresh.service mp-tunnel@.service /etc/systemd/system/
+install -m 0644 myproxy-control.service myproxy-fresh.service myproxy-update.service mp-tunnel@.service /etc/systemd/system/
 sed "s/@IP@/$IP/g" myproxy-web.service > /etc/systemd/system/myproxy-web.service
 chmod 0644 /etc/systemd/system/myproxy-web.service
 echo "$IP" > "$CONF/gateway"

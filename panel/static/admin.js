@@ -139,6 +139,10 @@
   }
   function render(msg,keepPosition=false){
     el('admin').hidden=false;el('flow').hidden=true;fields.replaceChildren()
+    say('product',db.version?'MyProxy '+db.version:'MyProxy')
+    const recent=db.update && (db.observedAt||Date.now()/1000)-db.update.at<3600
+    notice('update-result',recent?db.update.message:'')
+    say('update',updating(db.update)?'Ход обновления':'Обновить панель')
     say('gateway',location.hostname)
     say('sync',db.sync?'Правила применены':'Проверьте вход Amnezia')
     el('sync').classList.toggle('mp-block',!db.sync)
@@ -191,6 +195,46 @@
     if(!keepPosition)window.scrollTo(0,0)
   }
   async function load(msg,keepPosition=false){db=await api({op:'state'});render(msg,keepPosition)}
+  const updating=u=>u&&['queued','running'].includes(u.phase)
+  async function trackUpdate(job){
+    screen('Обновление панели',job.target)
+    summary('Установка версии '+job.target)
+    detail('Обновление продолжится, даже если закрыть страницу. После перезапуска сайта может понадобиться повторный вход.')
+    for(let i=0;i<90;i++){
+      await new Promise(resolve=>setTimeout(resolve,2000))
+      let state
+      try{state=await api({op:'update_status'})}
+      catch{say('wait','Жду перезапуска панели…');continue}
+      const u=state.update
+      if(!u||u.token!==job.token)break
+      if(updating(u)){say('wait',u.message);continue}
+      if(u.phase==='done'&&state.version===job.target){
+        say('wait',u.message);location.reload();return
+      }
+      throw Error(u.message||'Установку не удалось подтвердить. Проверьте версию панели.')
+    }
+    detail('Проверка заняла больше времени. Вернитесь к маршрутам и проверьте установленную версию.')
+  }
+  async function checkUpdate(){
+    screen('Обновление панели','MyProxy')
+    summary('Установлена версия '+db.version)
+    const state=await api({op:'update_status'})
+    if(updating(state.update))return trackUpdate(state.update)
+    const info=await api({op:'update_check'})
+    if(!info.newer){
+      detail('У вас актуальная версия. На GitHub опубликована '+info.available+'.')
+      main('К маршрутам',()=>task(()=>load()))
+      return
+    }
+    summary('Доступна версия '+info.available)
+    detail(info.notes)
+    detail('Цифровая подпись проверена. Обновятся файлы панели. Пароль, профили Amnezia и маршруты сохранятся.')
+    detail('Если сайт перезапустится, войдите с прежним паролем.')
+    main('Установить '+info.available,()=>task(async()=>{
+      const result=await api({op:'update_install',target:info.available,token:info.token})
+      await trackUpdate(result.update)
+    },'Запускаю обновление…'))
+  }
   const change=(req,msg)=>task(async()=>{await api(req);await load(msg)},'Применяю и проверяю…')
   function editDefault(){
     screen('Выход без префикса','Для всех имён без кода')
@@ -413,6 +457,7 @@
   })
   el('plusrule').onclick=()=>editRule()
   el('change').onclick=editDefault
+  el('update').onclick=()=>task(checkUpdate,'Проверяю выпуск на GitHub и его подпись…')
   el('add').onclick=()=>onboard()
   setInterval(()=>{if(!loading&&Date.now()-signedIn>1200000)logout()},15000)
   window.addEventListener('pageshow',e=>{if(e.persisted)location.reload()})

@@ -20,10 +20,14 @@
     <div class="mp-split">
       <div class="mp-flex mp-title">
         <div class="mp-logo" aria-hidden="true"><svg viewBox="0 0 32 32" width="31" height="31" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linejoin="round" stroke-linecap="round"><path d="m4 10 12-6 12 6-12 6zM4 16l12 6 12-6M4 22l12 6 12-6"/></svg></div>
-        <div><small>MyProxy / AmneziaWG</small><h1>Маршруты клиентов</h1></div>
+        <div><small><span id="mpl-product">MyProxy</span> / AmneziaWG</small><h1>Маршруты клиентов</h1></div>
       </div>
-      <div class="mp-flex mp-shield"><svg class="mp-ic" aria-hidden="true"><use href="#mpl-shield"/></svg><span id="mpl-sync">Проверка…</span></div>
+      <div class="mp-rack">
+        <div class="mp-flex mp-shield"><svg class="mp-ic" aria-hidden="true"><use href="#mpl-shield"/></svg><span id="mpl-sync">Проверка…</span></div>
+        <button id="mpl-update" class="mp-switch mp-action">Обновить панель</button>
+      </div>
     </div>
+    <div id="mpl-update-result" class="mp-readout" role="status" hidden></div>
     <div class="mp-plate mp-test" id="mpl-route">
       <div class="mp-path">
         <div class="mp-source">

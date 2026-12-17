@@ -38,6 +38,8 @@ def main():
         def change(password=pw,who=client):
             return api('login',who,action='change',password=password,confirm=password)
         assert api('manage',op='state').status_code==401 and private()==401
+        for op in ('update_check','update_install','update_status'):
+            assert api('manage',op=op,rev=1).status_code==401
         assert api('transfer',op='export').status_code==401
         packet=dict(pub='test',token='test',id='test',used=[])
         assert api('enroll',**packet).status_code==403
@@ -66,6 +68,12 @@ def main():
         assert result.headers['Set-Cookie']!=cookie
         assert private()==200 and private(second)==401 and change(who=second).status_code==401
         assert not W.read()['must_change'] and 'until' not in W.read()
+        with patch.object(W,'send_control',return_value=dict(ok=True)) as update:
+            assert api('manage',op='update_install',rev=1,url='elsewhere').status_code==400
+            assert not update.called
+            assert api('manage',op='update_check',rev=1).status_code==200
+            assert api('manage',op='update_install',rev=1,target='v1.2.1',token='test').status_code==200
+            assert update.call_args.args[0]['target']=='v1.2.1'
         with patch.object(W,'send_control',return_value=dict(ok=True)) as send:
             assert api('manage',op='export').status_code==403
             assert api('transfer',op='export',password=pw,phrase=pw).status_code==403

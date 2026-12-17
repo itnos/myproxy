@@ -3,6 +3,7 @@ import base64, hashlib, ipaddress as ip, json, os, pwd, re, secrets, socket, soc
 import network as N
 import reverse as P
 import transfer as T
+import updater as U
 from network import R,ROOT,BASE,B,CONF,LEG,CT,cmd,put,path
 SOCK='/run/myproxy-control/manage.sock'
 lock=threading.RLock()
@@ -98,6 +99,7 @@ def probe(n,st):
 def public(st):
     out=json.loads(json.dumps(st))
     out['pending']=P.view()
+    out['update']=U.status()
     try:out['version']=json.loads((N.BASE/'repository.json').read_text())['ref']
     except (OSError,ValueError,KeyError,TypeError):out['version']=None
     out['ingress6']=None
@@ -179,15 +181,23 @@ def remove_node(q,st,n):
     return {'ok':True}
 def run(q):
     op=q['op']
-    if op in ('add','fingerprint'):
-        if not busy.acquire(False): raise Reject('Уже выполняется подключение по SSH.')
+    if op=='update_status':return dict(version=U.current(),update=U.status())
+    if op in ('add','fingerprint','update_check','update_install'):
+        if not busy.acquire(False): raise Reject('Уже выполняется другая операция. Повторите чуть позже.')
         try:
+            require(not U.running(),'Идёт обновление панели. Дождитесь завершения.')
+            if op=='update_check':return U.check()
+            if op=='update_install':
+                with lock:
+                    require(q.get('rev')==N.settings()['rev'],'Обновите данные и проверьте версию ещё раз.')
+                    return U.start(q)
             if op=='fingerprint': return user_ssh(pinned(q,N.settings()))
             return add(q)
         finally: busy.release()
     with lock:
         st=N.settings()
         if op=='state': return public(st)
+        require(not U.running(),'Идёт обновление панели. Дождитесь завершения.')
         if op=='enroll':
             require(not busy.locked(),'Дождитесь окончания установки.')
             return P.claim(q,st,sys.modules[__name__])
@@ -260,7 +270,7 @@ class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         self.connection.settimeout(450)
         try: res=run(json.loads(self.rfile.readline(13*1024*1024)))
-        except (Reject,P.PairError) as e: res={'error':str(e)}
+        except (Reject,P.PairError,U.UpdateError) as e: res={'error':str(e)}
         except Exception as e:
             print('Request failed:',type(e).__name__,getattr(e.__traceback__,'tb_lineno',0),flush=True)
             res={'error':'Операция не завершена. Обновите список и проверьте доступность VPS и туннелей.'}

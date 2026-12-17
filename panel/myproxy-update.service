@@ -1,0 +1,20 @@
+[Unit]
+Description=Apply verified MyProxy panel release
+After=network.target
+
+[Service]
+Type=oneshot
+# Let the controller acknowledge the request before a possible restart.
+ExecStartPre=/usr/bin/sleep 2
+ExecStart=/usr/bin/python3 -IB /opt/myproxy-panel/updater.py apply
+TimeoutStartSec=210
+UMask=0077
+LimitCORE=0
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/myproxy-panel /etc/myproxy-panel /run
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+CapabilityBoundingSet=
