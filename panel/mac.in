@@ -30,27 +30,38 @@ def deliver(ip,password,folder):
     elif not folder:
         with open('/dev/tty','w',encoding='utf-8') as term:
             print(details,file=term)
-def main():
+def check_site(ip):
+    info('Проверяю с этого Mac, открывается ли сайт извне…')
+    for proto,port in [('https',443),('http',80)]:
+        path=proto+'://'+ip+'/'
+        r=sp.run(['/usr/bin/curl','-q','--noproxy','*','-sS','--max-time','8','--connect-timeout','5','-o','-','-w','\n%{http_code}\n%{redirect_url}',path],capture_output=True)
+        body,status,url=(r.stdout or b'\n\n').rsplit(b'\n',2) if r.stdout.count(b'\n')>=2 else (b'',b'',b'')
+        ok=(status==b'200' and b'mpl-entrance' in body) if port==443 else (status in (b'301',b'302',b'307',b'308') and url==('https://'+ip+'/').encode())
+        if not r.returncode and ok:info('Доступ с Mac подтверждён · TCP',port)
+        elif r.returncode==60:info('Предупреждение. Не удалось проверить сертификат. Не вводите пароль до устранения ошибки.')
+        else:info(f'Предупреждение. С этого Mac не удалось открыть MyProxy по TCP {port}. Попробуйте с телефона без VPN. Проверьте в кабинете хостинга входящий TCP {port} для этого сервера.')
+def main(args=None):
     p=argparse.ArgumentParser()
     p.add_argument('--ip',default=DEFAULT); p.add_argument('--key')
     p.add_argument('--port',type=int,default=22); p.add_argument('--access-dir',type=Path)
-    p.add_argument('--mode',choices=['install','reset','status','auth-update'])
-    a=p.parse_args()
+    p.add_argument('--mode',choices=['install','reset','status','auth-update','ports'])
+    p.add_argument('--vpn-port',type=int,default=0)
+    a=p.parse_args(args)
     if not a.mode:
-        info('1 · Установить или обновить текущий сервер\n2 · Установить панель на новый сервер\n3 · Проверить состояние\n4 · Получить новый временный пароль')
+        info('1 · Установить или обновить панель\n2 · Установить панель на новый сервер\n3 · Проверить работающую панель\n4 · Получить новый временный пароль\n5 · Проверить AmneziaWG и порты без установки')
         mode=input('Номер действия [3] ').strip() or '3'
-        if mode not in ['1','2','3','4']: return
-        a.mode={'1':'install','2':'install','3':'status','4':'reset'}[mode]
+        if mode not in ['1','2','3','4','5']: return
+        a.mode={'1':'install','2':'install','3':'status','4':'reset','5':'ports'}[mode]
         if mode!='1' or not DEFAULT:
             a.ip=input('Публичный IPv4 ['+DEFAULT+'] ').strip() or DEFAULT
             a.port=int(input('Порт SSH [22] ').strip() or '22')
             if a.ip!=DEFAULT: a.key=input('Путь к ключу SSH или Enter для пароля ').strip()
         if a.mode=='reset' and input('Сбросить доступ на '+a.ip+'? Введите RESET ')!='RESET':return
         if a.mode=='install':
-            info('Сначала установите AmneziaWG через AmneziaVPN. Нужны Debian 13 x86_64, публичный IPv4 и TCP 80/443. Сертификат выпускается через Let’s Encrypt с принятием условий сервиса. Для обратного подключения по IPv4 IPv6 не нужен.')
+            info('Сначала установите AmneziaWG на этот сервер через приложение AmneziaVPN. Остальное я проверю сам. Для сайта будет выпущен сертификат с принятием условий Let’s Encrypt.')
             if input('Начать установку? Введите YES ')!='YES':return
     ip=str(ipaddress.IPv4Address(a.ip))
-    if not ipaddress.ip_address(ip).is_global or not 1<=a.port<=65535: raise ValueError('Не подходит адрес или порт')
+    if not ipaddress.ip_address(ip).is_global or not 1<=a.port<=65535 or not 0<=a.vpn_port<=65535: raise ValueError('Не подходит адрес или порт')
     key=Path(a.key).expanduser() if a.key else (KEY if ip==DEFAULT and KEY and KEY.exists() else None)
     cmd=['ssh','-T','-o','StrictHostKeyChecking='+('ask' if sys.stdin.isatty() else 'yes'),'-o','ConnectTimeout=12','-o','ServerAliveInterval=15','-p',str(a.port)]
     if key: cmd+=['-o','IdentitiesOnly=yes','-i',str(key)]
@@ -59,10 +70,11 @@ def main():
     if a.mode=='status':
         c="systemctl is-active myproxy-web myproxy-control myproxy-cert.timer nginx; cd /opt/myproxy-panel && python3 -B -c "+shlex.quote('import control as c; s=c.public(c.N.settings());print("Клиентов",len(s["clients"]),"Выходы",s["active"],"По умолчанию",s["default"],"Синхронизация",s["sync"])')+"; curl -sS -o /dev/null -w 'TLS %{http_code}\\n' https://"+ip+"/"
         sp.run(cmd+[c],check=True)
+        check_site(ip)
         return
     payload=base64.b64decode(ARCHIVE)
     if hashlib.sha256(payload).hexdigest()!=DIGEST: raise ValueError('Ошибка целостности архива')
-    if not a.access_dir and not sys.stdout.isatty():
+    if a.mode!='ports' and not a.access_dir and not sys.stdout.isatty():
         try:
             with open('/dev/tty','w'): pass
         except OSError:
@@ -74,7 +86,7 @@ def main():
              'dir=$(mktemp -d /root/mpbuild.XXXXXXXX); trap \'rm -rf -- "$dir"\' EXIT; '
              'cd "$dir"; cat > data.tgz; echo "'+DIGEST+'  data.tgz" | sha256sum -c -; '
              'tar xzf data.tgz; printf "%s\\n" "$initial" | bash install.sh '+ip+' '+a.mode)
-    proc=sp.Popen(cmd+[command],stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.STDOUT)
+    proc=sp.Popen(cmd+[command+' '+str(a.vpn_port)],stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.STDOUT)
     try:
         proc.stdin.write(password.encode()+b'\n'+payload)
         proc.stdin.close()
@@ -88,18 +100,30 @@ def main():
             issued=True
             continue
         log=(log+msg)[-5000:]
-        if msg.startswith(('PASS','IP addresses','Existing client','HTTPS-READY','notAfter=','certbot ','nginx:')): info(msg.strip())
+        if msg.startswith('MyProxy · '): info(msg.strip())
     proc.wait()
+    if proc.returncode==42 and sys.stdin.isatty():
+        number=input('Порт VPN из списка или Enter для отмены ').strip()
+        if not number:return
+        if not number.isdecimal() or not 1<=int(number)<=65535:raise SystemExit('Проверьте номер порта.')
+        repeat=['--mode',a.mode,'--ip',ip,'--port',str(a.port),'--vpn-port',number]
+        if key:repeat+=['--key',str(key)]
+        if a.access_dir:repeat+=['--access-dir',str(a.access_dir)]
+        return main(repeat)
     if issued:
         deliver(ip,password,a.access_dir)
     if proc.returncode:
-        info(log[-2400:])
-        info('Установка прервалась. Если пароль был создан, но не показан, используйте пункт 4.')
+        if not log.rstrip().split('\n')[-1].startswith('MyProxy · '):info(log[-1600:])
+        info('Проверка остановлена.' if a.mode=='ports' else 'Установка остановлена. После исправления повторите запуск.')
         raise SystemExit(proc.returncode)
+    if a.mode=='ports':
+        if 'Сайт MyProxy уже установлен' in log:check_site(ip)
+        return
     if not issued:
         if 'ACCOUNT-PRESERVED' not in log: raise SystemExit('Не удалось подтвердить состояние входа.')
         info('Действующий пароль сохранён.')
         info('Откройте https://'+ip+'/ и нажмите на логотип ОБЪЁМ.')
+    check_site(ip)
 if __name__=='__main__':
     try: main()
     finally:

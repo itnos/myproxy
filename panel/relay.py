@@ -59,13 +59,14 @@ def ours():
             need(not d.is_symlink() and (d/'.owner').is_file() and (d/'.owner').read_text()==OWNER,'Not managed: '+str(d))
     for u in (UNIT,GUARD,CHECK_DOCKER):
         if u.exists(): need(not u.is_symlink() and u.read_text().startswith('# '+OWNER+'\n'),'Unit already used')
-def netinfo(name):
+def netinfo(name,inside=None):
     need(re.fullmatch('[a-zA-Z0-9_.-]+',name) is not None,'Container name')
     raw=cmd('docker','inspect','-f','{{.State.Pid}} {{json .NetworkSettings.Networks}} {{json .NetworkSettings.Ports}}',name)
     pid,net,ports=raw.split(' ',2)
     need(int(pid)>0,'AWG container stopped')
     ports=[int(x.split('/')[0]) for x,v in json.loads(ports).items() if x.endswith('/udp') and v]
-    need(len(ports)==1,'Expected one UDP port in AWG container')
+    if inside:ports=[p for p in ports if p==inside]
+    need(len(ports)==1,'Unable to confirm VPN port')
     paths=[]
     for key,v in json.loads(net).items():
         addr=str(ip.IPv4Address(v['IPAddress']))

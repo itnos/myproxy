@@ -8,7 +8,18 @@ BASE=Path('/opt/myproxy-panel')
 B=BASE/'bin'
 CONF=ROOT/'routes.json'
 LEG=Path('/etc/awg-link/settings.json')
-CT='amnezia-awg2'
+CT=None
+AWGIF='awg0'
+CONFNAME=FOLDER=None
+INSIDE=OUTSIDE=None
+def use_ingress(data):
+    from ingress import checked
+    global CT,AWGIF,CONFNAME,FOLDER,INSIDE,OUTSIDE
+    d=checked(data)
+    CT=d['name'];AWGIF=d['interface'];CONFNAME=d['config']
+    FOLDER=d['folder'];INSIDE=d['inside'];OUTSIDE=d['outside']
+if Path(__file__).resolve().parent==BASE and (ROOT/'ingress.json').is_file():
+    use_ingress(json.loads((ROOT/'ingress.json').read_text()))
 def settings():
     return json.loads(CONF.read_text())
 def save(st):
@@ -123,8 +134,8 @@ def classify(name,st):
     if re.match(r'^[^\s-]*-',name): return None
     return st['default']
 def read_peers():
-    rows=json.loads(cmd('docker','exec',CT,'sh','-c','if test -s /opt/amnezia/awg/clientsTable; then cat /opt/amnezia/awg/clientsTable; else echo "[]"; fi',masked=True))
-    allowed=cmd('docker','exec',CT,'awg','show','awg0','allowed-ips',masked=True)
+    rows=json.loads(cmd('docker','exec',CT,'sh','-c','if test -s "$1"; then cat "$1"; else echo "[]"; fi','read',FOLDER+'/clientsTable',masked=True))
+    allowed=cmd('docker','exec',CT,'awg','show',AWGIF,'allowed-ips',masked=True)
     addr={}
     for line in allowed.splitlines():
         pub,*rest=line.split()
@@ -139,7 +150,7 @@ def read_peers():
                 peers[addr[key]]=(name[:128],hashlib.sha256(key.encode()).hexdigest()[:12])
     return peers
 def namespace():
-    pid,paths,port=R.netinfo(CT)
+    pid,paths,port=R.netinfo(CT,INSIDE)
     return pid,['nsenter','-t',str(pid),'-n'],paths,port
 def assignments(st,peers):
     result={}
@@ -151,7 +162,7 @@ def classifier(choices):
     # A private nft table in the network namespace sees the /32 before Docker SNAT.
     lines=['add table inet mp_select','delete table inet mp_select','table inet mp_select {',
            ' chain choose { type filter hook prerouting priority -151; policy accept;',
-           '  iifname != "awg0" return','  meta nfproto != ipv4 counter drop']
+           f'  iifname != "{AWGIF}" return','  meta nfproto != ipv4 counter drop']
     checks=[' chain verify { type filter hook forward priority -31; policy accept;']
     nat=[' chain bind { type nat hook postrouting priority 89; policy accept;']
     for n in sorted(set(choices.values())-{None}):
@@ -159,12 +170,12 @@ def classifier(choices):
         test='ip saddr { '+sources+' }'
         if n==0:
             lines.append('  '+test+' counter return')
-            checks.append('  iifname "awg0" '+test+' oifname { "eth0", "eth1" } return')
+            checks.append(f'  iifname "{AWGIF}" '+test+' oifname { "eth0", "eth1" } return')
         else:
             lines.append('  '+test+' counter meta mark set '+mark(n)+' return')
-            checks.append('  iifname "awg0" '+test+' oifname "'+b(n)+'" meta mark '+mark(n)+' return')
+            checks.append(f'  iifname "{AWGIF}" '+test+' oifname "'+b(n)+'" meta mark '+mark(n)+' return')
             nat.append('  oifname "'+b(n)+'" '+test+' snat ip to '+stub(n))
-    return '\n'.join(lines+['  counter drop',' }']+checks+['  iifname "awg0" counter drop',' }']+nat+[' }','}',''])
+    return '\n'.join(lines+['  counter drop',' }']+checks+[f'  iifname "{AWGIF}" counter drop',' }']+nat+[' }','}',''])
 def guard_legacy(st,paths,port):
     if '0' in st['nodes']:
         c=json.loads(LEG.read_text())

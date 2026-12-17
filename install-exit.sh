@@ -1,11 +1,13 @@
 #!/bin/bash
-# MyProxy v1.0.1. Only verified regular files are materialized.
+# MyProxy v1.1.0. Only verified regular files are materialized.
 set -euo pipefail
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C.UTF-8
+
 if [[ ${1:-} != --check ]]; then
-  [[ "$(id -u)" = 0 && "$(uname -s)" = Linux && "$(uname -m)" = x86_64 && -c /dev/net/tun && -d /run/systemd/system ]] || { echo 'Нужны Debian 13 x86_64, root, TUN и systemd.'; exit 1; }
+  [[ "$(id -u)" = 0 ]] || { echo 'Войдите в консоль сервера как root и повторите команду.'; exit 1; }
+  [[ "$(uname -s)" = Linux && "$(uname -m)" = x86_64 && -c /dev/net/tun && -d /run/systemd/system ]] || { echo 'Сервер не подходит. Нужен VPS с Debian 13 на Intel или AMD. Попросите хостинг проверить поддержку TUN и systemd.'; exit 1; }
   if ! command -v python3 >/dev/null || ! command -v curl >/dev/null || ! command -v ip >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
     export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
     apt-get -qq update
@@ -17,13 +19,13 @@ else
 fi
 trap 'rm -rf -- "$dir"' EXIT
 cd "$dir"
-curl --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 --max-filesize 4194304 -fsSL 'https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.0.1' -o source.tar.gz
+curl --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 --max-filesize 4194304 -fsSL 'https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.1.0' -o source.tar.gz
 python3 -IB - <<'PY'
 import hashlib, pathlib, tarfile
 files={
   "exit_profile.py": "a4896826fe84242a8390623eb1c8fc99a857154a089ee06dc2cec5484decfaca",
-  "fetch_tools.py": "3609765055fc09c4077c2dfcab755131f159b68f33e996200500ecf3f6046884",
-  "relay.py": "c1f906c18a43b6247b4bbc9320bc190d4e67f008f5bb65f16c8db55a3b95955a",
+  "fetch_tools.py": "1ad53ccc0afe5bca332b51ac0a81e8862ff633092fdba4d5038636efbf0ba29c",
+  "relay.py": "6f969eaf890b097c634b0ff60001a2d7c91e77ed6e4961d727816890b47a5e10",
   "reverse_exit.py": "b8890d6e8529363819be0666d6875c23b5dac24893273c0325d64ba9ccf0b8c1"
 }
 with tarfile.open('source.tar.gz','r:gz') as arc:
@@ -38,7 +40,7 @@ with tarfile.open('source.tar.gz','r:gz') as arc:
         path.parent.mkdir(parents=True,exist_ok=True)
         path.write_bytes(data)
 if files:raise SystemExit('Missing files: '+str(list(files)))
-print('PASS MyProxy v1.0.1 SHA-256')
+print('PASS MyProxy v1.1.0 SHA-256')
 PY
 if [[ ${1:-} = --check ]]; then exit 0; fi
 [[ "$#" -ge 3 && -t 0 ]] || { echo 'Используйте команду из панели в интерактивной консоли выходного VPS.'; exit 1; }

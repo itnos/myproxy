@@ -1,5 +1,5 @@
 """Resolve the exact upstream x86_64 executables. Never run downloaded material before checking it."""
-import io,hashlib,json,os,subprocess as sp,tarfile,time
+import io,hashlib,json,os,subprocess as sp,tarfile,time,sys
 import urllib.request as http
 from pathlib import Path
 import relay as R
@@ -29,7 +29,7 @@ def source(name,token):
         part=archive.getmember(filename)
         if not part.isfile():raise ValueError('Invalid file')
         return archive.extractfile(part).read()
-def ensure(destination,local=True):
+def ensure(destination,local=True,container=None):
     destination.mkdir(mode=0o755,parents=True,exist_ok=True)
     token=None
     for name,digest in R.HASH.items():
@@ -39,9 +39,9 @@ def ensure(destination,local=True):
         if R.hashof(data)!=digest and local:
             installed=Path('/opt/myproxy-panel/bin')/name
             if installed.is_file():data=installed.read_bytes()
-            if R.hashof(data)!=digest:
+            if R.hashof(data)!=digest and container:
                 try:
-                    data=sp.check_output(['docker','exec','amnezia-awg2','cat','/'+BLOBS[name][1]],stderr=sp.DEVNULL,timeout=15)
+                    data=sp.check_output(['docker','exec',container,'cat','/'+BLOBS[name][1]],stderr=sp.DEVNULL,timeout=15)
                 except (OSError,sp.SubprocessError):data=b''
         if R.hashof(data)!=digest:
             if name!='musl' and not token:
@@ -50,5 +50,5 @@ def ensure(destination,local=True):
         if R.hashof(data)!=digest:raise ValueError('Binary checksum: '+name)
         R.put(target,data,0o755)
 if __name__=='__main__':
-    ensure(Path('bin'))
+    ensure(Path('bin'),container=json.loads(Path(sys.argv[1]).read_text())['name'] if len(sys.argv)>1 else None)
     print('PASS AmneziaWG, awg and musl SHA256')

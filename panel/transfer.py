@@ -9,7 +9,9 @@ from reverse import check
 
 MAGIC=b'MyProxy-transfer-1\n'
 FILES=('awg0.conf','clientsTable','wireguard_server_private_key.key','wireguard_server_public_key.key','wireguard_psk.key')
-BASE='/opt/amnezia/awg/'
+def destination(name):
+    # The archive uses stable names, even when the new installation chose different names.
+    return N.FOLDER+'/'+(N.CONFNAME if name==FILES[0] else name)
 def derive(p,s):
     check(isinstance(p,str) and 15<=len(p)<=256 and p.strip(),'Для архива нужен отдельный пароль от 15 до 256 символов.')
     return hashlib.scrypt(p.encode(),salt=s,n=65536,r=8,p=1,maxmem=128*1024*1024,dklen=32)
@@ -28,7 +30,7 @@ def unseal(blob,password):
 def live_files():
     result={}
     for name in FILES:
-        raw=cmd('docker','exec',N.CT,'cat',BASE+name,binary=True,masked=True,soft=True)
+        raw=cmd('docker','exec',N.CT,'cat',destination(name),binary=True,masked=True,soft=True)
         if name=='clientsTable' and not raw:raw=b'[]'
         check(raw is not None,'Не найден файл Amnezia '+name)
         result[name]=raw.decode()
@@ -43,7 +45,7 @@ def serial(st):
         v=fields((folder/'link.conf').read_text())
         peers[key]=dict(sk=v['PrivateKey'],pub=v['PublicKey'],keys=[v['PresharedKey'],v['HeaderProtectionKey']],
                        oldport=cfg['peerport'],local=cfg['local'])
-    return {'version':1,'time':int(time.time()),'gateway':P.gateway(),'routes':st,'peers':peers,'amnezia':live_files()}
+    return {'version':1,'time':int(time.time()),'gateway':P.gateway(),'published':N.OUTSIDE,'routes':st,'peers':peers,'amnezia':live_files()}
 def conf_info(files):
     check(isinstance(files,dict) and set(files)==set(FILES),'Неполные файлы Amnezia.')
     for f in FILES:check(isinstance(files[f],str) and '\x00' not in files[f],'Неверный формат.')
@@ -78,9 +80,9 @@ def write_files(files):
     conf_info(files)
     # Load only the fixed, validated AWG settings. Never execute an uploaded script.
     config='\n'.join(line for line in files['awg0.conf'].splitlines() if not re.match(r'^\s*Address\s*=',line))+'\n'
-    cmd('docker','exec','-i',N.CT,'sh','-ec','umask 077; f=$(mktemp); trap \'rm -f "$f"\' EXIT; cat >"$f"; awg syncconf awg0 "$f"',data=config,masked=True)
+    cmd('docker','exec','-i',N.CT,'sh','-ec','umask 077; f=$(mktemp); trap \'rm -f "$f"\' EXIT; cat >"$f"; awg syncconf "$1" "$f"','restore',N.AWGIF,data=config,masked=True)
     for name in FILES:
-        cmd('docker','exec','-i',N.CT,'sh','-ec','umask 077; f=$(mktemp /opt/amnezia/awg/.new.XXXXXXXX); trap \'rm -f "$f"\' EXIT; cat >"$f"; mv -f "$f" "$1"','restore',BASE+name,data=files[name],masked=True)
+        cmd('docker','exec','-i',N.CT,'sh','-ec','umask 077; f=$(mktemp "$2/.new.XXXXXXXX"); trap \'rm -f "$f"\' EXIT; cat >"$f"; mv -f "$f" "$1"','restore',destination(name),N.FOLDER,data=files[name],masked=True)
 def public_key(sk):
     return cmd(N.B/'musl',N.B/'awg','pubkey',data=R.key(sk)+'\n',masked=True)
 def global_ip(value,v):
@@ -141,7 +143,7 @@ def plan(data,st,c):
         fresh['rules'][c.prefix(key)]=val
     files=copy.deepcopy(data['amnezia'])
     files['awg0.conf']=re.sub(r'(?m)^\s*ListenPort\s*=\s*[0-9]+',f'ListenPort = {port}',files['awg0.conf'])
-    summary=dict(origin=global_ip(data['gateway'],4),target=P.gateway(),port=port,oldport=oldport,
+    summary=dict(origin=global_ip(data['gateway'],4),target=P.gateway(),port=N.OUTSIDE or port,oldport=data.get('published') or oldport,
                  clients=oldcount,replace=count,servers=[v['name'] for v in fresh['nodes'].values()],default=fresh['default'])
     return summary,links,current,files,fresh
 def transfer(q,st,c):
@@ -149,13 +151,13 @@ def transfer(q,st,c):
     if q['op']=='export':
         x=serial(st)
         address,port,count=conf_info(x['amnezia'])
-        return dict(archive=seal(x,pwd),clients=count,port=port)
+        return dict(archive=seal(x,pwd),clients=count,port=N.OUTSIDE or port)
     data=unseal(q['archive'],pwd)
     summary,links,previous,files,fresh=plan(data,st,c)
     if q['op']=='preview':return summary
     check(q['op']=='restore' and q.get('confirm')==P.gateway(),'Введите IPv4 нового входа.')
     pid,ns,paths,inside=N.namespace()
-    check(inside==summary['port'],'Проверьте проброс UDP в Amnezia.')
+    check(inside==conf_info(files)[1],'Проверьте порт в Amnezia.')
     N.nft(N.host_block(paths,inside))
     N.nft(N.classifier({}),ns)
     made=[];changed=False

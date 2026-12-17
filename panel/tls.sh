@@ -21,7 +21,11 @@ if ! test -f "$L/fullchain.pem"; then
   install -m 644 /opt/myproxy-panel/http.inc "$SITE"
   nginx -t && systemctl reload nginx || exit 1
   sleep 1
-  "$ACME" certonly --non-interactive --agree-tos --register-unsafely-without-email --webroot --webroot-path "$WEB" --preferred-profile shortlived --ip-address "$IP" --cert-name "$NAME"
+  if ! "$ACME" certonly --non-interactive --agree-tos --register-unsafely-without-email --webroot --webroot-path "$WEB" --preferred-profile shortlived --ip-address "$IP" --cert-name "$NAME"; then
+    echo "MyProxy · Сертификат не получен. Служба выдачи сертификатов должна открыть http://$IP/ по TCP 80. В кабинете хостинга найдите «Сетевой экран», разрешите входящий TCP 80 и повторите установку после проверки."
+    exit 1
+  fi
+  echo 'MyProxy · Служба выдачи сертификатов подтвердила доступ к сайту из интернета по TCP 80.'
 fi
 openssl x509 -in "$L/fullchain.pem" -noout -dates -issuer -checkip "$IP"
 cat >/opt/myproxy-panel/reload-cert <<'EOF'
