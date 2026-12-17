@@ -474,8 +474,15 @@
       const res=await api({op:'addresses',domain:domain.value.trim(),port:p,useSite:site.checked,useVPN:vpn.checked,password:pass.value},'/api/transfer')
       pass.value=''
       if(location.hostname!==res.ip&&location.hostname!==res.site){location.replace('https://'+res.ip+'/#login');return}
-      await load('Адреса сохранены. Панель · https://'+(res.site||res.ip)+'/ · VPN · '+(vpn.checked?domain.value.trim():res.ip)+':'+res.port)
-    },'Проверяю настройки. Выпуск сертификата может занять несколько минут…'))
+      const host=vpn.checked?domain.value.trim():res.ip
+      await load('Адреса сохранены. Панель · https://'+(res.site||res.ip)+'/ · VPN · '+host+':'+res.port)
+      if(res.site&&location.hostname!==res.site){
+        const link=make('a','mp-action','Открыть панель по домену')
+        link.href='https://'+res.site+'/#login'
+        link.target='_blank';link.rel='noopener noreferrer'
+        el('message').append(document.createTextNode(' '),link)
+      }
+    },site.checked?'Проверяю домен и сертификат HTTPS. Дождитесь сообщения о сохранении. Это может занять несколько минут.':'Сохраняю адреса…'))
   }
   function routeFor(value){
     const name=value.trim(),m=/^([a-zA-Z][a-zA-Z0-9]{1,9})-(.+)$/.exec(name)

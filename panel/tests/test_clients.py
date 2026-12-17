@@ -147,6 +147,7 @@ def clients(root):
     assert len(events)>0
 def sites(root):
     files,active,events=load_lab(root)
+    I.WEBROOT=root/'webroot';I.WEBROOT.mkdir()
     gateway=P.gateway()
     name='vpn.example.com'
     for bad in ('1.2.3.4','localhost','-example.org','foo.','bad.example;','xn--.org','a.b/','a..b','a.example:443','*.example.org','a.пример'):
@@ -159,22 +160,52 @@ def sites(root):
     for port in (0,53201,65536,False,22):rejected(I.port_number,port,51001)
     assert 'ip daddr '+gateway+' fib daddr type local udp dport 51821 counter dnat to 172.16.0.2:50501' in I.port_rules(gateway,51821,'172.16.0.2',50501)
     before=(I.NGINX/'conf.d/myproxy-ip.conf').read_bytes()
+    issued=[];wrong=False
     def system(*args,**kwargs):
         if args[0]=='nft':return None
         if args[0]=='docker':return json.dumps({'50501/udp':[dict(HostPort='51001',HostIp='0.0.0.0')]})
         if args[0]=='systemd-run':
             assert args[-2]=='--site-sync'
             I.configure_site('' if args[-1]=='-' else args[-1])
-        else:assert args[0] in ('/opt/myproxy-acme/bin/certbot','curl')
+        elif args[0]=='curl':
+            if args[-1].startswith('http://'):
+                if wrong:return 'Welcome to nginx!'
+                token=I.WEBROOT/args[-1].split('/',3)[3]
+                assert token.stat().st_mode&0o004 and token.parent.stat().st_mode&0o001
+                return token.read_text()
+        else:
+            assert args[0]=='/opt/myproxy-acme/bin/certbot'
+            host=args[-1]
+            assert I.site_name()==host or I.challenge_path().read_text()==I.http_site(host,True)
+            assert not list((I.WEBROOT/'.well-known/acme-challenge').iterdir())
+            issued.append(host)
         return ''
     def save(site,vpn,port=51001):
         return request('addresses',domain=name if site or vpn else '',useSite=site,useVPN=vpn,port=port)
     with patch.object(I,'cmd',side_effect=system),patch.object(I,'verify_dns'),patch.object(I,'port_free'),patch.object(I.time,'sleep'),patch.object(I,'reload_site'):
+        wrong=True
+        original=N.settings()
+        rejected(save,True,False)
+        assert not issued and not I.site_name() and not I.challenge_path().exists()
+        assert N.settings()==original and not list((I.WEBROOT/'.well-known/acme-challenge').iterdir())
+        wrong=False
         save(True,False)
+        assert issued==[name] and not I.challenge_path().exists()
+        I.configure_site(name)
+        assert issued==[name,name] and not I.challenge_path().exists()
         assert I.site_name()==name and I.endpoint()['host']==gateway
         body=I.site_path().read_text()
         assert 'proxy_set_header Host '+name+';' in body and 'default_server' not in body and 'limit_req_zone' not in body
         assert '/live/mp-web-'+name+'/privkey.pem' in body and 'location = /api/transfer' in body
+        wrong=True
+        rejected(I.configure_site,'next.example.com')
+        assert I.site_path().read_text()==body and not I.challenge_path().exists()
+        wrong=False
+        I.challenge_path().write_text('foreign config')
+        rejected(I.configure_site,'next.example.com')
+        assert I.challenge_path().read_text()=='foreign config'
+        I.challenge_path().unlink()
+        print('PASS exact HTTP-01 token before issuance, previous host, renewal, rollback and foreign site protection')
         with patch.object(I,'reload_site',side_effect=[I.Stop('nginx'),None]):
             rejected(save,False,False)
         assert I.site_name()==name and I.site_path().read_text()==body

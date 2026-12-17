@@ -1,10 +1,11 @@
 """AmneziaWG discovery, optional public VPN port and HTTPS name."""
-import hashlib,ipaddress as ip,json,re,subprocess,sys,time,socket
+import hashlib,ipaddress as ip,json,re,secrets,subprocess,sys,time,socket
 from pathlib import Path
 
 from relay import cmd,put
 ROOT=Path('/etc/myproxy-panel')
 NGINX=Path('/etc/nginx')
+WEBROOT=Path('/var/www/myproxy-acme')
 STOCK='377b0aa5a327e1aa2fc8b2dc1a6f91cccfb582ab2e875d354b5d3bc450ab81ee'
 class Stop(Exception):pass
 class Select(Stop):pass
@@ -163,6 +164,42 @@ def verify_dns(name,address):
     expect(addrs=={address},'Для '+name+' укажите одну запись A со значением '+address+
            '. Отключите проксирование, уберите запись AAAA и дождитесь обновления DNS.')
 def site_path():return NGINX/'conf.d/zz-myproxy-domain.conf'
+def challenge_path():return NGINX/'conf.d/zz-myproxy-acme.conf'
+def http_site(name,temporary=False):
+    name=domain_name(name)
+    fallback='404' if temporary else '308 https://'+name+'$request_uri'
+    return ('# myproxy-acme '+name+'\nserver {\n  listen 80;\n  server_name '+name+';\n  access_log off;\n'
+            '  location ^~ /.well-known/acme-challenge/ { root /var/www/myproxy-acme; try_files $uri =404; }\n'
+            '  location / { return '+fallback+'; }\n}\n')
+def owned_challenge():
+    path=challenge_path()
+    expect(not path.is_symlink(),'Проверьте файл проверки домена nginx.')
+    if not path.exists():return False
+    text=path.read_text()
+    name=text.partition('\n')[0].removeprefix('# myproxy-acme ')
+    expect(text==http_site(name,True),'Файл проверки домена занят другим сайтом.')
+    return True
+def check_webroot(name):
+    # Test an actual token. An HTTP 200 from the nginx welcome page is not proof.
+    folder=WEBROOT
+    for component in ('.well-known','acme-challenge'):
+        folder=folder/component
+        try:folder.mkdir()
+        except FileExistsError:
+            expect(not folder.is_symlink() and folder.is_dir(),'Проверьте каталог проверки домена.')
+        else:folder.chmod(0o755)  # The root helper runs with umask 077.
+    path=folder/('myproxy-'+secrets.token_hex(16))
+    expected=secrets.token_hex(24)
+    put(path,expected,0o644)
+    try:
+        for _ in range(8):
+            body=cmd('curl','-q','--noproxy','*','--resolve',name+':80:127.0.0.1',
+                     '--max-time','2','--max-filesize','4096','-fsS',
+                     'http://'+name+'/.well-known/acme-challenge/'+path.name,soft=True)
+            if body==expected:return
+            time.sleep(0.5)
+        raise Stop('nginx не отдаёт проверочный файл домена. Запрос сертификата отменён.')
+    finally:path.unlink(missing_ok=True)
 def site_name():
     path=site_path()
     expect(not path.is_symlink(),'Нужно проверить файл домена nginx.')
@@ -185,10 +222,7 @@ def virtual_host(address,name):
     cert='mp-web-'+name
     ssl=ssl.replace('/live/mp-'+address+'/','/live/'+cert+'/').replace('server_name '+address+';','server_name '+name+';')
     ssl=ssl.replace('Host '+address+';','Host '+name+';').replace('$host != "'+address+'"','$host != "'+name+'"')
-    http=('server {\n  listen 80;\n  server_name '+name+';\n  access_log off;\n'
-          '  location ^~ /.well-known/acme-challenge/ { root /var/www/myproxy-acme; try_files $uri =404; }\n'
-          '  location / { return 308 https://'+name+'$request_uri; }\n}\n')
-    return SITE_MARK+name+'\n'+http+ssl
+    return SITE_MARK+name+'\n'+http_site(name)+ssl
 def reload_site():
     p=subprocess.run(['/usr/sbin/nginx','-t'],capture_output=True,timeout=12)
     expect(not p.returncode and b'conflicting server name' not in p.stderr,'Проверьте имя сайта в nginx.')
@@ -199,17 +233,31 @@ def configure_site(name):
     path=site_path()
     previous=site_name()
     old=path.read_bytes() if previous else None
+    stage=challenge_path()
+    staged=owned_challenge()
     if name:
         name=domain_name(name)
         verify_dns(name,address)
         body=virtual_host(address,name)
-        cmd('/opt/myproxy-acme/bin/certbot','certonly','--non-interactive','--agree-tos',
-            '--register-unsafely-without-email','--keep-until-expiring','--webroot',
-            '--webroot-path','/var/www/myproxy-acme','--cert-name','mp-web-'+name,'-d',name,timeout=155)
-    elif not previous:return
+    elif not previous and not staged:return
     try:
+        # The IP server block is not necessarily the default listener on port 80.
+        # Keep the old HTTPS name and IP active until the new certificate exists.
+        if name and name!=previous:
+            put(stage,http_site(name,True),0o644)
+            staged=True
+            reload_site()
+        elif staged:
+            stage.unlink()
+            reload_site()
+        if name:
+            check_webroot(name)
+            cmd('/opt/myproxy-acme/bin/certbot','certonly','--non-interactive','--agree-tos',
+                '--register-unsafely-without-email','--keep-until-expiring','--webroot',
+                '--webroot-path',str(WEBROOT),'--cert-name','mp-web-'+name,'-d',name,timeout=155)
+        if staged:stage.unlink(missing_ok=True)
         if name:put(path,body,0o644)
-        else:path.unlink()
+        else:path.unlink(missing_ok=True)
         reload_site()
         if name:
             # nginx reload can return before the new workers accept connections.
@@ -219,6 +267,7 @@ def configure_site(name):
                        '--max-time','3','-fsS','-o','/dev/null','https://'+name+'/',soft=True) is not None:break
             else:raise Stop('Не удалось проверить сертификат домена.')
     except Exception:
+        if staged and owned_challenge():stage.unlink()
         if old is not None:put(path,old,0o644)
         else:path.unlink(missing_ok=True)
         reload_site()
@@ -235,7 +284,7 @@ def sync_site(name):
             '/usr/bin/python3','-B','/opt/myproxy-panel/ingress.py','--site-sync',name or '-',timeout=250)
         expect(site_name()==name,'Проверка адреса сайта не прошла.')
     except (OSError,RuntimeError,subprocess.TimeoutExpired):
-        raise Stop('Не удалось настроить HTTPS. Проверьте DNS и доступ к портам 80 и 443. Войти можно по прежнему IP.') from None
+        raise Stop('Домен не сохранён. Не удалось подтвердить HTTPS. Проверьте запись A и доступ к TCP 80 и 443 со стороны хостинга. Вход по IP сохранён.') from None
 
 def port_number(value,base):
     expect(type(value) is int and 1<=value<=65535,'Укажите номер порта от 1 до 65535.')

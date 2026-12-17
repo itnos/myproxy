@@ -1,5 +1,5 @@
 #!/bin/bash
-# MyProxy v1.3.0. Only verified regular files are materialized.
+# MyProxy v1.3.1. Only verified regular files are materialized.
 set -euo pipefail
 umask 077
 if [[ ${1:-} != --check ]]; then export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; fi
@@ -28,7 +28,7 @@ else
 fi
 trap 'rm -rf -- "$dir"' EXIT
 cd "$dir"
-archive='https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.3.0'
+archive='https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.3.1'
 if command -v curl >/dev/null; then
   curl -q --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 --max-filesize 4194304 -fsSL "$archive" -o source.tar.gz
 else
@@ -43,7 +43,7 @@ files={
   "exit_install.py": "16f62a17feeaea62bae6eedeef14d933a783bc3f9aa8b26c5b36aeb828495dd3",
   "exit_profile.py": "a4896826fe84242a8390623eb1c8fc99a857154a089ee06dc2cec5484decfaca",
   "fetch_tools.py": "1ad53ccc0afe5bca332b51ac0a81e8862ff633092fdba4d5038636efbf0ba29c",
-  "ingress.py": "f8904c43bcd50c9b1972142b43773f0d96a690721658f65feae47264fd02584b",
+  "ingress.py": "9d74a1184f6585568b026ccdec8e81b680cc536d4c88642b642862384dacdee9",
   "install.sh": "9d320580d5a758ea3e6b3230fd5af9af2c087c0729776ecccb91ea2abad3cf54",
   "mp-tunnel@.service": "6fb3458970b2becca27a77e1da6c48075ccea4de3c8a819aeb163326dbffad99",
   "myproxy-control.service": "993e42e01a87f9771d53d728cb910e3084004a814c90b283cd5bbdff96819a23",
@@ -53,17 +53,17 @@ files={
   "network.py": "3e9d0e1f3ffdd7b2b287d2df896b34b50adba599177dc4713cd17c2a0a46ac95",
   "nginx-ip.in": "46b9219e2d5969bf41357d2c3e4777600f94c13d2ea3f12f4be5a21eebc5049d",
   "relay.py": "6f969eaf890b097c634b0ff60001a2d7c91e77ed6e4961d727816890b47a5e10",
-  "repository.json": "d978167feb095c957784e8116f6e301e6dec5a3c76c971a538a06f6805cf4baa",
+  "repository.json": "639c0870f0d2196a266d6b505fa0c8b239256b67d1de4963a16f0f77088da7e4",
   "reverse.py": "dbeeeaa69c6341464ea94fbbebbe776300d6db36e04be41bed85ceea8a3db165",
   "reverse_exit.py": "b8890d6e8529363819be0666d6875c23b5dac24893273c0325d64ba9ccf0b8c1",
   "sshops.py": "ee3a913ea77b97f1b1f5ce0c9c81af446b174d478686bcc8cf45a126fa2ea0f7",
   "static/admin.html": "3b2299acc508812935fdadf0a8a0a0e4066361f4d2f4958952f187096739a3a3",
-  "static/admin.js": "98be0a2908bd027c75c9ebc038dcd34b09859248980e8bcfd21c58c3504eddde",
+  "static/admin.js": "ea110333b1f4beef90d18a512a45c2ccc5b9ea8a649924ac31c7bad2c2b63e87",
   "static/studio.css": "a33f4cb7f71d6de940c6606d221bd424dc5af04a039749c0987cfe94df9fbcc6",
   "static/studio.html": "5a50fa854efee26a36c5de4137e9d990b5e3a5538465753e34f3768de2276975",
   "static/studio.js": "55c7c5e7da19246fb5f2d6ba5051edd423aed590ef2328d63ad4e1c910ee7d95",
   "tests/test_client_link.py": "b1a397fac54452bd512b6f5854f9ff93cee5193f460c89aa3b7b7c54a650d5fd",
-  "tests/test_clients.py": "4a1b8ad0162ee8aa9f3bb0cb464f4ae51ed33adab93320f49385867049bf1a17",
+  "tests/test_clients.py": "fbb59a93d92803631630492e903a7e4e78dedf212a2aa39389d11f0939b3e9b1",
   "tests/test_features.py": "fc2644d633f7b76e972958769e76f7f074ee017c68b25c1c0e830f0f74c4024b",
   "tests/test_ingress.py": "6cd8119f6663679a1e40bf5da3a964999b016d368ff091f11ccbffb0fbbd7a3f",
   "tests/test_net.py": "9e12af8b85f9a366246182d1c6c6f3984726b7f1dc0025f8a1e7fed1ee7d3069",
@@ -91,7 +91,7 @@ with tarfile.open('source.tar.gz','r:gz') as arc:
         path.parent.mkdir(parents=True,exist_ok=True)
         path.write_bytes(data)
 if files:raise SystemExit('Missing files: '+str(list(files)))
-print('PASS MyProxy v1.3.0 SHA-256')
+print('PASS MyProxy v1.3.1 SHA-256')
 PY
 if [[ ${1:-} = --check ]]; then exit 0; fi
 mode=install
