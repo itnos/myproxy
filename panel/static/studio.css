@@ -244,6 +244,9 @@ body.private{background:light-dark(#f5f7fb,#101724)}
 #mp-route-lab .mp-copy{display:block;box-sizing:border-box;margin-top:8px;resize:vertical;width:100%;min-width:0;font:14px/1.5 ui-monospace,monospace;overflow-wrap:anywhere;white-space:pre-wrap;padding:12px;color:inherit;background:#101825;border:1px solid var(--edge);border-radius:10px}
 #mp-route-lab .mp-form .mp-readout,#mp-route-lab .mp-form .mp-label{overflow-wrap:anywhere;min-width:0}
 #mp-route-lab .mp-form input[type=file]{width:100%;max-width:100%}
+#mp-route-lab .mp-ip-help{min-width:0;font-size:14px;line-height:1.5}
+#mp-route-lab .mp-ip-help summary{color:var(--accent,#9bb9ff);cursor:pointer}
+#mp-route-lab .mp-ip-help>*+*{margin-top:10px}
 @media(max-width:690px){
   #mp-route-lab .mp-studio h1{font-size:clamp(39px,10.4vw,62px)}
   #mp-route-lab .mp-studiobody canvas{max-height:50dvh}

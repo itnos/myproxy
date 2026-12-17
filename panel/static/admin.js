@@ -274,6 +274,21 @@
       return
     }
     const host=input('Публичный IPv4 или IPv6 для SSH')
+    if(db.ingress6){
+      const help=make('details','mp-ip-help')
+      help.append(make('summary','','Как узнать IPv6 на Debian или Ubuntu?'))
+      fields.append(help)
+      const hint=txt('Выполните в терминале выходного VPS. Команда покажет IPv6, с которого этот VPS пойдёт именно к вашему входу. Вставьте адрес без скобок и без /125.')
+      help.append(hint)
+      const command='ip -6 route get '+db.ingress6+" | awk '{for (i=1;i<NF;i++) if ($i==\"src\") {print $(i+1); exit}}'"
+      const box=make('textarea','mp-copy');box.readOnly=true;box.value=command;box.rows=4
+      box.setAttribute('aria-label','Команда для проверки IPv6')
+      const copy=bt('Скопировать команду',async()=>{
+        try{await navigator.clipboard.writeText(command);copy.textContent='Скопировано'}
+        catch{box.focus();box.select();copy.textContent='Скопируйте выделенную команду'}
+      })
+      help.append(box,copy,txt('Если адреса нет, проверьте ip -6 addr show scope global и маршрут IPv6. Можно выбрать обратный IPv4.'))
+    }else detail('У входа не найден исходящий IPv6. Проверьте ip -6 route get 2606:4700:4700::1111 или выберите обратный IPv4.')
     const port=input('Порт SSH','22','text',5);port.inputMode='numeric'
     const user=input('Пользователь с правами root или sudo -n','root','text',31)
     detail('Нужен Debian 13 x86_64 с Python 3, systemd, TUN, IPv6 и публичным IPv4. Подойдёт и общий выход MyProxy. Если по IPv4 нет доступа, укажите IPv6.')

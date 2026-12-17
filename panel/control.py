@@ -98,6 +98,11 @@ def probe(n,st):
 def public(st):
     out=json.loads(json.dumps(st))
     out['pending']=P.view()
+    out['ingress6']=None
+    try:
+        source=ip.IPv6Address(R.route('-6','2606:4700:4700::1111')[1])
+        if source.is_global and not source.scope_id:out['ingress6']=str(source)
+    except (RuntimeError,ValueError,KeyError,IndexError):pass
     for k,v in out['nodes'].items():
         v.pop('v6',None)
         v['age']=N.status(int(k))
