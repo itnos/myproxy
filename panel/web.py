@@ -179,6 +179,11 @@ def enroll():
 def transfer():
     if not authorized():return err('Нужен вход в панель.',401)
     q=request.get_json(silent=True)
+    if isinstance(q,dict) and q.get('op') in ('outbound_preview','outbound_add','outbound_refresh'):
+        fields={'outbound_preview':{'source'},'outbound_add':{'token','items'},'outbound_refresh':{'id'}}
+        if set(q)!={'op','rev'}|fields[q['op']]:return err('Проверьте параметры импорта.',400)
+        if q['op']!='outbound_preview' and (request.content_length or 0)>65536:return err('Слишком большой запрос.',400)
+        return send_control(q)
     if isinstance(q,dict) and q.get('op') in ('domains','domain_preview'):
         # Bulk lists exceed the 12 KiB /api/manage limit. This path has the
         # same session, origin and CSRF checks. Never forward arbitrary ops.
@@ -213,7 +218,7 @@ def send_control(q):
             s.settimeout(440)
             s.connect(SOCKET)
             s.sendall(json.dumps(q,ensure_ascii=False).encode()+b'\n')
-            for field in ('password','credential','keyPass'):q.pop(field,None)
+            for field in ('password','credential','keyPass','source'):q.pop(field,None)
             with s.makefile('rb') as stream: answer=json.loads(stream.readline(13*1024*1024 if q['op'] in ('export','restore','preview','clients_preview') else 500000))
         return jsonify(answer),400 if answer.get('error') else 200
     except Exception:

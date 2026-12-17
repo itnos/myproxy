@@ -1,5 +1,5 @@
 #!/bin/bash
-# MyProxy v1.5.5. Parse the whole function before running anything.
+# MyProxy v1.6.0. Parse the whole function before running anything.
 myproxy_setup() (
   set -euo pipefail
   umask 077
@@ -39,11 +39,11 @@ mp_done() {
   printf 'MyProxy · %s за %02d:%02d\n' "$1" "$((elapsed/60))" "$((elapsed%60))"
 }
   trap 'mp_stop_timer' EXIT
-  local file=install.sh expected='f681a6f2b67e86dd5e5d0c2ac8e3c90b7a63b6254f28d7b1cee796dd4dfd97a2' url tmp
+  local file=install.sh expected='3983dafa8e9f82f84c4c7e73bf1f4ae045cc3242653e806848deb880360c3eda' url tmp
   if [[ "$#" -gt 0 && "$1" == --exit ]]; then
     shift
     file=install-exit.sh
-    expected='1c9fb63d8f74462311152d7fa332f0cd65a56b61d53ecce8e140575a3abae4f1'
+    expected='af31165f486ffab6687319521d41e7430864b30e9498271acb355a57ba526258'
   fi
   if [[ "$#" -eq 0 || "$1" != --check ]]; then
     export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -72,10 +72,10 @@ fi
       apt-get -y --no-remove --no-install-recommends install wget ca-certificates
     fi
   fi
-  url="https://raw.githubusercontent.com/itnos/myproxy/v1.5.5/$file"
+  url="https://raw.githubusercontent.com/itnos/myproxy/v1.6.0/$file"
   tmp=$(mktemp -d)
   trap 'mp_stop_timer; rm -rf -- "$tmp"' EXIT
-  mp_stage 'v1.5.5 · Загружаю и проверяю установщик'
+  mp_stage 'v1.6.0 · Загружаю и проверяю установщик'
   if command -v wget >/dev/null; then
     wget --https-only -nv -T 30 -t 3 -O "$tmp/run.sh" "$url" || {
       echo 'Не удалось скачать установщик с GitHub. Проверьте интернет на сервере и повторите запуск.' >&2

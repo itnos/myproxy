@@ -123,12 +123,14 @@ def attach(n,pid,ns,wan=None):
     forwarding(n,wan=wan)
     ns_rules(n,ns)
 def detach(n,ns):
+    stop_import(n)
+    health.forget(n)
     if ns: ns_rules(n,ns,True)
     dev=cmd('ip','-j','link','show','dev',a(n),soft=True)
     if dev and json.loads(dev)[0].get('ifalias')=='myproxy-bridge-'+str(n):
         cmd('ip','link','del',a(n))
     unit='mp-tunnel@'+str(n)+'.service'
-    cmd('systemctl','disable','--now',unit)
+    if path(n).exists():cmd('systemctl','disable','--now',unit)
     forwarding(n,True); host_policy(n,True)
     cmd('nft','delete','table','inet','mp_tunnel_'+str(n),soft=True)
 def classify(name,st):
@@ -276,6 +278,61 @@ class ClientUsage:
                     incomplete=not known or handshake is None or not connected or self.error)
 
 usage=ClientUsage()
+class ExitUsage:
+    """One series per tunnel identity, independent of the currently selected country."""
+    def __init__(self):
+        self.lock=threading.Lock()
+        self.loaded=False
+        self.rows={}
+    @staticmethod
+    def key(n,node):
+        return R.hashof(json.dumps([n,node.get('uid') or node.get('ownerKey') or
+                                   [node.get('ip'),node.get('v6')]]).encode())
+    @staticmethod
+    def sample(n):
+        folder=Path('/sys/class/net')/ifname(n)
+        ident=Path('/proc/sys/kernel/random/boot_id').read_text().strip()+':'+(folder/'ifindex').read_text().strip()
+        return ident,*[int((folder/'statistics'/(x+'_bytes')).read_text()) for x in ('rx','tx')]
+    def count(self,n,node,sample,now):
+        key=self.key(n,node)
+        day=time.strftime('%Y-%m-%d',time.localtime(now))
+        ident,*current=sample
+        with self.lock:
+            row=self.rows.setdefault(key,dict(since=now,total=[0,0]))
+            previous=row.get('last',current)
+            if row.get('dev',ident)!=ident:previous=[0,0]
+            delta=[v-old if v>=old else v for v,old in zip(current,previous)]
+            if row.get('date')!=day:row['today']=[0,0]
+            if row.get('date','')[:7]!=day[:7]:row['month']=[0,0]
+            for k in ('today','month','total'):row[k]=[a+b for a,b in zip(row[k],delta)]
+            row.update(date=day,last=current,dev=ident)
+    def describe(self,n,node):
+        with self.lock:
+            row=self.rows.get(self.key(n,node))
+            if not row:return None
+            today=time.strftime('%Y-%m-%d')
+            def pair(k,size):
+                a,b=row[k] if row['date'][:size]==today[:size] else (0,0)
+                return dict(rx=a,tx=b)
+            return dict(since=row['since'],today=pair('today',10),month=pair('month',7),total=pair('total',0))
+    def poll(self):
+        p=ROOT/'exit-usage.json'
+        if not self.loaded:
+            if p.exists():
+                with self.lock:self.rows=json.loads(p.read_text())
+            self.loaded=True
+        nodes=settings()['nodes']
+        for k,node in nodes.items():
+            try:self.count(int(k),node,self.sample(int(k)),int(time.time()))
+            except (ValueError,OSError):pass
+        keys={self.key(int(k),v) for k,v in nodes.items()}
+        with self.lock:
+            self.rows={k:v for k,v in self.rows.items() if k in keys}
+            raw=json.dumps(self.rows,sort_keys=True)
+        put(p,raw)
+exit_usage=ExitUsage()
+
+
 def watch_usage():
     while True:
         try:
@@ -283,6 +340,8 @@ def watch_usage():
             usage.flush()
         except Exception:
             print('MyProxy: client counters unavailable',flush=True)
+        try:exit_usage.poll()
+        except Exception:pass
         time.sleep(10)
 
 
@@ -406,9 +465,145 @@ def domain_item(raw,subdomains):
         value=value[2:]
     return domain_name(value)
 
+def target_nodes(value):
+    if not isinstance(value,str) or len(value)>140:return ()
+    key,_,ids=value.partition(':')
+    if key not in ('node','chain'):return ()
+    ids,sep,delay=ids.partition('@')
+    if sep and (key!='chain' or delay not in ('120','300')):return ()
+    parts=ids.split(',')
+    if not (1<=len(parts)<=32 and (len(parts)==1)==(key=='node')):return ()
+    if any(not re.fullmatch('0|[1-9][0-9]{0,2}',x) for x in parts):return ()
+    numbers=tuple(map(int,parts))
+    if len(set(numbers))!=len(numbers) or max(numbers)>220:return ()
+    return numbers
+
 def domain_target(value):
     return isinstance(value,str) and (value in ('client','direct','block') or
-                                      re.fullmatch('country:[A-Z]{2}',value) is not None)
+                re.fullmatch('country:[A-Z]{2}',value) is not None or bool(target_nodes(value)))
+
+def fixed_targets(st):
+    d=st.get('domainRouting')
+    if not d:return set()
+    values=[d['default'],d['unknown'],d.get('confirmed'),*d.get('ipPolicy',{}).values()]
+    values.extend(r['target'] for r in d['rules'])
+    return {t for t in values if target_nodes(t)}
+
+def referenced_nodes(st):
+    return {n for t in fixed_targets(st) for n in target_nodes(t)}
+
+def check_targets(st):
+    domain_check(all(str(n) in st['nodes'] for n in referenced_nodes(st)),
+                 'Один из выбранных серверов удалён. Проверьте приоритеты и правила.')
+
+def _identity(n,row):
+    # A replacement cannot inherit the last successful probe of the old exit.
+    data=(n,row.get('uid'),row.get('ownerKey'),row.get('ip'),row.get('v6'),row.get('outboundBox'))
+    return R.hashof(json.dumps(data).encode())
+
+def monitored(st):
+    expected=referenced_nodes(st) if domain_enabled(st) else set()
+    return expected | {int(k) for k,v in st.get('nodes',{}).items() if v.get('imported')}
+
+CHECK_SECONDS=30
+RETURN_SECONDS=120
+DELAYS=(60,120,300)
+def target_delay(t):
+    return int(t.partition('@')[2] or '60') if target_nodes(t) else 60
+
+class ExitHealth:
+    """Timers depend on elapsed monotonic time, never on number of clicks or polls."""
+    def __init__(self,clock=time.monotonic):
+        self.rows={}
+        self.clock=clock
+        self.lock=threading.RLock()
+    def record(self,n,row,external):
+        key=_identity(n,row)
+        now=self.clock()
+        with self.lock:
+            old=self.rows.get(n)
+            if not old or old['key']!=key or now-old['at']>95:old=None
+            # A first successful measurement can be used immediately. After
+            # confirmed loss a single lucky reply cannot steal priority back.
+            good=bool(external)
+            since=old['since'] if old and good==old['good'] else now
+            stable=now-since
+            eligible=set(old['eligible'] if old else ())
+            if good and (not old or stable>=RETURN_SECONDS):eligible.update(DELAYS)
+            if not good:eligible={t for t in eligible if stable<t}
+            self.rows[n]=dict(key=key,at=now,good=good,since=since,eligible=frozenset(eligible),
+                              ip=external or (old and old['ip']))
+    def read(self,n,row,delay=60):
+        with self.lock:res=self.rows.get(n)
+        if not res or res['key']!=_identity(n,row):return 'pending',None
+        if self.clock()-res['at']>95:return 'down',None
+        if res['good']:return ('up' if delay in res['eligible'] else 'recovering'),res['ip']
+        return ('checking' if delay in res['eligible'] else 'down'),res['ip']
+    def forget(self,n):
+        with self.lock:self.rows.pop(n,None)
+
+health=ExitHealth()
+_applied={}
+def snapshot(st):
+    # Both listeners and all rules in this transaction use the same decision.
+    if '_healthy' in st:return st
+    expected=monitored(st)
+    with health.lock:
+        live={delay:frozenset(n for n in expected if str(n) in st['nodes'] and
+              health.read(n,st['nodes'][str(n)],delay)[0] in ('up','checking')) for delay in DELAYS}
+        live['responding']=frozenset(n for n in expected if str(n) in st['nodes'] and
+            health.read(n,st['nodes'][str(n)],300)[0]=='up')
+    return dict(st,_healthy=live)
+
+def watch_exits():
+    from concurrent.futures import ThreadPoolExecutor
+    def check(item):
+        n,row=item
+        try:return external_ip(n,None if row.get('imported') else row['ip'])
+        except Exception:return None
+    due={}
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        while True:
+            try:
+                st=settings()
+                now=time.monotonic()
+                nodes={n:st['nodes'][str(n)] for n in monitored(st) if str(n) in st['nodes']}
+                for n in set(due)-set(nodes):
+                    due.pop(n);health.forget(n)
+                batch=[]
+                for n,row in nodes.items():
+                    key=_identity(n,row)
+                    if n in due and due[n][0]==key and now<due[n][1]:continue
+                    if n and not (Path('/sys/class/net')/a(n)).exists():continue
+                    due[n]=(key,now+CHECK_SECONDS)
+                    batch.append((n,row))
+                if batch:
+                    results=list(pool.map(check,batch))
+                    with health.lock:
+                        current=settings()['nodes']
+                        for (n,row),result in zip(batch,results):
+                            if row==current.get(str(n)):health.record(n,row,result)
+            except Exception:pass
+            time.sleep(2)
+
+
+def external_ip(n,want=None):
+    # Check the very same veth -> guarded tunnel used by the clients.
+    ns=namespace()[1] if n else []
+    source=stub(n) if n else ifname(0)
+    if n:
+        path=json.loads(cmd(*ns,'ip','-j','-4','route','get','1.1.1.1','from',source))[0]
+        need(path.get('dev')==b(n),'Unexpected path')
+    for url in ('https://1.1.1.1/cdn-cgi/trace','https://api.ipify.org'):
+        raw=cmd(*ns,'curl','-q','--noproxy','*','--interface',source,'--connect-timeout','2',
+                '--user-agent','MyProxy-Health/1','--max-time','4','--max-filesize','4096','-4fsS',url,timeout=6,soft=True)
+        if not raw:continue
+        match=re.search(r'^ip=(\S+)',raw,re.M)
+        try:got=public_v4(match[1] if match else raw.strip())
+        except (DomainError,ValueError):continue
+        if want is None or got==want:return got
+    raise DomainError('Сервер не подтвердил выход в интернет.')
+
 
 def domain_settings(d):
     domain_check(isinstance(d,dict) and set(d)-{'ipPolicy','confirmed'}=={'enabled','default','unknown','lists','rules'} and
@@ -517,12 +712,22 @@ def route_node(st,target,client):
     if target=='client':n=client
     elif target=='direct':n=DIRECT
     elif target.startswith('country:'):n=st['active'].get(target[8:])
+    elif target_nodes(target):
+        ids=target_nodes(target)
+        if not all(str(i) in st['nodes'] for i in ids):return None
+        live=snapshot(st)['_healthy']
+        # Wait for the configured interval only on the current route.
+        # Never switch TO a backup whose last check failed.
+        previous=_applied.get(target,ids[0])
+        ready=live[target_delay(target)]
+        n=next((i for i in ids if i in ready and (i==previous or i in live['responding'])),None)
     else:n=None
     if n is not None:
         need(type(n) is int and (0<=n<=220 or n==DIRECT and target=='direct'),'Node ID')
     return n
 
 def domain_config(st,peers):
+    st=snapshot(st)
     d=separate_routes(domain_settings(st['domainRouting']))
     choices=assignments(st,peers)
     matches=domain_matchers(d)
@@ -1265,7 +1470,139 @@ def _start_xray(exe,raw,st):
     return False
 
 
+# Imported exits run as children of the route service. They never get a route
+# in the host's main default table. Only an authenticated local profile can
+# start a tunnel. A subscription cannot supply a command, listener or rule.
+_imports={}
+_trials=set()
+def imported_guard(n,address,mtu):
+    dev=ifname(n);inlet=a(n)
+    dest=str(ip.IPv4Address(address))
+    size=min(1336,max(536,int(mtu)-40))
+    forbidden=', '.join(map(str,NON_PUBLIC_V4))
+    return f"""add table inet mp_tunnel_{n}
+delete table inet mp_tunnel_{n}
+table inet mp_tunnel_{n} {{
+ chain input_guard {{
+  type filter hook input priority -24; policy accept;
+  iifname "{inlet}" drop
+  iifname "{dev}" ct state != {{ established, related }} drop
+ }}
+ chain output_guard {{
+  type filter hook output priority -24; policy accept;
+  ip saddr {src(n)} oifname != "{dev}" drop
+  oifname "{dev}" ip daddr {{ {forbidden} }} drop
+ }}
+ chain guard {{
+  type filter hook forward priority -22; policy accept;
+  iifname "{inlet}" oifname != "{dev}" counter drop
+  iifname "{inlet}" meta nfproto != ipv4 drop
+  iifname "{inlet}" ip saddr != {stub(n)} drop
+  iifname "{inlet}" ip daddr {{ {forbidden} }} drop
+  oifname "{inlet}" iifname != "{dev}" drop
+  oifname "{inlet}" ct state != {{ established, related }} drop
+  iifname "{dev}" oifname != "{inlet}" drop
+  oifname "{dev}" iifname != "{inlet}" drop
+  oifname "{dev}" tcp flags & (syn | rst) == syn tcp option maxseg size > {size} tcp option maxseg size set {size}
+  iifname "{dev}" tcp flags & (syn | rst) == syn tcp option maxseg size > {size} tcp option maxseg size set {size}
+ }}
+ chain translate {{
+  type nat hook postrouting priority 89; policy accept;
+  oifname "{dev}" ip saddr {{ {src(n)}, {stub(n)} }} snat ip to {dest}
+ }}
+}}
+"""
+def imported_xray(n,record,remote,wan):
+    profile=dict(record['config'],server=remote,tag='upstream',bind_interface=wan)
+    tun=dict(type='tun',tag='clients',interface_name=ifname(n),address=[src(n)+'/30'],
+             mtu=1376,stack='gvisor',auto_route=False)
+    return json.dumps(dict(log=dict(disabled=True),inbounds=[tun],outbounds=[profile],
+                      route=dict(final='upstream',rules=[dict(ip_version=6,action='reject',method='drop')])))
+def imported_awg(record,remote):
+    cfg=record['config']
+    endpoint=('['+remote+']' if ':' in remote else remote)+':'+str(record['port'])
+    def block(key,data):
+        return '['+key+']\n'+''.join(k+' = '+str(v)+'\n' for k,v in data.items())
+    return block('Interface',cfg['interface'])+'\n'+block('Peer',dict(cfg['peer'],Endpoint=endpoint))
+
+def stop_import(n):
+    item=_imports.pop(n,None)
+    if not item:return
+    proc=item[1]
+    if proc.poll() is None:
+        proc.terminate()
+        try:proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:proc.kill();proc.wait(timeout=3)
+
+def import_ready(n,node):
+    item=_imports.get(n)
+    return bool(item and item[0]==_identity(n,node) and item[1].poll() is None
+                and (Path('/sys/class/net')/ifname(n)).exists())
+
+def start_import(n,node):
+    import transfer,exit_profile
+    need(type(n) is int and 1<=n<=220 and not path(n).exists(),'Exit slot')
+    if import_ready(n,node):return
+    record,_=transfer.open_outbound(node)
+    cfg=record['config']
+    remote=exit_profile.resolve_outbound(str(ip.ip_address(node['ip'])))
+    family='-6' if ':' in remote else '-4'
+    wan,local=R.route(family,remote)
+    need(wan!='lo' and remote!=local and wan==R.route(family,'2606:4700:4700::1111' if family=='-6' else '1.1.1.1')[0],
+         'Unsafe upstream')
+    dev=ifname(n)
+    awg=record['kind']=='awg'
+    if awg:
+        args=[B/'amneziawg-go','-f',dev]
+        raw=imported_awg(record,remote)
+    else:
+        exe=domain_binary()
+        args=[exe,'run','-c','stdin']
+        raw=imported_xray(n,record,remote,wan)
+        cmd(exe,'check','-c','stdin',data=raw,masked=True,timeout=10)
+    stop_import(n)
+    need(not (Path('/sys/class/net')/dev).exists(),'Occupied tunnel')
+    # Firewall and unreachable policy must exist before the device is up.
+    nft(imported_guard(n,cfg['address'] if awg else src(n),cfg.get('mtu',1376)))
+    host_policy(n)
+    proc=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    _imports[n]=(_identity(n,node),proc)
+    try:
+        if not awg:proc.stdin.write(raw.encode())
+        proc.stdin.close()
+        for _ in range(60):
+            need(proc.poll() is None,'Tunnel stopped')
+            if (Path('/sys/class/net')/dev).exists() and (not awg or
+                    cmd(B/'musl',B/'awg','show',dev,'public-key',soft=True) is not None):break
+            time.sleep(.05)
+        else:raise RuntimeError('Tunnel unavailable')
+        if awg:
+            cmd(B/'musl',B/'awg','setconf',dev,'/dev/stdin',data=raw,masked=True,timeout=6)
+            cmd('ip','-4','addr','replace',src(n)+'/32','dev',dev)
+            cmd('ip','link','set','dev',dev,'mtu',cfg['mtu'],'up')
+        cmd('sysctl','-qw','net.ipv4.conf.'+dev+'.rp_filter=2')
+        cmd('ip','-4','route','replace','default','dev',dev,'src',src(n),'table',49000+n)
+        need(proc.poll() is None,'Tunnel stopped')
+    except BaseException:
+        stop_import(n)
+        raise
+
+def sync_imports(st):
+    for n in list(_imports):
+        if n not in _trials and not st['nodes'].get(str(n),{}).get('imported'):stop_import(n)
+    for k,node in st['nodes'].items():
+        if node.get('imported'):
+            try:start_import(int(k),node)
+            except Exception:
+                # No direct recovery path. Keep unrelated exits independent.
+                stop_import(int(k))
+                health.record(int(k),node,None)
+
+
 def apply(st,force=False):
+    check_targets(st)
+    sync_imports(st)
+    st=snapshot(st)
     pid,ns,paths,port=namespace()
     if '0' not in st['nodes']: nft(host_block(paths,port))
     guard_legacy(st,paths,port)
@@ -1273,7 +1610,7 @@ def apply(st,force=False):
     if not domain_enabled(st):
         data=classifier(assignments(st,peers))
         nft(data,ns,check=True)
-    for n in set(st['active'].values())-{0}:
+    for n in (set(st['active'].values())|monitored(st))-{0}:
         if cmd(*ns,'ip','link','show','dev',b(n),soft=True) is None or force:
             attach(n,pid,ns)
     if domain_enabled(st):
@@ -1286,6 +1623,9 @@ def apply(st,force=False):
             domain_policy(ns,True)
         nft(data,ns)
     sync_xray(st,peers)
+    chosen={t:route_node(st,t,None) for t in fixed_targets(st)} if domain_enabled(st) else {}
+    _applied.clear()
+    _applied.update(chosen)
     return peers
 def tunnel_probe(n,want):
     ns=[] if n==0 else namespace()[1]

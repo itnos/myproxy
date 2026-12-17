@@ -121,3 +121,431 @@ def activate(n,action):
             R.cmd('ping','-4','-I',R.IF,'-c','1','-W','2',c['other'],soft=True)
     else:raise ValueError('action')
 if __name__=='__main__':activate(int(sys.argv[2]),sys.argv[1])
+
+
+# Imported profiles are data. Never install a supplied wg-quick file, full Xray
+# configuration, DNS settings, shell hooks or routes on the ingress machine.
+import time,uuid,zlib
+from urllib.parse import parse_qsl,unquote,urljoin,urlsplit
+
+_MAX_SOURCE=4_000_000
+_MAX_PROFILES=256
+_IMPORT_ERROR='Не найден совместимый выход. Проверьте конфиг AmneziaWG или Xray.'
+_URL_ERROR='Нужна прямая ссылка на HTTPS-подписку на публичном сервере с портом 443.'
+
+def _check(condition):
+    if not condition:raise ValueError()
+
+def _string(value,limit=256):
+    _check(isinstance(value,str) and 0<len(value)<=limit and value.isprintable())
+    return value
+
+def _num(value,low=1,high=65535):
+    _check(type(value) is int or isinstance(value,str) and re.fullmatch('[0-9]{1,10}',value))
+    _check(low<=int(value)<=high)
+    return int(value)
+
+def _decode(value):
+    raw=value.encode('ascii')
+    return base64.b64decode(raw+b'='*(-len(raw)%4),altchars=b'-_',validate=True)
+
+def _public(addr):
+    if not addr.is_global or addr.is_reserved or addr.is_multicast:return False
+    if addr.version==4:
+        return not (addr in ip.ip_network('192.0.0.0/24') or addr in ip.ip_network('192.88.99.0/24'))
+    return addr in ip.ip_network('2000::/3') and addr.sixtofour is None and addr.teredo is None
+
+def _host(value,*,public=True):
+    host=_string(value,253).lower()
+    _check('%' not in host and host.isascii())
+    try:addr=ip.ip_address(host)
+    except ValueError:
+        parts=host.split('.')
+        _check(len(parts)>1 and all(re.fullmatch('[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',s) for s in parts))
+        _check(not parts[-1].isdigit() and not host.endswith(('.local','.localhost','.localdomain','.internal')))
+        try:socket.inet_aton(host)
+        except OSError:return host
+        raise ValueError()
+    _check(not public or _public(addr))
+    return str(addr)
+
+def _local_ips():
+    own=set()
+    if os.environ.get('MP_IP'):own.add(ip.ip_address(os.environ['MP_IP']))
+    if sys.platform.startswith('linux'):
+        own.update(ip.ip_address(a['local']) for dev in json.loads(R.cmd('ip','-j','addr',timeout=4))
+                   for a in dev.get('addr_info',[]) if a.get('local'))
+    return own
+
+def resolve_outbound(host):
+    """Use only the returned numeric address to dial. Reject mixed DNS replies."""
+    try:
+        host=_host(host)
+        own=_local_ips()
+        answers=socket.getaddrinfo(host,None,socket.AF_UNSPEC,socket.SOCK_STREAM)
+        addresses=[ip.ip_address(a[4][0]) for a in answers]
+        _check(addresses and all(_public(a) and a not in own for a in addresses))
+        return str(min(addresses,key=lambda a:a.version))
+    except Exception:
+        raise ValueError('Адрес выхода должен указывать на другой публичный сервер.') from None
+
+def subscription_url(url):
+    try:
+        _check(_string(url,4096).isascii() and url.startswith('https://') and not re.search(r'[\\# ]',url))
+        part=urlsplit(url)
+        _check(part.username is None and part.port in (None,443) and _host(part.hostname))
+        _check(not re.fullmatch('/xray/[a-f0-9]{64}/sub',part.path))
+        return url
+    except Exception:raise ValueError(_URL_ERROR) from None
+
+def subscription_text(url):
+    """Pinned HTTPS with the original TLS hostname and no proxy, cookies or redirects to LAN."""
+    import http.client
+    deadline=time.monotonic()+20
+    try:
+        for _ in range(4):
+            part=urlsplit(subscription_url(url))
+            address=resolve_outbound(part.hostname)
+            def pinned(unused,timeout,source_address=None):
+                sock=socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET,socket.SOCK_STREAM)
+                try:
+                    sock.settimeout(timeout)
+                    sock.connect((address,443))
+                    return sock
+                except Exception:
+                    sock.close()
+                    raise
+            remaining=deadline-time.monotonic()
+            _check(remaining>0)
+            conn=http.client.HTTPSConnection(part.hostname,443,timeout=min(8,remaining))
+            conn._create_connection=pinned
+            try:
+                path=part.path or '/'
+                if part.query:path+='?'+part.query
+                conn.request('GET',path,headers={'User-Agent':'Happ/3.0','Accept-Encoding':'identity'})
+                with conn.getresponse() as response:
+                    if response.status in (301,302,303,307,308):
+                        url=urljoin(url,_string(response.getheader('Location'),4096))
+                        continue
+                    _check(response.status==200 and response.getheader('Content-Encoding','identity')=='identity')
+                    _check(response.length is None or response.length<=_MAX_SOURCE)
+                    raw=bytearray()
+                    while time.monotonic()<deadline:
+                        chunk=response.read1(65536)
+                        if not chunk:
+                            _check(raw and response.length in (None,0))
+                            return raw.decode('utf-8-sig')
+                        raw.extend(chunk)
+                        _check(len(raw)<=_MAX_SOURCE)
+                    raise TimeoutError()
+            finally:conn.close()
+        raise ValueError()
+    except Exception:
+        raise ValueError('Не удалось получить HTTPS-подписку. Проверьте ссылку и доступ с сервера.') from None
+
+def _record(label,kind,host,number,config):
+    label=_string(label or host,512).strip()[:96].rstrip() or host[:96]
+    # Exclude credentials, link order and transient DNS results from identity.
+    stable=[config.get('type',kind),host,number,label]
+    uid=hashlib.sha256(json.dumps(stable,separators=(',',':')).encode()).hexdigest()[:32]
+    return dict(label=label,kind=kind,host=host,port=number,config=config,uid=uid)
+
+def _key(value):
+    raw=base64.b64decode(value,validate=True)
+    _check(len(raw)==32 and any(raw) and base64.b64encode(raw).decode()==value)
+
+def _range(value,low,high):
+    parts=value.split('-')
+    _check(1<=len(parts)<=2)
+    _check(_num(parts[0],low,high)<=_num(parts[-1],low,high))
+
+def _signature(value):
+    # Limit CPS packet lengths even when an untrusted input is restored.
+    length=0
+    remaining=value
+    while remaining:
+        tag=re.match(r'<(b 0x(?:[0-9A-Fa-f]{2})+|t|r[cd]? [0-9]{1,4})>',remaining)
+        _check(tag)
+        item=tag.group(1)
+        if item=='t':length+=4
+        elif item.startswith('b '):length+=(len(item)-4)//2
+        else:length+=_num(item.split()[1],1,1000)
+        remaining=remaining[tag.end():]
+    _check(0<length<=1450)
+
+def _awg(label,host,number,data):
+    address=ip.IPv4Address(data['address'])
+    _check(not (address.is_loopback or address.is_link_local or address.is_multicast or address.is_reserved or
+                address.is_unspecified or address in ip.ip_network('0.0.0.0/8')))
+    mtu=_num(data['mtu'],576,9000)
+    interface,peer=data['interface'],data['peer']
+    _check('PrivateKey' in interface and 'PublicKey' in peer and peer['AllowedIPs']=='0.0.0.0/0')
+    _check(set(peer)<={'PublicKey','PresharedKey','AllowedIPs','PersistentKeepalive'})
+    for k,v in peer.items():
+        if k=='PersistentKeepalive':_range(v,0,65535)
+        elif k!='AllowedIPs':_key(v)
+    for k,v in interface.items():
+        _string(v,4096)
+        if k in ('PrivateKey','HeaderProtectionKey'):_key(v)
+        elif k in ('RandomTrailers','DisableCookies'):_check(v in ('on','off'))
+        elif k=='Jc':_num(v,0,128)
+        elif k in ('Jmin','Jmax','S1','S2','S3','S4'):_num(v,0,1500)
+        elif k in ('H1','H2','H3','H4'):_range(v,0,4294967295)
+        elif k in ('I1','I2','I3','I4','I5'):_signature(v)
+        elif k=='ContentPaddingAddition':_range(v,0,1500)
+        elif k in ('RekeyAfterTime','RekeyTimeout','RejectAfterTime','KeepaliveTimeout','MaxHandshakeAttempts'):
+            _range(v,1,65535)
+        else:raise ValueError()
+    _check(int(interface.get('Jmin',0))<=int(interface.get('Jmax',1500)))
+    return _record(label,'awg',host,number,dict(address=str(address),mtu=mtu,interface=interface,peer=peer))
+
+def _awg_text(conf,label=''):
+    _check(len(conf)<=65536)
+    sections={}
+    section=None
+    for raw in conf.splitlines():
+        line=raw.partition('#')[0].strip()
+        if not line or line.startswith(';'):continue
+        if line in ('[Interface]','[Peer]'):
+            _check(line not in sections)
+            section=sections[line]={}
+            continue
+        key,sep,value=line.partition('=')
+        key=key.strip()
+        _check(section is not None and sep and key not in section)
+        section[key]=_string(value.strip(),4096)
+    interface,peer=sections['[Interface]'],sections['[Peer]']
+    endpoint=re.fullmatch(r'(\[[a-fA-F0-9:]+\]|[A-Za-z0-9.-]+):([0-9]{1,5})',peer.pop('Endpoint'))
+    host=_host(endpoint[1].strip('[]'))
+    addresses=[ip.ip_interface(s.strip()).ip for s in interface.pop('Address').split(',')]
+    addr,=[str(a) for a in addresses if a.version==4]
+    # Import only full IPv4 tunnels. Never broaden a provider's narrower ACL.
+    allowed=[ip.ip_network(s.strip()) for s in peer['AllowedIPs'].split(',')]
+    _check(list(ip.collapse_addresses([net for net in allowed if net.version==4]))==[ip.ip_network('0.0.0.0/0')])
+    peer['AllowedIPs']='0.0.0.0/0'
+    peer.setdefault('PersistentKeepalive','25')
+    interface.pop('DNS',None)
+    interface.pop('ListenPort',None)
+    for k in ('RandomTrailers','DisableCookies'):
+        if k in interface:
+            v=interface[k].lower()
+            interface[k]={'true':'on','1':'on','false':'off','0':'off'}.get(v,v)
+    mtu=interface.pop('MTU',1376)
+    return _awg(label,host,_num(endpoint[2]),dict(address=addr,mtu=mtu,interface=interface,peer=peer))
+
+def _amnezia(link):
+    blob=_decode(link[6:])
+    _check(4<len(blob)<=262144)
+    if not blob.startswith(b'{'):
+        length=int.from_bytes(blob[:4],'big')
+        _check(0<length<=262144)
+        decoder=zlib.decompressobj()
+        blob=decoder.decompress(blob[4:],length+1)
+        _check(decoder.eof and not decoder.unused_data and len(blob)==length)
+    data=json.loads(blob)
+    _check(len(data['containers'])<=16)
+    for item in data['containers']:
+        for proto in ('awg','wireguard','wg'):
+            if proto not in item:continue
+            last=item[proto]['last_config']
+            if isinstance(last,str):last=json.loads(last)
+            yield _awg_text(last['config'],data.get('description',''))
+
+_XRAY=('vless','vmess','trojan','shadowsocks')
+_SS_METHODS=('2022-blake3-aes-128-gcm','2022-blake3-aes-256-gcm','2022-blake3-chacha20-poly1305',
+             'aes-128-gcm','aes-192-gcm','aes-256-gcm','chacha20-ietf-poly1305','xchacha20-ietf-poly1305')
+
+def _xray(label,host,number,proto,user,options):
+    # Both external formats and restored records go through this constructor.
+    host,number=_host(host),_num(number)
+    _check(proto in _XRAY)
+    config=dict(type=proto,server=host,server_port=number)
+    security=options.get('security') or 'none'
+    network=options.get('type') or 'tcp'
+    _check(network in ('tcp','raw','ws','grpc','httpupgrade'))
+    _check(security in ('none','tls','reality'))
+    for key in ('allowInsecure','insecure','skip-cert-verify'):
+        _check(options.get(key) in (None,'',False,'0','false'))
+    _check(options.get('headerType') in (None,'','none'))
+    if proto in ('vless','trojan'):_check(security!='none')
+    if proto in ('vless','vmess'):
+        uid=uuid.UUID(_string(user,36))
+        _check(uid.int)
+        config['uuid']=str(uid)
+        if proto=='vless':
+            _check(options.get('encryption') in (None,'','none'))
+            if options.get('flow'):
+                _check(options['flow']=='xtls-rprx-vision' and network in ('raw','tcp'))
+                config['flow']=options['flow']
+        else:
+            cipher=options.get('scy') or 'auto'
+            _check(cipher in ('auto','aes-128-gcm','chacha20-poly1305'))
+            config.update(security=cipher,alter_id=_num(options.get('aid') or 0,0))
+    else:
+        config['password']=_string(user,1024)
+        if proto=='shadowsocks':
+            method=options['method']
+            _check(method in _SS_METHODS and not options.get('plugin') and network in ('raw','tcp') and security=='none')
+            if method.startswith('2022-'):
+                size=16 if 'aes-128' in method else 32
+                _check(all(len(base64.b64decode(part,validate=True))==size for part in user.split(':')))
+            config['method']=method
+    if security!='none':
+        name=_host(options.get('sni') or options.get('host') or host,public=False)
+        tls=dict(enabled=True,server_name=name)
+        fp=options.get('fp') or ('chrome' if security=='reality' else '')
+        if fp:
+            _check(fp in ('chrome','firefox','edge','safari','ios','android','qq','360','random','randomized'))
+            tls['utls']=dict(enabled=True,fingerprint=fp)
+        if options.get('alpn'):
+            alpn=options['alpn']
+            if isinstance(alpn,str):alpn=alpn.split(',')
+            _check(isinstance(alpn,list) and 1<=len(alpn)<=8 and all(a in ('h2','http/1.1','h3') for a in alpn))
+            tls['alpn']=alpn
+        if security=='reality':
+            key=options['pbk']
+            _check(re.fullmatch('[A-Za-z0-9_-]{43}',key) and any(_decode(key)))
+            sid=options.get('sid') or ''
+            _check(re.fullmatch('(?:[a-fA-F0-9]{2}){0,8}',sid))
+            tls['reality']=dict(enabled=True,public_key=key,short_id=sid)
+        config['tls']=tls
+    if network in ('ws','httpupgrade'):
+        path=_string(options.get('path') or '/',2048)
+        _check(path.startswith('/') and not path.startswith('//') and ' ' not in path and '\\' not in path)
+        transport=dict(type=network,path=path)
+        authority=_host(options.get('host') or options.get('sni') or host,public=False)
+        if network=='ws':transport['headers']={'Host':authority}
+        else:transport['host']=authority
+        config['transport']=transport
+    if network=='grpc':
+        _check(options.get('mode') in (None,'','gun') and not options.get('multiMode'))
+        service=options.get('serviceName') or ''
+        _check(re.fullmatch(r'[a-zA-Z0-9/_+.-]{0,256}',service))
+        config['transport']=dict(type='grpc',service_name=service)
+    return _record(label,'xray',host,number,config)
+
+def _xray_uri(link):
+    _check(len(link)<=32768 and not re.search(r'[\x00-\x1f\x7f]',link))
+    if link.startswith('vmess://') and '@' not in link:
+        vm=json.loads(_decode(link[8:].partition('#')[0]))
+        opts=dict(vm,type=vm.get('net'),security=vm.get('tls'),headerType=vm.get('type'),
+                  serviceName=vm.get('path'))
+        return _xray(vm.get('ps'),vm['add'],vm['port'],'vmess',vm['id'],opts)
+    if link.startswith('ss://') and '@' not in link:
+        body,_,label=link[5:].partition('#')
+        link='ss://'+_decode(body).decode()+'#'+label
+    part=urlsplit(link)
+    _check(part.path in ('','/'))
+    pairs=parse_qsl(part.query,keep_blank_values=True,max_num_fields=64)
+    opts=dict(pairs)
+    _check(len(opts)==len(pairs))
+    proto=part.scheme
+    user=unquote(part.netloc.rsplit('@',1)[0],errors='strict')
+    _check(part.username is not None)
+    if proto=='ss':
+        if ':' not in user:user=_decode(user).decode()
+        method,user=user.split(':',1)
+        opts['method']=method
+        proto='shadowsocks'
+    if proto=='trojan':opts.setdefault('security','tls')
+    if proto=='vmess':opts['scy']=opts.get('encryption','auto')
+    return _xray(unquote(part.fragment,errors='strict'),part.hostname,part.port,proto,user,opts)
+
+def _xray_json(item,label):
+    proto=item.get('protocol')
+    if proto not in _XRAY or item.get('tag') in ('mp-receiver','mp-loop','mp-deny','proxygpt','proxygpt-loop'):return
+    settings=item['settings']
+    stream=item.get('streamSettings',{})
+    _check(not item.get('proxySettings') and not stream.get('sockopt',{}).get('dialerProxy'))
+    security=stream.get('security','none')
+    tls=stream.get(security+'Settings',{})
+    _check(not any(tls.get(k) for k in ('allowInsecure','insecure','certificates','pinnedPeerCertificateChainSha256',
+                                        'pinnedPeerCertificatePublicKeySha256','pinnedPeerCertSha256','verifyPeerCertByName')))
+    network=stream.get('network','tcp')
+    transport=stream.get(network+'Settings',{})
+    options=dict(type=network,security=security,fp=tls.get('fingerprint'),sni=tls.get('serverName'),
+                 alpn=tls.get('alpn'),pbk=tls.get('publicKey') or tls.get('password'),sid=tls.get('shortId'),
+                 host=transport.get('host') or transport.get('headers',{}).get('Host'),
+                 path=transport.get('path'),serviceName=transport.get('serviceName'),
+                 multiMode=transport.get('multiMode'),headerType=transport.get('header',{}).get('type'))
+    for server in settings.get('vnext') or settings.get('servers') or [settings]:
+        for user in server.get('users') or [server]:
+            if proto in ('vless','vmess'):
+                key=user['id']
+                opts=dict(options,flow=user.get('flow'),encryption=user.get('encryption'),
+                          aid=user.get('alterId'),scy=user.get('security'))
+            else:
+                key=user['password']
+                opts=dict(options,method=user.get('method'),plugin=user.get('plugin'))
+            yield _xray(label or item.get('tag'),server['address'],server['port'],proto,key,opts)
+
+def _restore_xray(label,host,number,config):
+    tls=config.get('tls',{})
+    reality=tls.get('reality',{})
+    transport=config.get('transport',{})
+    opts=dict(type=transport.get('type'),path=transport.get('path'),serviceName=transport.get('service_name'),
+              host=transport.get('host') or transport.get('headers',{}).get('Host'),
+              security='reality' if reality else 'tls' if tls else 'none',sni=tls.get('server_name'),
+              fp=tls.get('utls',{}).get('fingerprint'),alpn=tls.get('alpn'),
+              pbk=reality.get('public_key'),sid=reality.get('short_id'),scy=config.get('security'),
+              aid=config.get('alter_id'),flow=config.get('flow'),method=config.get('method'))
+    return _xray(label,host,number,config['type'],config.get('uuid') or config.get('password'),opts)
+
+def validate_outbound(record):
+    try:
+        label,host,number,config=record['label'],_host(record['host']),_num(record['port']),record['config']
+        if record['kind']=='awg':clean=_awg(label,host,number,config)
+        else:clean=_restore_xray(label,host,number,config)
+        _check(json.dumps(clean,sort_keys=True,allow_nan=False)==json.dumps(record,sort_keys=True,allow_nan=False))
+        return clean
+    except Exception:raise ValueError(_IMPORT_ERROR) from None
+
+def _parse_records(text):
+    text=text.strip().lstrip('\ufeff').strip()
+    if not text.startswith(('[','{','#',';')) and '://' not in text:
+        text=_decode(''.join(text.split())).decode('utf-8-sig').strip()
+    if text.startswith('[Interface]') or re.search(r'(?m)^\s*\[Interface\]\s*$',text):
+        yield _awg_text(text)
+        return
+    if text.startswith(('[','{')):
+        data=json.loads(text)
+        rows=data if isinstance(data,list) else [data]
+        _check(len(rows)<=_MAX_PROFILES)
+        for row in rows:
+            if isinstance(row,str):
+                try:yield _xray_uri(row)
+                except (ValueError,KeyError,TypeError,AttributeError):continue
+                continue
+            if not isinstance(row,dict):continue
+            items=row.get('outbounds',[row])
+            if not isinstance(items,list):continue
+            _check(len(items)<=1024)
+            for item in items:
+                label=row.get('remarks')
+                if len(items)>1 and label and isinstance(item,dict) and item.get('tag'):
+                    label=f"{label} · {item['tag']}"
+                try:yield from _xray_json(item,label)
+                except (ValueError,KeyError,TypeError,AttributeError):continue
+        return
+    _check(text.count('\n')<4096 and text.count('vpn://')<=_MAX_PROFILES)
+    for line in text.splitlines():
+        link=line.strip()
+        if not link or link.startswith(('#',';')):continue
+        try:
+            if link.startswith('vpn://'):yield from _amnezia(link)
+            else:yield _xray_uri(link)
+        except (ValueError,KeyError,TypeError,AttributeError,zlib.error):continue
+
+def parse_outbounds(text):
+    """Extract compatible, independent exits. Never resolve/fetch a URL from the contents."""
+    try:
+        _check(isinstance(text,str) and 0<len(text.encode())<=_MAX_SOURCE)
+        result={}
+        for count,record in enumerate(_parse_records(text),1):
+            _check(count<=1024)
+            entry=validate_outbound(record)
+            old=result.setdefault(entry['uid'],entry)
+            _check(old==entry and len(result)<=_MAX_PROFILES)
+        _check(result)
+        return list(result.values())
+    except Exception:raise ValueError(_IMPORT_ERROR) from None

@@ -15,7 +15,7 @@ assert not cmd('ip','route','show','default')
 N.B=Path('/usr/local/bin')
 children=[]
 def child():
-    p=subprocess.Popen(['unshare','-n','sleep','240'])
+    p=subprocess.Popen(['unshare','-n','sleep','520'])
     children.append(p)
     for _ in range(60):
         if os.readlink('/proc/'+str(p.pid)+'/ns/net')!=os.readlink('/proc/self/ns/net'):break
@@ -36,6 +36,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         result=(sys.argv[1]+' '+self.client_address[0]).encode()
+        if self.headers.get('User-Agent')=='MyProxy-Health/1':
+            result=('ip=8.8.4.'+str(['entry','CZ','IL','DE'].index(sys.argv[1]))).encode()
         self.send_header('Content-Length',str(len(result)))
         self.end_headers()
         self.wfile.write(result)
@@ -106,8 +108,9 @@ try:
     quic_log=Path(tmp.name)/'quic'
     N.ROOT=Path(tmp.name)
     crt=tmp.name+'/test.crt';key=tmp.name+'/test.key'
-    cmd('openssl','req','-x509','-newkey','rsa:2048','-nodes','-subj','/CN=example.com','-keyout',key,'-out',crt,'-days','1')
+    cmd('openssl','req','-x509','-newkey','rsa:2048','-nodes','-subj','/CN=example.com','-addext','subjectAltName=IP:1.1.1.1','-keyout',key,'-out',crt,'-days','1')
     cmd('ip','link','set','lo','up')
+    os.environ['CURL_CA_BUNDLE']=crt
     ns=child();cs=child()
     for prefix in ([],ns):
         cmd(*prefix,'sysctl','-qw','net.ipv4.ip_forward=1')
@@ -115,7 +118,7 @@ try:
     link(ns,cs,'awg0','client','10.8.1.254/24','10.8.1.1/24')
     cmd(*cs,'ip','route','add','default','via','10.8.1.254')
     for n in range(2,5):cmd(*cs,'ip','addr','add','10.8.1.'+str(n)+'/32','dev','client')
-    for n,label in enumerate(('CZ','IL'),1):
+    for n,label in enumerate(('CZ','IL','DE'),1):
         ex=child()
         link([],ex,N.ifname(n),'egress',N.src(n)+'/30',N.other(n)+'/30')
         cmd('ip','route','add','default','dev',N.ifname(n),'table',49000+n)
@@ -140,6 +143,48 @@ try:
            rules=[rule('service','client'),rule('service','country:IL','1'*24),rule('home','direct'),rule('lost','country:DE')])
     st=dict(rules=dict(CZ='CZ',IL='IL'),nodes={'1':{},'2':{}},default=None,active=dict(CZ=1,IL=2),domainRouting=d,paused=['4'*24])
     cz='CZ 10.221.1.1';il='IL 10.221.2.1';entry='entry 9.9.9.1'
+    # Third exit stays in reserve. The default and shared rule both allow
+    # direct access, so an incorrect fall-through is immediately visible.
+    planned=dict(st,nodes={'1':{},'2':{},'3':{}},domainRouting=dict(d,default='direct',unknown='direct',
+        rules=[rule('service','direct'),rule('service','chain:2,3,1','1'*24),rule('home','node:3')]))
+    de='DE 10.221.3.1'
+    clock=[0]
+    N.health=N.ExitHealth(lambda:clock[0])
+    samples={}
+    def poll(n,success):
+        try:observed=N.external_ip(n)
+        except N.DomainError:observed=None
+        assert bool(observed)==success,(n,observed)
+        samples[n]=observed
+        N.health.record(n,planned['nodes'][str(n)],observed)
+    def flag(n,up):
+        cmd('ip','link','set',N.ifname(n),'up' if up else 'down')
+        if up:cmd('ip','route','replace','default','dev',N.ifname(n),'table',49000+n)
+        poll(n,up)
+        # Advance the policy clock only, reusing the actual HTTPS result.
+        for _ in range((N.RETURN_SECONDS if up else 60)//N.CHECK_SECONDS):
+            clock[0]+=N.CHECK_SECONDS
+            for slot,result in samples.items():N.health.record(slot,planned['nodes'][str(slot)],result)
+        N.apply(planned)
+    N.apply(planned)
+    test(1,'example.com',None)
+    for n in (1,2,3):poll(n,True)
+    N.apply(planned)
+    test(1,'example.com',il,True)
+    test(1,'local.example',de)
+    test(2,'example.com',entry,True)
+    test(4,'example.com',None)
+    flag(2,False);test(1,'example.com',de,True)
+    flag(3,False);test(1,'example.com',cz,True)
+    test(1,'local.example',None)
+    flag(1,False);test(1,'example.com',None,True)
+    test(1,'unlisted.example',entry)
+    flag(3,True);test(1,'example.com',de)
+    flag(2,True);test(1,'example.com',il)
+    flag(1,True);test(1,'example.com',il)
+    assert st['active']=={'CZ':1,'IL':2}
+    print('PASS priority IL > DE (standby) > CZ > blocked > DE > IL with live HTTPS probes')
+
     N.apply(st)
     proc=N._domain_proc
     N.apply(st,force=True)

@@ -56,7 +56,7 @@ def check_slot(st,n):
     with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
         try:sock.bind(('0.0.0.0',53200+n))
         except OSError:raise PairError('Входной порт занят.')
-def candidates(st):
+def candidates(st,*,trial=False):
     routes=[ip.ip_network(d['dst'],strict=False) for d in json.loads(cmd('ip','-j','-4','route')) if d.get('dst','default')!='default']
     result=[]
     for n in range(1,221):
@@ -66,7 +66,7 @@ def candidates(st):
             try:s.bind(('0.0.0.0',53200+n))
             except OSError:continue
         result.append(n)
-    check(result and len(st['nodes'])<32,'Нет свободного порта или подсети.')
+    check(result and (trial or len(st['nodes'])<32),'Нет свободного порта или подсети.')
     return result
 def invite(q,st,c):
     check(not pending(),'Есть открытое приглашение. Завершите подключение или отмените его.')

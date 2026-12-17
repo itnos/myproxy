@@ -25,6 +25,26 @@
   const active=code=>db.nodes[db.active[code]]
   const tags=c=>Object.keys(db.rules).filter(p=>db.rules[p]===c).map(p=>p+'-')
   const target=c=>c&&active(c)?country(c)+' · '+active(c).name:'Блокировка'
+  const importKind=k=>k==='xray'?'Xray':'AmneziaWG'
+  const transport=s=>s.imported?importKind(s.imported):s.transport==='reverse4'?'обратный IPv4':'IPv6'
+  const exitIp=s=>s?.exitIp||(!s?.imported&&s?.ip)||''
+  const serverIds=t=>/^(node|chain):/.test(t)?t.split(':')[1].split('@')[0].split(','):[]
+  const failureWait=t=>t?.split('@')[1]||'60'
+  const orderedTarget=(ids,seconds)=>ids.length<2?(ids.length?'node:'+ids[0]:''):
+    'chain:'+ids.join(',')+(seconds==='60'?'':'@'+seconds)
+  const waitLabel=t=>t?.startsWith('chain:')?' · резерв через '+(Number(failureWait(t))/60)+' мин':''
+  const healthLabel={up:'Доступен',down:'Недоступен',pending:'Проверяется',checking:'Ждём ответа',recovering:'Связь восстанавливается'}
+  const healthHelp={
+    checking:'Сервер перестал отвечать. Переключение зависит от времени ожидания в правиле.',
+    recovering:'Ответы снова приходят. Для возврата на этот сервер нужны 2 минуты устойчивой связи.'
+  }
+  const namedServer=id=>db.nodes[id]?.name||'Нет сервера'
+  const viaServer=t=>serverIds(t).map(namedServer).join(' → ')
+  const assignments=id=>{
+    const d=db.domainRouting
+    if(!d)return []
+    return [d.default,d.confirmed,d.unknown,...d.rules.map(r=>r.target)].filter(t=>serverIds(t).includes(String(id)))
+  }
   const prefix=s=>upper(s.trim()).replace(/-$/,'')
   const txt=(text,css='mp-info')=>make('div',css,text)
   const bt=(text,fn,cls='mp-action')=>{
@@ -89,8 +109,8 @@
     const node=active(c), route=node && db.sync
     say('match',!s?'Введите имя':p?upper(p[1])+'- → '+(node?.name||'нет правила'):!node?'Нет маршрута':'По умолчанию → '+node.name)
     say('country',!db.sync?'Нет данных':node?country(c):'Блокировка')
-    say('address-out',!db.sync?'Проверьте Amnezia':node?node.ip:'Прямой выход закрыт')
-    say('hop',route?(node.transport==='reverse4'?'IPv4':'IPv6'):'Стоп')
+    say('address-out',!db.sync?'Проверьте Amnezia':node?exitIp(node)||'IP выхода не проверен':'Прямой выход закрыт')
+    say('hop',route?(node.imported?importKind(node.imported):node.transport==='reverse4'?'IPv4':'IPv6'):'Стоп')
     el('route').classList.toggle('mp-stop',!route)
     el('end-ico').setAttribute('href',route?'#mpl-globe':'#mpl-lock')
     for(const btn of el('quick').querySelectorAll('button'))press(btn,s===btn.dataset.name)
@@ -152,6 +172,42 @@
     body.replaceChildren(rows)
   }
   const sampleName='Alex'
+  let usagePeriod='today'
+  function serverMeters(servers){
+    const meters=[]
+    if(Object.values(db.nodes).some(s=>s.usage)){
+      const periods=make('div','mp-periods')
+      periods.setAttribute('role','group')
+      periods.setAttribute('aria-label','Период статистики по серверам')
+      for(const [key,name] of [['today','Сегодня'],['month','Этот месяц'],['total','Всё время']]){
+        const button=bt(name,()=>{
+          usagePeriod=key
+          for(const b of periods.children)press(b,b===button)
+          for(const refresh of meters)refresh()
+        })
+        press(button,key===usagePeriod)
+        periods.append(button)
+      }
+      servers.append(periods)
+    }
+    return (line,usage)=>{
+      if(!usage)return
+      const data=make('div','mp-server-meter')
+      if(usage.since)data.title='Начало учёта · '+new Date(usage.since*1000).toLocaleString('ru-RU')
+      const redraw=()=>{
+        const {rx,tx}=usage[usagePeriod]||{}
+        data.replaceChildren()
+        for(const [label,val] of [['↓ Принято',rx],['↑ Отправлено',tx],['Всего',rx+tx]]){
+          const figure=make('span')
+          figure.append(make('small','',label),make('b','',traffic(val)))
+          data.append(figure)
+        }
+      }
+      meters.push(redraw)
+      redraw()
+      line.append(data)
+    }
+  }
   function render(msg,keepPosition=false){
     el('back').onclick=null
     el('admin').hidden=false;el('flow').hidden=true;fields.replaceChildren()
@@ -186,6 +242,7 @@
       d.append(info,bt('Изменить',()=>editRule(p),'mp-edit'));rules.append(d)
     }
     const servers=el('servers');servers.replaceChildren()
+    const appendUsage=serverMeters(servers)
     if(db.pending){
       const p=db.pending
       servers.append(row(txt(p.name+' · ожидает код до '+clock(p.until)),bt('Отозвать код',()=>revoke(p),'mp-danger')))
@@ -193,26 +250,38 @@
     for(const [key,s] of Object.entries(db.nodes)){
       const n=Number(key), on=db.active[s.code]===n
       const detail=make('div','mp-details')
-      detail.append(make('strong','',s.name+' · '+country(s.code)),make('small','mp-mono',s.ip+' · '+(s.transport==='reverse4'?'обратный IPv4':'IPv6')))
+      detail.append(make('strong','',s.name+' · '+country(s.code)),
+        make('small','mp-mono',transport(s)+(s.subscription?' · подписка':'')+' · '+(s.imported?'Выход '+(exitIp(s)||'не проверен'):s.ip)))
       const line=make('div','mp-srow')
-      const status=s.age===null?'Нет связи':s.age<210?'Связь '+s.age+' с назад':'Давно нет связи'
-      line.append(row(detail,txt(status,s.age!==null&&s.age<210?'mp-ready mp-mini':'mp-block mp-mini')))
+      const status=healthLabel[s.health]||
+        (s.imported?'Выход не проверен':s.age===null?'Нет связи':s.age<210?'Связь '+s.age+' с назад':'Давно нет связи')
+      const ready=s.health?s.health==='up':!s.imported&&s.age!==null&&s.age<210
+      const badge=txt(status,(ready?'mp-ready ':healthHelp[s.health]?'mp-waiting ':s.health==='pending'?'':'mp-block ')+'mp-mini')
+      if(healthHelp[s.health])badge.title=healthHelp[s.health]
+      line.append(row(detail,badge))
       if(s.externalPort)line.append(txt('UDP на входе '+(53200+n)+' · на выходе '+s.externalPort,'mp-mini'))
       const links=tags(s.code).concat(db.default===s.code?['без префикса']:[])
       if(on&&db.domainRouting?.enabled&&db.domainRouting.rules.some(r=>r.target==='country:'+s.code))links.push('домены и IP')
-      line.append(txt(on?'Основной · '+(links.join(', ')||'нет правил'):'Резерв · трафик не назначен'))
+      const fixed=assignments(n).length
+      const tag=on?'Основной · '+(links.join(', ')||'нет назначений по стране'):'Резерв'
+      line.append(txt(tag+(fixed?' · в правилах по серверу — '+fixed+(db.domainRouting.enabled?'':' (выключены)'):'')))
+      appendUsage(line,s.usage)
       const acts=make('div','mp-rack')
-      acts.append(bt('Проверить',()=>task(async()=>{const test=await api({op:'probe',id:n});notice('message',s.name+' · подтверждён выход '+test.ip);window.scrollTo(0,0)}),'mp-switch'))
+      acts.append(bt('Проверить',()=>task(async()=>{
+        const test=await api({op:'probe',id:n})
+        await load(s.name+' · подтверждён выход '+test.ip)
+      }),'mp-switch'))
       if(on)acts.append(bt('Заменить',()=>onboard(s),'mp-switch'))
       else{
         acts.append(bt('Включить',()=>activate(n),'mp-switch'))
       }
-      if(n&&s.sshHosts?.length)acts.append(bt(s.ssh?'SSH · '+sshKind(s.ssh.kind):'SSH',()=>sshSettings(n),'mp-switch'))
+      if(s.subscription)acts.append(bt('Обновить подписку',()=>refreshSubscription(n),'mp-switch'))
+      if(n&&!s.imported&&s.sshHosts?.length)acts.append(bt(s.ssh?'SSH · '+sshKind(s.ssh.kind):'SSH',()=>sshSettings(n),'mp-switch'))
       if(s.move)acts.append(bt('Переезд',()=>moveExit(n)))
       acts.append(bt('Удалить',()=>remove(n),'mp-danger'))
       line.append(acts); servers.append(line)
     }
-    if(!Object.keys(db.nodes).length)servers.append(txt('Добавьте первый выходной VPS.'))
+    if(!Object.keys(db.nodes).length)servers.append(txt('Добавьте сервер по SSH, из конфига или подписки.'))
     renderClients()
     if(!keepPosition)window.scrollTo(0,0)
   }
@@ -303,6 +372,11 @@
   function remove(id){
     const s=db.nodes[id],on=db.active[s.code]===id
     screen('Удалить '+s.name+'?',on?'Активный выход':'Резерв')
+    if(assignments(id).length){
+      summary('Этот сервер выбран в маршрутизации по доменам и IP. Сначала уберите его из правил и резервных выходов, затем сохраните изменения.')
+      main('Открыть маршрутизацию',()=>domainEditor())
+      return
+    }
     let dest,check
     if(on){
       const refs=tags(s.code)
@@ -326,7 +400,8 @@
       dest.onchange()
       detail('Без замены префиксы этого выхода удалятся. Правила доменов и IP для этой страны будут блокировать совпадения до появления основного сервера.')
     }
-    detail('Будут удалены локальный туннель и его ключи.'+(s.ssh?' Сохранённый доступ SSH тоже удалится.':'')+' Выходной VPS и подключения других входов сохранятся.')
+    if(s.imported)detail('Конфиг этого выхода будет удалён из MyProxy.'+(s.subscription?' Остальные серверы подписки сохранятся.':''))
+    else detail('Будут удалены локальный туннель и его ключи.'+(s.ssh?' Сохранённый доступ SSH тоже удалится.':'')+' Выходной VPS и подключения других входов сохранятся.')
     if(s.cleanup){
       detail('Если хотите также убрать эту связку на выходном VPS, сохраните команду сейчас и выполните её там после удаления.')
       copyBox('Команда для выходного VPS',s.cleanup)
@@ -367,7 +442,8 @@
     const s=db.nodes[id],old=active(s.code)
     screen('Подключить '+s.name,'Проверка выхода')
     if(s.externalPort)detail('Для обмена между серверами разрешите UDP на входе '+(53200+id)+' и на выходе '+s.externalPort+' только для адресов этой пары.')
-    summary(old?country(s.code)+' · '+old.name+' → '+s.name+'. Прежний сервер останется в резерве.':country(s.code)+' · '+s.ip)
+    summary(old?country(s.code)+' · '+old.name+' → '+s.name+'. Прежний сервер останется в резерве.':country(s.code)+' · '+(exitIp(s)||s.name))
+    if(old)detail('Правила, в которых выбран конкретный сервер, сохранятся без изменений.')
     let p
     if(!old)p=input('Префикс клиентов',(s.suggest||s.code)+'-','text',11)
     let check
@@ -380,12 +456,147 @@
     main(old?'Переключить направление':'Проверить и включить',()=>change({op:'activate',id,confirm:check?.checked?s.fingerprint:null,prefix:p?prefix(p.value):null},'Активный выход — '+s.name+'.'))
   }
   function onboard(old){
-    screen(old?'Заменить '+old.name:'Новый выходной VPS','Способ подключения')
+    screen(old?'Заменить '+old.name:'Новый выходной сервер','Способ подключения')
+    if(!old)option('Импорт конфига или подписки','AmneziaWG, Xray или ссылка HTTPS',importServers)
     detail('Панель зайдёт на VPS по SSH и создаст зашифрованный туннель по IPv6. На обоих серверах нужен IPv6.')
     main('IPv6 через SSH',()=>serverForm(old,false))
     detail('При наличии только IPv4 запустите команду из GitHub на выходном VPS. Он сам установит соединение со входом. Нужна доступность HTTPS и двусторонний обмен UDP.')
     if(!db.pending)main('Обратное подключение по IPv4',()=>serverForm(old,true))
     else detail('Сначала завершите приглашение для '+db.pending.name+' или отзовите его в списке серверов.')
+  }
+  const outboundApi=(op,args)=>api({op:'outbound_'+op,...args},'/api/transfer')
+  function importServers(){
+    screen('Импорт выходных серверов','AmneziaWG и Xray')
+    say('back','← К способам подключения')
+    el('back').onclick=()=>onboard()
+    if(Object.keys(db.nodes).length>=32){detail('Панель уже управляет 32 серверами. Сначала освободите место.');return}
+    detail('Выберите файл или вставьте конфиг, ссылку на сервер или HTTPS-подписку. Сначала покажем совместимые серверы.')
+    const file=input('Файл конфигурации','','file')
+    file.accept='.conf,.json,.txt,.vpn,.awg'
+    const source=control('Конфиг или ссылка',make('textarea','mp-domains'))
+    const limit=4_000_000
+    source.rows=4;source.spellcheck=false;source.autocapitalize='none';source.autocomplete='off'
+    source.placeholder='vpn://…\nvless://…\nhttps://…'
+    source.oninput=()=>{file.value=''}
+    file.onchange=()=>{if(file.files[0])source.value=''}
+    detail('Используйте только собственные конфиги или доверенные подписки. Ключи и адрес подписки будут видны в открытой резервной копии.')
+    main('Показать серверы',()=>task(async()=>{
+      const f=file.files[0]
+      if(f&&(!f.size||f.size>limit))throw Error('Выберите непустой файл до 4 МБ.')
+      const raw=(f?await f.text():source.value).trim()
+      if(!raw||utf8(raw).length>limit)throw Error('Вставьте конфиг или ссылку до 4 МБ.')
+      const preview=await outboundApi('preview',{source:raw})
+      file.value=source.value=''
+      importPreview(preview)
+    },'Читаю конфигурацию…'))
+  }
+  function importPreview({token,items,subscription}){
+    screen('Выберите серверы',subscription?'Подписка':'Импорт конфигурации')
+    say('back','← К импорту')
+    el('back').onclick=importServers
+    if(!items?.length){detail('Нет поддерживаемых серверов. Проверьте источник.');return}
+    detail('Задайте имена и страны для панели. Серверы появятся в резерве. Действующие маршруты сохранятся.')
+    if(subscription)detail('Раз в сутки MyProxy проверит выбранные серверы по этой ссылке. Если один из них исчезнет, текущие настройки сохранятся.')
+    const rows=make('div','mp-import-rows')
+    const existing=()=>new Set(Object.values(db.nodes).map(v=>v.name.toLowerCase()))
+    const taken=existing()
+    const selected=[]
+    const installed=new Set(Object.values(db.nodes).map(s=>s.uid).filter(Boolean))
+    const already=item=>item.already||installed.has(item.uid)
+    const free=items.filter(item=>!already(item)).length
+    const capacity=32-Object.keys(db.nodes).length
+    const search=items.length>6?input('Поиск по имени или адресу','','search',260):null
+    const status=txt('')
+    status.setAttribute('role','status')
+    const submit=bt('',()=>task(async()=>{
+      const occupied=existing(),add=[]
+      for(const item of selected){
+        if(!item.box.checked)continue
+        const name=item.name.value.trim(),code=item.country.value
+        const fail=(field,message)=>{
+          field.scrollIntoView({block:'center'})
+          item.warning.hidden=false
+          item.warning.textContent=message
+          throw Error(message)
+        }
+        if(!/^[A-Za-zА-Яа-яЁё0-9 _.-]{1,32}$/.test(name))fail(item.name,'Для имени используйте буквы, цифры, пробел, точку, дефис и подчёркивание.')
+        if(occupied.has(name.toLowerCase()))fail(item.name,'Имя «'+name+'» уже занято. Выберите другое.')
+        if(!code)fail(item.country,'Выберите страну для «'+name+'».')
+        occupied.add(name.toLowerCase())
+        add.push({uid:item.uid,name,code})
+      }
+      if(!add.length)throw Error('Отметьте хотя бы один сервер.')
+      const result=await outboundApi('add',{token,items:add})
+      await load('Добавлено в резерв · '+result.added.length+'. Теперь можно выбрать серверы в правилах или сделать основными для страны.')
+    },'Подготавливаю выходы. При первом импорте потребуется время на установку…'),'mp-mainbtn')
+    const refresh=()=>{
+      const count=selected.filter(x=>x.box.checked).length
+      const term=search?.value.trim().toLowerCase()||''
+      let hidden=0
+      for(const item of selected){
+        item.box.disabled=item.already||!item.box.checked&&count>=capacity
+        item.section.hidden=!!term&&!item.box.checked&&!item.filter.includes(term)
+        if(item.section.hidden)hidden++
+      }
+      status.hidden=!hidden&&free<=capacity
+      status.textContent=count>=capacity?'Достигнут лимит в 32 сервера. Снимите отметку, чтобы выбрать другой сервер.':
+        hidden===items.length?'Серверов не найдено.':'Выбрано '+count+'. Можно добавить ещё '+(capacity-count)+'.'
+      submit.textContent='Добавить в резерв'+(count?' · '+count:'')
+      submit.disabled=!count||count>capacity
+    }
+    const countries=[['','Выберите страну'],...choices.map(c=>[c,country(c)+' · '+c])]
+    for(const [i,item] of items.entries()){
+      const section=make('div','mp-import-row')
+      const label=make('label','mp-choice')
+      const box=make('input')
+      box.type='checkbox';box.checked=items.length===1&&!already(item)
+      const text=make('span')
+      const base=item.label||item.host
+      text.append(make('b','',base),make('small','',importKind(item.kind)+' · '+item.host+':'+item.port))
+      label.append(box,text)
+      const edits=make('div','mp-formgroup')
+      if(already(item)){
+        box.disabled=true
+        text.append(make('small','mp-ready','Уже добавлен'))
+      }
+      const name=control('Имя сервера',make('input'),edits)
+      name.autocomplete='off';name.maxLength=32
+      const short=base.replace(/[^A-Za-zА-Яа-яЁё0-9 _.-]+/g,' ').trim().slice(0,32).trim()||importKind(item.kind)+'-'+(i+1)
+      let unique=short
+      for(let k=2;taken.has(unique.toLowerCase());k++)unique=short.slice(0,31-String(k).length)+'-'+k
+      taken.add(unique.toLowerCase())
+      name.value=unique
+      const geo=make('select')
+      control('Страна',geo,edits)
+      box.onchange=()=>{
+        edits.hidden=!box.checked
+        if(box.checked&&!geo.options.length)for(const [k,v] of countries)geo.add(new Option(v,k))
+        refresh()
+      }
+      const warning=txt('','mp-block')
+      warning.hidden=true
+      name.oninput=geo.onchange=()=>{warning.hidden=true}
+      const filter=[base,item.host,importKind(item.kind)].join(' ').toLowerCase()
+      selected.push({uid:item.uid,box,name,country:geo,section,filter,warning,already:already(item)})
+      section.append(label,edits,warning)
+      rows.append(section)
+      edits.hidden=true
+      if(box.checked)box.onchange()
+    }
+    if(search)search.oninput=refresh
+    refresh()
+    fields.append(status,rows)
+    if(free)fields.append(submit)
+    else detail('Все серверы уже есть в панели.')
+  }
+  function refreshSubscription(id){
+    screen('Обновить подписку?',db.nodes[id].name)
+    summary('Обновятся все серверы, которые вы добавили из этой подписки. Выбранные маршруты и приоритеты сохранятся.')
+    detail('Если провайдер изменил ключи, соединения могут прерваться. Если сервер пропал из подписки, MyProxy сохранит прежние настройки.')
+    main('Обновить подписку',()=>task(async()=>{
+      await outboundApi('refresh',{id})
+      await load('Серверы подписки обновлены.',true)
+    },'Проверяю подписку…'))
   }
   function serverForm(old,reverse){
     screen(old?'Заменить '+old.name:'Новый выходной VPS','1 из 2 · Подключение')
@@ -990,8 +1201,14 @@
     const targets=[...modes,...locations().map(([code,name])=>['country:'+code,name])]
     const routeClients=db.clients
     const clients=routeClients.map(c=>[c.ref,c.name+' · '+c.address+(c.paused||!active(c.code)?' · заблокирован':'')])
-    const routeLabel=t=>t==='paused'?'Приостановлено':targets.find(([k])=>t===k)?.[1]||country(t.slice(8))+' · нет выхода, блокировка'
-    const outputsFor=t=>t&&!targets.some(([k])=>t===k)?[...targets,[t,routeLabel(t)]]:targets
+    const routeLabel=t=>{
+      if(t==='paused')return 'Приостановлено'
+      if(serverIds(t).length)return viaServer(t)+waitLabel(t)
+      const known=targets.find(([k])=>t===k)
+      if(known)return known[1]
+      return (t.startsWith('country:')?country(t.slice(8))+' · ':'')+'нет выхода, блокировка'
+    }
+    const outputsFor=t=>t&&!serverIds(t).length&&!targets.some(([k])=>t===k)?[...targets,[t,routeLabel(t)]]:targets
     const group=id=>d.lists.find(g=>g.id===id)
     const isIP=v=>/^(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:\/(?:[0-9]|[12][0-9]|3[0-2]))?$/.test(v)
     const clientLabel=ref=>!ref?'Все клиенты':clients.find(([id])=>id===ref)?.[1]||'Нет клиента · правило не действует'
@@ -1067,7 +1284,75 @@
       svg.append(use)
       return svg
     }
-    function exitPicker(selected){
+    const specific=Object.entries(db.nodes).map(([id,s])=>[id,s.name+' · '+country(s.code)+' · '+transport(s)])
+    function serverOrder(start,changed,canClear=false){
+      let ids=serverIds(start)
+      const box=make('div','mp-server-order')
+      const list=make('div','mp-priorities')
+      const add=make('select')
+      const hint=txt('')
+      const pending=txt('Новые выходы проверяются после применения правил. В черновике они могут отображаться как неподтверждённые.')
+      const timing=make('div','mp-failover')
+      const delay=select('Переключить после сбоя',[['60','1 мин'],['120','2 мин'],['300','5 мин']],failureWait(start),timing)
+      const value=()=>orderedTarget(ids,delay.value)
+      delay.onchange=()=>changed(value())
+      const help=make('details','mp-failover-help')
+      help.append(make('summary','','Как работает резерв?'),
+        txt('MyProxy проверяет связь примерно каждые 30 секунд. Если сервер не отвечает всё выбранное время, новые соединения пойдут через следующий доступный сервер в списке.'),
+        txt('MyProxy вернётся на более приоритетный сервер после 2 минут устойчивой связи.'))
+      timing.append(help)
+      function update(focus){
+        list.replaceChildren()
+        for(const [index,id] of ids.entries()){
+          const node=db.nodes[id],name=namedServer(id)
+          const item=make('div','mp-priority')
+          const desc=make('div','mp-details')
+          const status=healthLabel[node?.health]?.toLowerCase()
+          desc.append(make('strong','',name),make('small','',node?[country(node.code),transport(node),exitIp(node),status].filter(Boolean).join(' · '):'Сервер удалён'))
+          item.append(make('span','mp-priority-index',String(index+1)),desc)
+          const buttons=make('div','mp-priority-ops')
+          for(const [label,glyph,move] of [['Выше','↑',-1],['Ниже','↓',1],['Убрать','×',0]]){
+            const button=bt(glyph,()=>{
+              ids.splice(index,1)
+              if(move)ids.splice(index+move,0,id)
+              update(move?index+move:Math.min(index,ids.length-1))
+              changed(value())
+            },'mp-switch')
+            button.setAttribute('aria-label',label+' · '+name)
+            button.disabled=move?index+move<0||index+move>=ids.length:ids.length===1&&!canClear
+            if(!move||ids.length>1)buttons.append(button)
+          }
+          if(canClear||ids.length>1)item.append(buttons)
+          list.append(item)
+        }
+        add.replaceChildren()
+        const label=ids.length?'Добавить резервный сервер':'Выберите сервер'
+        add.setAttribute('aria-label',label)
+        add.add(new Option(label,''))
+        for(const [id,name] of specific)if(!ids.includes(id))add.add(new Option(name,id))
+        add.hidden=add.options.length===1||ids.length>=32
+        timing.hidden=ids.length<2
+        hint.textContent=ids.length>1?'При сбое возможен перерыв в связи. Если все серверы недоступны, трафик блокируется без прямого выхода.':
+          'При смене основного сервера страны этот выход сохранится. Если он недоступен, трафик блокируется без прямого выхода.'
+        hint.hidden=!ids.length
+        pending.hidden=!ids.some(id=>!db.nodes[id]?.health||db.nodes[id].health==='pending')
+        if(focus!==undefined){
+          const next=list.children[focus]?.querySelector('button:enabled')
+          if(next)next.focus()
+          else if(!add.hidden)add.focus()
+        }
+      }
+      add.onchange=()=>{
+        if(!add.value||ids.length>=32||ids.includes(add.value))return
+        ids.push(add.value)
+        update(ids.length-1)
+        changed(value())
+      }
+      box.append(list,add,timing,hint,pending)
+      update()
+      return {box,value}
+    }
+    function exitPicker(selected,changed){
       const box=make('fieldset','mp-rule-picker')
       box.append(make('legend','','Выход'))
       const choices=make('div','mp-rule-options')
@@ -1075,21 +1360,29 @@
         client:'У каждого клиента свой шлюз',
         direct:db.endpoint?.ip?'Сайт увидит IP '+db.endpoint.ip:'Сайт увидит IP вашего сервера',
         block:'Закрыть доступ к адресам из списка',
-        paused:'Выберите выход, чтобы включить правило'
+        paused:'Выберите выход, чтобы включить правило',
+        fixed:'Задайте основной сервер и при желании резервные'
       }
-      for(const [t,name] of outputsFor(selected)){
+      const items=[...outputsFor(selected)]
+      const fixed=serverIds(selected).length>0
+      if(specific.length||fixed)items.push(['fixed','Конкретный сервер или несколько'])
+      for(const [t,name] of items){
         const item=make('label','mp-rule-option')
         const radio=make('input')
-        radio.type='radio';radio.name='rule-exit';radio.value=t;radio.checked=t===selected
+        radio.type='radio';radio.name='rule-exit';radio.value=t;radio.checked=t===(fixed?'fixed':selected)
         const node=t.startsWith('country:')&&active(t.slice(8))
         item.dataset.kind=node?'country':t
         const text=make('span','',name)
-        if(details[t]||node?.ip)text.append(make('small','',details[t]||node.ip))
+        if(details[t]||node)text.append(make('small','',details[t]||['Основной для страны',exitIp(node)].filter(Boolean).join(' · ')))
         item.append(exitIcon(t),text,radio)
         choices.append(item)
       }
-      box.append(choices);fields.append(box)
-      return ()=>box.querySelector('input:checked').value
+      const order=serverOrder(selected,changed,true)
+      const mode=()=>choices.querySelector('input:checked').value
+      order.box.hidden=!fixed
+      choices.onchange=()=>{order.box.hidden=mode()!=='fixed';changed()}
+      box.append(choices,order.box);fields.append(box)
+      return ()=>mode()==='fixed'?order.value():mode()
     }
     function editRule(r){
       back(r?'Изменить правило':'Новое правило')
@@ -1131,7 +1424,7 @@
         if(c.address)who.append(make('small','',c.address))
         const node=c.code&&!c.paused&&active(c.code)
         const via=make('span','mp-recipient-via',node?target(c.code):c.address?'Заблокирован':'—')
-        if(node?.ip)via.append(make('small','',node.ip))
+        if(exitIp(node))via.append(make('small','',exitIp(node)))
         const taken=make('span','mp-taken','Уже есть правило')
         label.append(box,who,via,taken)
         rows.append(label)
@@ -1153,7 +1446,7 @@
       scope.setAttribute('aria-live','polite')
       audience.append(make('legend','','Для кого'),tabs,picker,scope)
       fields.append(audience)
-      const destination=exitPicker(r?.target||'client')
+      const destination=exitPicker(r?.target||'client',refreshAudience)
 
       // Only rules with the same recipient can compete within one group.
       // Changing a rule's position must never promote it above a personal rule.
@@ -1177,6 +1470,7 @@
         const refs=chosen(),busy=used()
         if(!refs.length||refs.length>room||refs.some(ref=>busy.has(ref)))return
         const target=destination()
+        if(!target)return
         const entries=refs.map(client=>({list:list.value,client,target}))
         // Keep the original recipient's place when adding more people while editing.
         const original=entries.find(v=>v.client===r?.client)
@@ -1202,7 +1496,7 @@
         press(all,!personal);press(some,personal)
         picker.hidden=!personal
         counter.textContent='Выбрано · '+(personal?refs.length:0)
-        submit.disabled=!refs.length||refs.length>room
+        submit.disabled=!refs.length||refs.length>room||!destination()
         overlap.hidden=!refs.includes(r?.client)
         scope.textContent=full&&all.disabled?'Для этого списка все правила уже заданы. Откройте нужное правило в таблице.':
           refs.length>room?'Лимит — 256 правил. Можно добавить ещё '+room+'.':
@@ -1275,10 +1569,18 @@
         if(!dest.parentElement.hidden&&dest.value.trim())data.destination=dest.value.trim()
         const result=await api(data,'/api/transfer')
         answer.replaceChildren()
-        function showExit(box,t,prefix=''){
-          const ip=t==='direct'?db.endpoint?.ip:t.startsWith('country:')?active(t.slice(8))?.ip:null
+        function showExit(box,t,ordered,prefix=''){
+          const id=serverIds(t)[0]
+          const node=id!==undefined?db.nodes[id]:t.startsWith('country:')?active(t.slice(8)):null
+          const ip=t==='direct'?db.endpoint?.ip:exitIp(node)
           box.append(make('b','',prefix+routeLabel(t)))
           if(ip)box.append(make('span','mp-exit-ip','IP выхода · '+ip))
+          if(ordered&&ordered!==t)box.append(txt('Приоритет · '+viaServer(ordered)+waitLabel(ordered)))
+          if(healthHelp[node?.health])box.append(txt(healthHelp[node.health]))
+          if(t==='block'&&ordered)box.append(txt('Нет подтверждённого выхода. Трафик блокируется без прямого выхода.'))
+          if(serverIds(ordered).some(id=>!db.nodes[id]?.health||db.nodes[id].health==='pending')){
+            box.append(txt('Проверка новых серверов начнётся после применения правил. До подтверждения MyProxy их пропускает.'))
+          }
         }
         function report(info,title){
           const box=make('div','mp-route-result')
@@ -1289,13 +1591,13 @@
               if(scheme&&scheme!==prefix)continue
               const line=make('div','mp-ip-preview')
               line.append(make('span','mp-mono',prefix+'://'+address))
-              showExit(line,target)
+              showExit(line,target,prefix==='http'?info.confirmedChain:info.chain)
               box.append(line)
             }
           }else{
             const source=info.off?'Маршрутизация выключена':info.name?'Список «'+info.name+'»':
               address?'Домен виден, совпадений нет':'Домен не виден'
-            showExit(box,info.target,source+' → ')
+            showExit(box,info.target,info.chain,source+' → ')
             if(info.name&&isIP(address))box.append(txt('Правило для этого IP действует и для HTTP, и для HTTPS.'))
           }
           answer.append(box)
@@ -1336,6 +1638,8 @@
       if(t==='direct')return 'Трафик пойдёт напрямую с вашего сервера. Сайт увидит его IP.'
       if(t==='client')return 'Трафик пойдёт через обычный шлюз клиента.'
       if(t==='block')return 'Соединение будет заблокировано.'
+      if(serverIds(t).length>1)return 'Приоритет · '+viaServer(t)+'. При сбое MyProxy перейдёт к следующему серверу через '+(Number(failureWait(t))/60)+' мин. Если доступных нет, соединение блокируется.'
+      if(serverIds(t).length)return 'Трафик пойдёт через «'+viaServer(t)+'». Если сервер недоступен, соединение блокируется.'
       const code=t.slice(8),node=active(code)
       return node?'Трафик пойдёт через сервер «'+node.name+'» ('+country(code)+').':
         'В этой стране нет активного сервера. Соединение будет заблокировано.'
@@ -1410,11 +1714,12 @@
       }
       const label=({client:available?'Основной':'Основной маршрут',direct:'Напрямую',block:'Блокировка'})[r.target]||target
       const extra=r.target==='direct'?db.endpoint?.ip:r.target==='client'&&available?routeLabel('country:'+client.code):''
-      const caption=make('span','',label)
+      const ordered=serverIds(r.target)
+      const caption=make('span','',ordered.length>3?namedServer(ordered[0])+' · резервов '+(ordered.length-1)+waitLabel(r.target):label)
       if(extra)caption.append(make('span','mp-rule-detail',extra))
       const out=make('span','mp-rule-out')
       const index=targets.findIndex(([t])=>t===r.target)
-      out.dataset.tone=index<0?'muted':index<3?r.target:String((index-3)%5)
+      out.dataset.tone=serverIds(r.target).length?'2':index<0?'muted':index<3?r.target:String((index-3)%5)
       out.append(exitIcon(r.target),caption)
       const destination=target+(extra?' · '+extra:'')
       card.title=name+' · '+who+' → '+destination
@@ -1508,10 +1813,36 @@
         titleBox.append(label,make('span','mp-mono',url))
         const input=make('select')
         input.id=label.htmlFor
-        for(const [value,text] of outputsFor(d[key]))input.add(new Option(text,value))
-        input.value=d[key]
-        input.onchange=()=>{d[key]=input.value;refresh()}
+        for(const [value,text] of outputsFor(d[key]))input.add(new Option(value.startsWith('country:')?'Страна · '+text:text,value))
+        if(specific.length){
+          const group=make('optgroup')
+          group.label='Конкретный сервер с возможностью добавить резерв'
+          for(const [id,name] of specific)group.append(new Option('Сервер · '+name,'node:'+id))
+          input.append(group)
+        }
         area.append(row(titleBox,help),input)
+        function setOrder(t){
+          const first=serverIds(t)[0]
+          input.value=first!==undefined?'node:'+first:t
+          area.querySelector('.mp-server-order')?.remove()
+          if(first===undefined)return
+          const order=serverOrder(t,value=>{
+            d[key]=value
+            input.value='node:'+serverIds(value)[0]
+            refresh()
+          })
+          area.append(order.box)
+        }
+        input.onchange=()=>{
+          const first=serverIds(input.value)[0],previous=serverIds(d[key])
+          if(first!==undefined&&previous.length>1){
+            const remaining=previous.includes(first)?previous.filter(id=>id!==first):previous.slice(1)
+            d[key]=orderedTarget([first,...remaining],failureWait(d[key]))
+          }else d[key]=input.value
+          setOrder(d[key])
+          refresh()
+        }
+        setOrder(d[key])
         branch.append(area)
       }
       routeField(visible,'default')
@@ -1823,7 +2154,7 @@
     screen('Очистить настройки MyProxy','Подтверждение',true)
     const names=Object.values(db.nodes).map(x=>x.name)
     summary((names.length?'Отключатся '+names.join(', ')+'. ':'')+'Будет удалено префиксов — '+Object.keys(db.rules).length+'.')
-    detail('Панель удалит подписки и ключи Xray, сохранённые доступы SSH, местные ключи туннелей, правила и списки доменов и IP. Выход без префикса снова будет заблокирован.'+(db.pending?' Открытое приглашение будет отменено.':'')+' Клиенты Amnezia, пароль администратора и настройки на выходных серверах сохранятся.')
+    detail('Панель удалит импортированные выходы и ссылки подписок, ключи Xray, сохранённые доступы SSH, местные ключи туннелей, правила и списки доменов и IP. Выход без префикса снова будет заблокирован.'+(db.pending?' Открытое приглашение будет отменено.':'')+' Клиенты Amnezia, пароль администратора и настройки на выходных серверах сохранятся.')
     fields.append(txt('Интернет через VPN будет заблокирован до настройки маршрутов. Если вы открыли панель через этот VPN, заранее проверьте доступ к ней по IP вне VPN.','mp-readout mp-block'))
     detail('Для возврата настроек понадобится копия MyProxy. Для файла .mpbackup сохраните и пароль архива.')
     fields.append(bt('Сначала проверить копию',()=>migration('settings')))
@@ -1882,6 +2213,7 @@
     fields.append(make('h2','mp-divider','Серверы · '+info.servers.length))
     for(const node of info.servers){
       const text=[country(node.code),node.ip,node.primary?'основной в копии':'резерв в копии']
+      if(node.imported)text.push(importKind(node.imported)+(node.subscription?' · подписка':''))
       if(node.conflicts.length)text.push('Заменит '+node.conflicts.map(k=>serverName(db.nodes[k])).join(', '))
       if(node.differentKeys)text.push('Ключи туннеля изменятся')
       if(node.sshKind)text.push('SSH · '+sshKind(node.sshKind))
@@ -2072,7 +2404,7 @@
       file=input('Файл резервной копии','','file')
       file.accept='.mpbackup,.json,application/json,application/octet-stream'
     }else{
-      detail('Содержимое одинаковое. В обоих файлах есть маршруты, списки, правила, профили Amnezia, ключи и сохранённые данные SSH.')
+      detail('Содержимое одинаковое. В обе копии входят маршруты, приоритеты, списки, правила, профили Amnezia, импортированные серверы, подписки, ключи и данные SSH.')
       formats=make('div','mp-backup-formats')
       formats.setAttribute('role','radiogroup')
       formats.setAttribute('aria-label','Формат резервной копии')
@@ -2104,7 +2436,7 @@
         plain?'Открытый JSON. Пароль архива не нужен. Восстанавливайте только свою копию из надёжного источника.':'Зашифрованная копия. Введите пароль, заданный при её создании.'
       else{
         const count=Object.values(db.nodes).filter(s=>s.ssh).length
-        note.textContent=plain?'В JSON видны подписки и ключи Xray, пароли и закрытые ключи SSH, ключи Amnezia и туннелей. Получив файл, другой человек может войти на ваши серверы. Не пересылайте его.':
+        note.textContent=plain?'В JSON видны конфиги выходов, ссылки подписок, ключи Xray, пароли и закрытые ключи SSH, ключи Amnezia и туннелей. Получив файл, другой человек может войти на ваши серверы. Не пересылайте его.':
           (count?'В копию войдут данные для входа по SSH. Серверов — '+count+'. ':'Сохранённых подключений SSH нет. ')+'Храните пароль архива отдельно от файла.'
         submit.textContent=plain?'Скачать открытый JSON':'Создать и скачать'
       }

@@ -7,6 +7,7 @@ import network as N
 from network import cmd,R
 import reverse as P
 import ingress as I
+import exit_profile as E
 from reverse import check
 
 MAGIC=b'MyProxy-transfer-1\n'
@@ -54,6 +55,8 @@ def overview(data):
     result={'Выход без префикса':label(st['default']),
             'Префиксы':{p+'-':label(code) for p,code in st['rules'].items()},
             'Доступ SSH':{st['nodes'][k]['name']:'ssh → '+k+' → secret' for k in data.get('ssh',{})}}
+    if data.get('outbounds'):
+        result['Импортированные выходы']={st['nodes'][k]['name']:'outbounds → '+k for k in data['outbounds']}
     if 'domainRouting' not in st and not data.get('xray'):return result
     clients={N._ref(v['clientId']):v['userData'].get('clientName') for v in json.loads(data['amnezia'][FILES[1]])
              if isinstance(v['clientId'],str)}
@@ -64,6 +67,11 @@ def overview(data):
     names={g['id']:g['name'] for g in d['lists']}
     def exit_name(t):
         if t.startswith('country:'):return label(t[8:])
+        if t.startswith(('node:','chain:')):
+            route=' → '.join(st['nodes'][str(n)]['name'] for n in N.target_nodes(t))
+            if t.startswith('chain:'):
+                route+=' · резерв через '+str(N.target_delay(t)//60)+' мин'
+            return route
         return {'client':'Шлюз клиента','block':'Блокировка','direct':'Напрямую','paused':'Приостановлено'}[t]
     result['Маршрутизация по доменам и IP']='Включена' if d['enabled'] else 'Выключена'
     result['Правила']=[{'Список':names[r['list']],
@@ -101,7 +109,7 @@ def unpack(text,legacy=False):
         expected=doc.pop('sha256',None)
         if not isinstance(expected,str) or not re.fullmatch('[a-f0-9]{64}',expected):raise ValueError()
         if doc.get('format')!=JSON_FORMAT or type(doc.get('version')) is not int or doc['version']!=1:raise ValueError()
-        if set(doc)-{'xray'}!={'format','overview','version','time','gateway','published','routes','peers','amnezia','ssh'}:raise ValueError()
+        if set(doc)-{'xray','outbounds'}!={'format','overview','version','time','gateway','published','routes','peers','amnezia','ssh'}:raise ValueError()
         if not all(isinstance(doc[k],dict) for k in ('routes','peers','amnezia','overview','ssh')):raise ValueError()
         if not hmac.compare_digest(expected,snapshot_hash(doc)):raise ValueError()
         del doc['format'],doc['overview']
@@ -121,6 +129,7 @@ def fields(conf):
 def link_keys(st):
     peers={}
     for key,node in st['nodes'].items():
+        if node.get('imported'):continue
         folder=N.path(int(key)) if int(key) else N.LEG.parent
         cfg=json.loads((folder/'settings.json').read_text())
         v=fields((folder/'link.conf').read_text())
@@ -224,12 +233,68 @@ def restore_xray(data,st):
         I.ensure_xray()
         save_xray(st,data['xray'])
 
+def outbound_key(create=False):
+    p=N.ROOT/'outbound-vault.key'
+    error='Проверьте ключ хранилища импортированных серверов и права доступа к нему.'
+    if create and not p.exists() and not p.is_symlink():
+        check(not any(v.get('outboundBox') for v in N.settings()['nodes'].values()),error)
+        N.put(p,AESGCM.generate_key(bit_length=256),0o600)
+    check(not p.is_symlink() and p.is_file() and not p.stat().st_mode&0o077,error)
+    key=p.read_bytes()
+    check(len(key)==32,error)
+    return AESGCM(key)
+
+def outbound_context(node):
+    return json.dumps(['MyProxy-Outbound-1',node['imported'],node['uid'],node['subscription']]).encode()
+
+def outbound_record(node,item):
+    # A JSON snapshot is editable. Never forward raw objects from it to the network service.
+    try:
+        if not isinstance(item,dict) or set(item)!={'profile','url'} or not isinstance(item['url'],str):raise ValueError()
+        profile=E.validate_outbound(item['profile'])
+        url=E.subscription_url(item['url']) if item['url'] else ''
+        if (node['uid']!=profile['uid'] or node['imported']!=profile['kind']
+                or node['subscription'] is not bool(url)):raise ValueError()
+        return dict(profile=profile,url=url)
+    except (ValueError,TypeError,KeyError,IndexError,AttributeError,OverflowError):
+        raise P.PairError('Проверьте профиль импортированного сервера и ссылку подписки.') from None
+
+def store_outbound(node,record,url=''):
+    item=outbound_record(node,dict(profile=record,url=url))
+    nonce=os.urandom(12)
+    box=outbound_key(True).encrypt(nonce,json.dumps(item,sort_keys=True).encode(),outbound_context(node))
+    node['outboundBox']=base64.b64encode(nonce+box).decode()
+
+def open_outbound(node):
+    try:
+        box=base64.b64decode(node['outboundBox'],validate=True)
+        raw=outbound_key().decrypt(box[:12],box[12:],outbound_context(node))
+        item=outbound_record(node,json.loads(raw))
+        return item['profile'],item['url']
+    except Exception:
+        raise P.PairError('Не удалось прочитать импортированный профиль. Проверьте ключ хранилища или восстановите копию.') from None
+
+def restore_outbounds(data,fresh,ids):
+    for key in ids:
+        node=fresh['nodes'][key]
+        if not node.get('imported'):continue
+        if node['imported']=='xray':ensure_router()
+        # Selecting an unchanged standby as primary keeps its running tunnel.
+        # Archive nodes are reconstructed from a whitelist and never include a box.
+        if 'outboundBox' in node:continue
+        item=data['outbounds'][key]
+        store_outbound(node,item['profile'],item['url'])
+
 
 def serial(st):
     routes=copy.deepcopy(st)
     data={'version':1,'time':int(time.time()),'gateway':P.gateway(),'published':N.OUTSIDE,'routes':routes,'ssh':{},'peers':link_keys(st),'amnezia':live_files()}
     if routes.pop('xray',None):data['xray']=open_xray(st)
     for key,node in routes['nodes'].items():
+        if node.get('imported'):
+            record,url=open_outbound(st['nodes'][key])
+            del node['outboundBox']
+            data.setdefault('outbounds',{})[key]=dict(profile=record,url=url)
         if node.pop('sshAccess',None):
             data['ssh'][key]=open_ssh(st['nodes'][key])
     return data
@@ -501,13 +566,16 @@ def plan(data,st,c):
 def route_plan(data,st,c,*,local):
     valid_xray(data.get("xray",{}))
     old=data['routes']
+    profiles=data.get('outbounds',{})
     check(isinstance(old,dict) and all(isinstance(old.get(k),dict) for k in ('nodes','active','rules')) and
-          isinstance(data.get('peers'),dict) and set(data['peers'])==set(old['nodes']),'Неполная копия маршрутов.')
+          isinstance(data.get('peers'),dict) and isinstance(profiles,dict) and
+          set(data['peers']).isdisjoint(profiles) and set(data['peers'])|set(profiles)==set(old['nodes']),
+          'Неполная копия маршрутов.')
     check(len(old['nodes'])<=32 and len(old['rules'])<=128,'Превышен лимит панели.')
     access=data.get('ssh',{})
-    check(isinstance(access,dict) and set(access)<=set(old['nodes']) and '0' not in access,'Неверный список доступов SSH.')
+    check(isinstance(access,dict) and set(access)<=set(data['peers']) and '0' not in access,'Неверный список доступов SSH.')
     fresh=dict(rev=st['rev'],nodes={},active={},default=old['default'],rules={},next=1)
-    ids={};links=[];names=set();addresses=set();places=None if local else P.candidates(st)
+    ids={};links=[];names=set();addresses=set();uids=set();places=None if local else P.candidates(st)
     for key,row in sorted(old['nodes'].items(),key=lambda item:item[0]=='0'):
         oldn=int(key)
         check(str(oldn)==key and 0<=oldn<=220,'Неверный номер выхода.')
@@ -515,19 +583,39 @@ def route_plan(data,st,c,*,local):
         n=oldn if oldn else next((v for v in places if str(v) not in old['nodes']),None)
         if not local:check(n in places and n not in ids.values(),'Нет свободного места для исходной подсети.')
         ids[oldn]=n
-        peer=data['peers'][key]
-        addr=global_ip(row['ip'],4)
         name=row['name']
         check(re.fullmatch(r'[A-Za-zА-Яа-яЁё0-9 _.-]{1,32}',name),'Недопустимое имя сервера.')
         check(name.strip() and name.lower() not in names,'Проверьте имена серверов.')
         names.add(name.lower())
         mode=row.get('transport','ssh6')
+        if key in profiles:
+            check(oldn and mode=='import' and not row.get('v6') and not row.get('builtIn'),
+                  'Проверьте тип импортированного сервера.')
+            profile=outbound_record(row,profiles[key])['profile']
+            check(profile['uid'] not in uids,'В копии повторяется импортированный профиль.')
+            uids.add(profile['uid'])
+            try:addr=ip.ip_address(row['ip'])
+            except ValueError:addr=None
+            check(addr and str(addr)==row['ip'] and E._public(addr) and not getattr(addr,'scope_id',None)
+                  and str(addr)!=P.gateway(),'В копии нужен публичный адрес другого сервера.')
+            addr=str(addr)
+            try:literal=ip.ip_address(profile['host'])
+            except ValueError:literal=None
+            check(literal is None or str(literal)==addr,'Адрес выхода не совпадает с профилем.')
+            fresh['nodes'][key]=dict(code=c.code(row['code']),name=name,ip=addr,v6=None,transport=mode,builtIn=False,
+                                     suggest=c.prefix(row['suggest']) if row.get('suggest') else None,
+                                     uid=profile['uid'],imported=profile['kind'],subscription=row['subscription'])
+            fresh['next']=max(fresh['next'],n+1)
+            continue
+        peer=data['peers'][key]
+        addr=global_ip(row['ip'],4)
         check(mode in ('reverse4','ssh6'),'Неизвестный транспорт.')
         v6=global_ip(row['v6'],6) if mode=='ssh6' else None
         check(addr not in addresses and (not v6 or v6 not in addresses),'В копии повторяется адрес сервера.')
         addresses.update((addr,v6))
         if not local:
-            check(c.netparse(addr,fresh)==addr,'Адрес уже используется.')
+            managed={k:v for k,v in fresh['nodes'].items() if not v.get('imported')}
+            check(c.netparse(addr,{'nodes':managed})==addr,'Адрес уже используется.')
         if v6 and not local:
             try:R.route('-6',v6)
             except Exception:mode='reverse4';v6=None
@@ -566,7 +654,21 @@ def route_plan(data,st,c,*,local):
         fresh['rules'][c.prefix(key)]=val
     if 'domainRouting' in old:
         # An archive cannot silently enable direct traffic.
-        fresh['domainRouting']=dict(N.domain_settings(old['domainRouting']),enabled=False)
+        routes=copy.deepcopy(N.domain_settings(old['domainRouting']))
+        check(N.referenced_nodes(old)<=set(ids),'Не найден сервер, указанный в правилах из копии.')
+        # Moving the original awg-link can allocate a different local number.
+        if ids.get(0):
+            def remap(obj,key):
+                target=obj[key]
+                numbers=N.target_nodes(target)
+                if numbers:
+                    body,separator,delay=target.partition('@')
+                    obj[key]=body.split(':',1)[0]+':'+','.join(str(ids[n]) for n in numbers)+separator+delay
+            for rule in routes['rules']:remap(rule,'target')
+            for key in ('default','confirmed','unknown'):
+                if key in routes:remap(routes,key)
+            for key in routes.get('ipPolicy',{}):remap(routes['ipPolicy'],key)
+        fresh['domainRouting']=dict(routes,enabled=False)
     return fresh,links
 
 # Route settings never call write_files, syncconf or full migration.
@@ -581,6 +683,7 @@ def block_clients(st,affected):
     if not N.domain_enabled(st) and set(st['nodes'])-set(affected):
         choices={a:n for a,n in N.assignments(st,N.read_peers()).items() if str(n) not in affected}
     N.nft(N.classifier(choices),ns)
+    if st.get('xray') and affected:N.stop_xray()
     return ns
 def recover(st):
     """routes.json is the commit point. Retry interrupted rollback under the controller lock."""
@@ -591,7 +694,7 @@ def recover(st):
             n=int(key)
             check(str(n)==key and 1<=n<=220,'Проверьте журнал восстановления.')
             N.detach(n,ns)
-            P.clear(n)
+            if N.path(n).exists():P.clear(n)
             if files is not None:
                 N.path(n).mkdir(mode=0o700)
                 for name in LINK_FILES:N.put(N.path(n)/name,files[name])
@@ -609,7 +712,7 @@ def replace_settings(st,fresh,links,keep,reset=False):
         n=int(key)
         check(str(n)==key and 1<=n<=220,'Неверный номер туннеля.')
         folder=N.path(n)
-        if key in st['nodes']:
+        if key in st['nodes'] and not st['nodes'][key].get('imported'):
             check(not folder.is_symlink() and {p.name for p in folder.iterdir()}==set(LINK_FILES)
                   and all(not (folder/f).is_symlink() for f in LINK_FILES),'Проверьте локальные файлы туннеля '+key+'.')
             undo[key]={f:(folder/f).read_text() for f in LINK_FILES}
@@ -622,13 +725,15 @@ def replace_settings(st,fresh,links,keep,reset=False):
         for key in undo:
             if key in st['nodes']:
                 N.detach(int(key),ns)
-                P.clear(int(key))
+                if not st['nodes'][key].get('imported'):P.clear(int(key))
         for pair in links:
             n=pair[0]
             if str(n) not in keep:
                 P.check_slot({'nodes':{}},n)
                 P.configure(*pair)
                 P.start(n)
+        for key,node in fresh['nodes'].items():
+            if node.get('imported') and key not in keep:P.check_slot({'nodes':{}},int(key))
         N.apply(fresh)
         if reset:P.store(None)
         fresh['rev']=st['rev']+1
@@ -642,7 +747,7 @@ def replace_settings(st,fresh,links,keep,reset=False):
     return dict(ok=True)
 def server_label(node):
     return node['name']+' ('+node['ip']+')'
-def compare_nodes(st,source,peers,access=None):
+def compare_nodes(st,source,peers,access=None,profiles=None):
     current=link_keys(st)
     result={}
     for key,node in source['nodes'].items():
@@ -650,9 +755,16 @@ def compare_nodes(st,source,peers,access=None):
         previous=st['active'].get(node['code'])
         other=st['nodes'].get(str(previous))
         matches=[k for k,v in st['nodes'].items() if k==key or v['name'].lower()==node['name'].lower()
-                 or v['ip']==node['ip'] or (node['v6'] and v.get('v6')==node['v6'])]
-        identical=key in current and current[key]==peers[key] and all(st['nodes'][key].get(f)==node[f]
-                        for f in ('code','name','ip','v6','transport'))
+                 or (node.get('imported') and v.get('uid')==node['uid'])
+                 or (not node.get('imported') and not v.get('imported') and
+                     (v['ip']==node['ip'] or node['v6'] and v.get('v6')==node['v6']))]
+        if node.get('imported') and st['nodes'].get(key,{}).get('imported'):
+            try:
+                profile,url=open_outbound(st['nodes'][key])
+                same_keys=outbound_record(node,profiles[key])==dict(profile=profile,url=url)
+            except P.PairError:same_keys=False
+        else:same_keys=key in current and current[key]==peers.get(key)
+        identical=same_keys and all(st['nodes'][key].get(f)==node[f] for f in ('code','name','ip','v6','transport'))
         if identical:
             action='activate' if primary and previous!=int(key) else 'same'
             matches=[]
@@ -665,8 +777,10 @@ def compare_nodes(st,source,peers,access=None):
         result[key]=dict(key=key,name=node['name'],ip=node['ip'],code=node['code'],primary=primary,
                          sshKind=ssh['kind'] if ssh else None,
                          action=action,conflicts=matches,
-                         differentKeys=key in current and current[key]!=peers[key],
+                         differentKeys=key in st['nodes'] and not same_keys,
                          switches=server_label(other) if primary and other and previous!=int(key) else None)
+        if node.get('imported'):
+            result[key].update(imported=node['imported'],subscription=node['subscription'])
     return result
 def merge_selection(selection,st,source,options,links,c):
     check(isinstance(selection,dict) and {'servers','rules','default'}<=set(selection)<=
@@ -713,10 +827,19 @@ def merge_selection(selection,st,source,options,links,c):
     routes=[]
     if selection.get('domains'):
         check('domainRouting' in source,'В этой копии нет списков доменов.')
+        # Reusing a slot number for another VPN must never redirect a restored rule.
+        for number in N.referenced_nodes(source):
+            key=str(number)
+            check(key in fresh['nodes'] and (key in servers or (key in keep and
+                  options[key]['action'] in ('same','activate','access'))),
+                  'Для правил из копии выберите также сервер «'+source['nodes'][key]['name']+'».')
         fresh['domainRouting']=copy.deepcopy(source['domainRouting'])
         state='включено' if N.domain_enabled(fresh) else 'выключено'
         if N.domain_enabled(fresh) and N.domain_direct(fresh['domainRouting']):state+=', разрешён прямой выход'
         routes.append(['Маршрутизация по доменам и IP','Текущие списки и правила','Списки и правила из копии, '+state])
+    elif removed:
+        check(not any(str(n) in removed for n in N.referenced_nodes(st)),
+              'Заменяемый сервер используется в правилах. Сначала измените их или восстановите правила вместе с серверами.')
     for key in rules:
         code=source['rules'][key]
         check(st['rules'].get(key)!=code,'Этот префикс уже настроен.')
@@ -777,7 +900,7 @@ def settings(q,st,c):
         raise P.PairError('В архиве неполные или некорректные настройки MyProxy.') from None
     except RuntimeError:
         raise P.PairError('Проверьте ключи, Amnezia и доступность сетевых маршрутов на входе.') from None
-    options=compare_nodes(st,fresh,data['peers'],data.get('ssh'))
+    options=compare_nodes(st,fresh,data['peers'],data.get('ssh'),data.get('outbounds'))
     if op=='settings_preview':
         # Count saved server-side peers without returning names, addresses or keys.
         count=sum(line.strip()=='[Peer]' for line in data['amnezia'][FILES[0]].splitlines())
@@ -804,6 +927,7 @@ def settings(q,st,c):
     if selected.get('resumeRouting'):ensure_router()
     if selected.get('xray'):restore_xray(data,merged)
     restore_ssh(data,merged,selected['servers'])
+    restore_outbounds(data,merged,selected['servers'])
     if selected['servers'] and all(options[k]['action']=='access' for k in selected['servers']) and not (
             selected['rules'] or selected['default'] or selected.get('domains') or selected.get('xray')):
         merged['rev']+=1
@@ -839,6 +963,7 @@ def transfer(q,st,c):
     if N.domain_enabled(fresh):ensure_router()
     restore_xray(data,fresh)
     restore_ssh(data,fresh,data.get('ssh',{}))
+    restore_outbounds(data,fresh,data.get('outbounds',{}))
     N.nft(N.host_block(paths,inside))
     N.nft(N.classifier({}),ns)
     made=[];changed=False;forwarded=False
@@ -854,12 +979,15 @@ def transfer(q,st,c):
         if keep:
             I.set_port(summary['oldport'])
             forwarded=True
+        made.extend(int(key) for key in data.get('outbounds',{}))
         c.update(fresh)
     except Exception:
         if forwarded:I.set_port(N.OUTSIDE)
         if changed:write_files(previous)
         for n in reversed(made):
-            try:N.detach(n,ns);P.clear(n)
+            try:
+                N.detach(n,ns)
+                if str(n) not in data.get('outbounds',{}):P.clear(n)
             except Exception:pass
         N.apply(st)
         raise P.PairError('Не удалось завершить перенос. Проверьте службы и состояние нового входа.')

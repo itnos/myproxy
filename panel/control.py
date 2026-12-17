@@ -2,6 +2,7 @@
 import base64, fcntl, hashlib, ipaddress as ip, json, os, pwd, re, secrets, socket, socketserver, tempfile, threading, subprocess as sp, time, sys
 from pathlib import Path
 import network as N
+import exit_profile as E
 import reverse as P
 import transfer as T
 import updater as U
@@ -73,6 +74,7 @@ def manage_ssh(q):
         require(q.get('rev')==st['rev'],'Обновите данные. Настройки изменились.')
         require(type(q.get('id')) is int and q['id']>0 and str(q['id']) in st['nodes'],'Выберите выходной сервер.')
         node=st['nodes'][str(q['id'])]
+        require(not node.get('imported'),'SSH недоступен для импортированного профиля.')
         if op=='ssh_forget':
             require(q.get('confirm')==node['name'],'Подтвердите удаление сохранённого доступа.')
             node.pop('sshAccess',None)
@@ -153,9 +155,15 @@ def add(request):
 def probe(n,st):
     row=st['nodes'][str(n)]
     if n:
+        if row.get('imported'):N.start_import(n,row)
         pid,ns,_,_=N.namespace()
         N.attach(n,pid,ns)
-    try: N.tunnel_probe(n,row['ip'])
+    try:
+        if row.get('imported') or n in N.monitored(st):
+            value=N.external_ip(n,None if row.get('imported') else row['ip'])
+            N.health.record(n,row,value)
+            return value
+        N.tunnel_probe(n,row['ip'])
     except Exception: raise Reject('Тест внешнего IPv4 не пройден. Маршруты не переключались.')
     return row['ip']
 
@@ -294,11 +302,16 @@ def public(st):
         source=ip.IPv6Address(R.route('-6','2606:4700:4700::1111')[1])
         if source.is_global and not source.scope_id:out['ingress6']=str(source)
     except (RuntimeError,ValueError,KeyError,IndexError):pass
+    watching=N.monitored(st)
     for k,v in out['nodes'].items():
+        v.pop('outboundBox',None)
+        v['usage']=N.exit_usage.describe(int(k),v)
+        v['health'],v['exitIp']=N.health.read(int(k),st['nodes'][k]) if int(k) in watching else (None,None)
         entry=v.pop('sshAccess',None)
         if entry:v['ssh']={f:entry[f] for f in ('host','port','user','fingerprint','kind','locked')}
         v['sshHosts']=[x for x in (v['ip'],v.pop('v6',None)) if x]
-        v['age']=N.status(int(k))
+        if v.get('imported'):v['sshHosts']=[]
+        v['age']=None if v.get('imported') else N.status(int(k))
         if v.get('ownerKey') and v.get('externalPort',0)==54000+int(k):
             v['cleanup']=P.command('leave',v['ownerKey'])
         if v.get('relocated'):
@@ -341,6 +354,7 @@ def retire(st,n,alternative):
         if st['default']==country:st['default']=None
         st['rules']={p:v for p,v in st['rules'].items() if v!=country}
 def remove_node(q,st,n):
+    require(n not in N.referenced_nodes(st),'Сначала удалите этот сервер из правил и списков приоритетов.')
     row=st['nodes'][str(n)]
     require(q.get('confirm')==row['name'],'Введите имя удаляемого сервера.')
     if q.get('replacement') is not None:
@@ -355,7 +369,7 @@ def remove_node(q,st,n):
         try:ns=N.namespace()[1]
         except Exception:ns=None
         N.detach(n,ns)
-        P.clear(n)
+        if not row.get('imported'):P.clear(n)
     else:
         # Keep the independent Docker guard at boot even after the original exit is gone.
         _,_,paths,port=N.namespace()
@@ -369,11 +383,177 @@ def remove_node(q,st,n):
     st['rev']+=1
     N.save(st)
     return {'ok':True}
+_previews={}
+def import_list(source):
+    require(isinstance(source,str) and 0<len(source.encode())<=4_000_000,'Выберите конфигурацию до 4 МБ.')
+    source=source.strip()
+    try:
+        url=E.subscription_url(source) if source.lower().startswith('https://') else ''
+        records=E.parse_outbounds(E.subscription_text(url) if url else source)
+    except ValueError as e:raise Reject(str(e)) from None
+    return url,{r['uid']:r for r in records}
+
+def test_subscription(st,prepared):
+    # A profile from a subscription may have changed keys or transport.
+    # Test it on an unused slot. No rule can reference this temporary ID.
+    slot=next((n for n in P.candidates(st,trial=True) if str(n) not in st['nodes']),None)
+    require(slot is not None,'Нет свободного номера для проверки подписки.')
+    results={}
+    for n,node in prepared:
+        with lock:
+            P.check_slot({'nodes':{}},slot)
+            pid,ns,_,_=N.namespace()
+            N._trials.add(slot)
+        try:
+            N.start_import(slot,node)
+            N.attach(slot,pid,ns)
+            results[n]=N.external_ip(slot)
+        except Exception:
+            raise Reject('Обновлённый профиль не прошёл проверку. Прежние настройки сохранены.') from None
+        finally:
+            with lock:
+                try:N.detach(slot,ns)
+                finally:N._trials.discard(slot)
+    return results
+
+def put_imports(st,prepared,*,tested=None):
+    # Bring up eligible tunnels before committing metadata. No change to
+    # defaults, prefixes or direct routing. Recover existing imports on error.
+    old=N.settings()
+    require(st['rev']==old['rev'] and not U.running() and not T.journal().exists(),
+            'Настройки изменились. Откройте список серверов заново.')
+    changed=[]
+    try:
+        for n,node in prepared:
+            if tested is None:P.check_slot(st,n)
+            changed.append(n)
+            N.start_import(n,node)
+            st['nodes'][str(n)]=node
+            st['next']=max(st['next'],n+1)
+        if changed:
+            if tested is not None:
+                for n in changed:N.health.record(n,st['nodes'][str(n)],tested[n])
+            else:
+                pid,ns,_,_=N.namespace()
+                for n in changed:N.attach(n,pid,ns)
+            st['rev']+=1
+            N.save(st)
+        return dict(added=changed,ok=True)
+    except Exception:
+        for n in reversed(changed):
+            try:
+                if tested is not None:N.start_import(n,old['nodes'][str(n)])
+                else:N.detach(n,N.namespace()[1])
+            except Exception:N.stop_import(n)
+        raise Reject('Не удалось запустить или проверить выбранные выходы. Прежние настройки сохранены.') from None
+
+def subscriptions(st):
+    grouped={}
+    for k,row in st['nodes'].items():
+        if row.get('imported') and row.get('subscription'):
+            profile,url=T.open_outbound(row)
+            grouped.setdefault(url,[]).append((int(k),row,profile))
+    return grouped
+
+def outbound(q):
+    with lock:
+        st=N.settings()
+        require(q.get('rev')==st['rev'] and not T.journal().exists(),'Обновите список серверов.')
+    op=q['op']
+    now=time.monotonic()
+    for key in list(_previews):
+        if _previews[key][0]<=now:_previews.pop(key)
+    if op=='outbound_preview':
+        url,records=import_list(q.get('source'))
+        token=secrets.token_urlsafe(32)
+        while len(_previews)>=3:_previews.pop(next(iter(_previews)))
+        _previews[token]=(time.monotonic()+600,st['rev'],url,records)
+        return dict(token=token,subscription=bool(url),
+                    items=[dict({k:r[k] for k in ('uid','label','kind','host','port')},
+                                already=any(v.get('uid')==r['uid'] for v in st['nodes'].values())) for r in records.values()])
+    prepared=[]
+    if op=='outbound_refresh':
+        require(type(q.get('id')) is int,'Выберите сервер.')
+        group=next(((url,rows) for url,rows in subscriptions(st).items()
+                    if any(n==q['id'] for n,_,_ in rows)),None)
+        require(group,'Выберите сервер из подписки.')
+        url,rows=group
+        _,records=import_list(url)
+        for n,row,original in rows:
+            rec=records.get(row['uid'])
+            require(rec and rec['kind']==row['imported'],'В подписке отсутствует выбранный сервер. Прежние профили сохранены.')
+            addr=E.resolve_outbound(rec['host'])
+            if rec==original and row['ip']==addr:continue
+            node=dict(row,ip=addr)
+            T.store_outbound(node,rec,url)
+            prepared.append((n,node))
+    else:
+        token=q.get('token')
+        preview=_previews.get(token) if isinstance(token,str) else None
+        require(preview and preview[1]==st['rev'],'Предпросмотр устарел. Откройте конфигурацию заново.')
+        _,_,url,records=preview
+        items=q.get('items')
+        require(isinstance(items,list) and 1<=len(items)<=32-len(st['nodes']),'Можно подключить до 32 серверов.')
+        slots=P.candidates(st)
+        require(len(slots)>=len(items),'Нет свободных адресов туннелей.')
+        taken={node.get('uid') for node in st['nodes'].values()}
+        names={node['name'].lower() for node in st['nodes'].values()}
+        for item,n in zip(items,slots):
+            require(isinstance(item,dict) and set(item)=={'uid','name','code'} and
+                    all(isinstance(v,str) for v in item.values()),'Проверьте выбранные серверы.')
+            uid=item['uid'];name=item['name'].strip()
+            require(uid in records and uid not in taken,'Этот профиль уже добавлен или отсутствует в списке.')
+            require(re.fullmatch(r'[A-Za-zА-Яа-яЁё0-9 _.-]{1,32}',name) and name.lower() not in names,
+                    'Проверьте имя сервера. Имена должны отличаться.')
+            taken.add(uid);names.add(name.lower())
+            rec=records[uid]
+            node=dict(code=code(item['code']),name=name,builtIn=False,suggest=None,transport='import',
+                      v6=None,ip=E.resolve_outbound(rec['host']),imported=rec['kind'],uid=uid,subscription=bool(url))
+            T.store_outbound(node,rec,url)
+            prepared.append((n,node))
+    if any(row['imported']=='xray' for _,row in prepared):N.domain_binary(download=True)
+    tested=test_subscription(st,prepared) if op=='outbound_refresh' and prepared else None
+    with lock:
+        result=put_imports(st,prepared,tested=tested)
+        if op=='outbound_add':_previews.pop(token,None)
+        return result
+
+def refresh_subscriptions():
+    path=ROOT/'subscription-checks.json'
+    while True:
+        time.sleep(60)
+        if not busy.acquire(False):continue
+        try:
+            if U.running() or T.journal().exists():continue
+            st=N.settings()
+            try:due=json.loads(path.read_text())
+            except (OSError,ValueError):due={}
+            tick=time.time()
+            for url,group in subscriptions(st).items():
+                key=hashlib.sha256(url.encode()).hexdigest()
+                if key not in due:
+                    due[key]=tick+86400
+                    continue
+                if due[key]>tick:continue
+                try:
+                    outbound(dict(op='outbound_refresh',rev=st['rev'],id=group[0][0]))
+                    due[key]=tick+86400
+                except Exception:
+                    due[key]=tick+3600
+                    print('MyProxy: subscription update postponed',flush=True)
+                break
+            if due:put(path,json.dumps(due))
+        except Exception:pass
+        finally:busy.release()
+
+
+
 def domains(q):
     with lock:
         st=N.settings()
         require(q.get('rev')==st['rev'],'Настройки изменились. Обновите страницу.')
         d=N.domain_settings(q.get('config'))
+        N.check_targets(dict(st,domainRouting=d))
         links=T.open_xray(st)
         require(not any(r['client'] in links for r in d['rules']),
                 'Выберите клиента Amnezia. Его правила действуют и для Xray.')
@@ -383,12 +563,22 @@ def domains(q):
             require(item and isinstance(q.get('host'),str),'Выберите клиента и укажите домен или IPv4.')
             code=N.classify(item[0],st)
             if code not in st['active'] or ref in st.get('paused',[]):return dict(target='block',blocked=True)
-            def resolve(t):return 'country:'+code if t=='client' else t
+            snap=None
+            def resolve(t):
+                if N.target_nodes(t):
+                    n=N.route_node(snap,t,st['active'][code])
+                    return 'node:'+str(n) if n is not None else 'block'
+                return 'country:'+code if t=='client' else t
             def preview(config):
+                nonlocal snap
+                snap=N.snapshot(dict(st,domainRouting=dict(config,enabled=True)))
                 choice,name=N.domain_decision(config,ref,q['host'],q.get('destination',''))
                 result=dict(target=resolve(choice),name=name)
+                if N.target_nodes(choice):result['chain']=choice
                 if name is None and N.is_ipv4_item(q['host'].strip()):
-                    result['confirmed']=resolve(N.separate_routes(config)['confirmed'])
+                    t=N.separate_routes(config)['confirmed']
+                    result['confirmed']=resolve(t)
+                    if N.target_nodes(t):result['confirmedChain']=t
                 return result
             # Calculate both under the same revision. A draft is never evidence
             # that the saved route changed or that the destination responded.
@@ -435,10 +625,13 @@ def run(q):
     if op=='update_status':return dict(version=U.current(),update=U.status())
     require(not T.journal().exists(),'Служба завершает изменение настроек. Обновите данные чуть позже.')
     if op=='xray_sub':return xray_sub(q.get('token'))
-    if op in ('xray_save','xray_remove','xray_link','xray_original','xray_pause','xray_resume','xray_test','xray_rotate','add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','update_check','update_install','addresses','domains','domain_preview','settings_restore','restore'):
+    if op in ('outbound_preview','outbound_add','outbound_refresh','xray_save','xray_remove','xray_link','xray_original','xray_pause','xray_resume','xray_test','xray_rotate','add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','update_check','update_install','addresses','domains','domain_preview','settings_restore','restore'):
         if not busy.acquire(False): raise Reject('Уже выполняется другая операция. Повторите чуть позже.')
         try:
             require(not U.running(),'Идёт обновление панели. Дождитесь завершения.')
+            if op.startswith('outbound_'):
+                try:return outbound(q)
+                except ValueError:raise Reject('Не удалось проверить адрес профиля. Нужен другой публичный сервер.') from None
             if op.startswith('xray_'):return xray_manage(q)
             if op.startswith('ssh_'):return manage_ssh(q)
             if op in ('settings_restore','restore'):return restore_routes(q)
@@ -622,7 +815,9 @@ def monitor():
                     contents=N.host_block(paths,port)
                     if put(ROOT/'fresh.nft',contents) or not cmd('nft','list','table','inet','mp_fresh',soft=True): N.nft(contents)
                 peers=N.read_peers()
-                value=(pid,st['rev'],N.assignments(st,peers),peers if N.domain_enabled(st) or st.get('xray') else None)
+                if any(v.get('imported') and not N.import_ready(int(k),v) for k,v in st['nodes'].items()):stamp=None
+                st=N.snapshot(st)
+                value=(pid,st['rev'],st['_healthy'],N.assignments(st,peers),peers if N.domain_enabled(st) or st.get('xray') else None)
                 if N.domain_enabled(st) and not N.domain_ready(ns):stamp=None
                 if st.get('xray') and not N.xray_ready(st):stamp=None
                 if stamp!=value or not cmd(*ns,'nft','list','table','inet','mp_select',soft=True) or ticks%24==0:
@@ -661,6 +856,8 @@ if __name__=='__main__':
         signal.signal(signal.SIGTERM,terminate)
         threading.Thread(target=N.watch_usage,daemon=True,name='client-statistics').start()
         threading.Thread(target=monitor,daemon=True).start()
+        threading.Thread(target=N.watch_exits,daemon=True,name='exit-health').start()
+        threading.Thread(target=refresh_subscriptions,daemon=True,name='subscriptions').start()
         threading.Thread(target=WebWatchdog().watch,daemon=True,name='web-watchdog').start()
         try:server.serve_forever()
         finally:N.usage.flush()
