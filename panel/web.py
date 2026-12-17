@@ -150,7 +150,7 @@ def manage():
             res[0].set_cookie('__Host-mp-show-login','1',max_age=45,secure=True,samesite='Strict',path='/')
         return res
     q=request.get_json(silent=True)
-    if not isinstance(q,dict) or q.get('op') not in ('state','default','rule','delete','probe','activate','remove','fingerprint','add','invite','revoke','update_check','update_install','update_status',
+    if not isinstance(q,dict) or q.get('op') not in ('state','default','rule','delete','probe','activate','remove','fingerprint','add','ssh_pin','invite','revoke','update_check','update_install','update_status',
                                                     'client_add','client_rename','client_pause','client_resume','client_rotate','client_issued'): return err()
     if q['op']=='client_issued' and set(q)!={'op','rev','ref','previous','address','endpoint'}:return err()
     if q['op'].startswith('update_'):
@@ -175,7 +175,7 @@ def transfer():
         return send_control(q)
     if not isinstance(q,dict) or q.get('op') not in ('export','preview','restore','clients_preview','clients_restore',
                                                     'settings_preview','settings_plan','settings_restore','settings_reset',
-                                                    'addresses','client_delete','client_prepare'):return err()
+                                                    'addresses','client_delete','client_prepare','ssh_store','ssh_test','ssh_forget','ssh_move'):return err()
     password=q.pop('password',None)
     if not isinstance(password,str) or not 15<=len(password)<=192:return err('Укажите пароль администратора.')
     with guard:
@@ -183,10 +183,14 @@ def transfer():
         if db['must_change']:return err()
         try:ph.verify(db['hash'],password)
         except VerifyMismatchError:return err('Неверный пароль администратора.')
-    if q['op'] in ('addresses','client_delete','client_prepare'):return send_control(q)
+    if q['op'] in ('addresses','client_delete','client_prepare','ssh_store','ssh_test','ssh_forget','ssh_move'):return send_control(q)
     if q['op']=='settings_reset':
         if q.get('confirm')!='ОЧИСТИТЬ':return err('Введите ОЧИСТИТЬ для подтверждения.',400)
         return send_control(q)
+    if q.get('format')=='json':
+        if 'phrase' in q:return err('У открытой копии нет пароля архива.',400)
+        return send_control(q)
+    if q.get('format','encrypted')!='encrypted':return err('Выберите формат копии.',400)
     if not isinstance(q.get('phrase'),str) or q.get('phrase')==password:
         return err('Выберите отдельный пароль архива.')
     return send_control(q)
@@ -196,7 +200,7 @@ def send_control(q):
             s.settimeout(440)
             s.connect(SOCKET)
             s.sendall(json.dumps(q,ensure_ascii=False).encode()+b'\n')
-            q.pop('password',None)
+            for field in ('password','credential','keyPass'):q.pop(field,None)
             with s.makefile('rb') as stream: answer=json.loads(stream.readline(13*1024*1024 if q['op'] in ('export','restore','preview','clients_preview') else 500000))
         return jsonify(answer),400 if answer.get('error') else 200
     except Exception:

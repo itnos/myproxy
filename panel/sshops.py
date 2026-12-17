@@ -1,8 +1,49 @@
-"""Unprivileged SSH transport. Server key must match before password authentication."""
-import base64, hashlib, hmac, ipaddress, json, os, socket, sys, paramiko, logging
+"""Unprivileged, pinned SSH transport. No private key files or SSH agent."""
+import base64, hashlib, hmac, io, ipaddress, json, re, socket, sys, paramiko, logging
+from cryptography.hazmat.primitives import serialization as ser
+from cryptography.hazmat.primitives.asymmetric import rsa,ec,ed25519
 from pathlib import Path
 logging.disable(logging.CRITICAL)
 here=Path(__file__).resolve().parent
+class BadKey(Exception):pass
+
+def private_key(value,phrase):
+    # Parse only in memory. Never try a rejected key or a public certificate as a password.
+    value=value.strip()
+    if not value.startswith('-----BEGIN '):
+        raise BadKey('Для SSH нужен закрытый ключ. Файла .pub или сертификата без ключа недостаточно.')
+    match=re.fullmatch(r'(-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----\s.+?-----END \2-----)(?:\s+([^\r\n]+))?',value,re.S)
+    if not match:raise BadKey('Вставьте весь закрытый SSH-ключ, включая строки BEGIN и END.')
+    try:
+        raw=(match[1]+'\n').encode()
+        load=ser.load_ssh_private_key if match[2].startswith('OPENSSH ') else ser.load_pem_private_key
+        secret=load(raw,password=phrase.encode() if phrase else None)
+        types={ed25519.Ed25519PrivateKey:paramiko.Ed25519Key,rsa.RSAPrivateKey:paramiko.RSAKey,ec.EllipticCurvePrivateKey:paramiko.ECDSAKey}
+        cls=next(v for k,v in types.items() if isinstance(secret,k))
+        decoded=secret.private_bytes(ser.Encoding.PEM,ser.PrivateFormat.OpenSSH,ser.NoEncryption())
+        key=cls.from_private_key(io.StringIO(decoded.decode()))
+        if match[3]:
+            cert=paramiko.pkey.PublicBlob.from_string(match[3])
+            if cert.key_type!=key.get_name()+'-cert-v01@openssh.com':raise ValueError()
+            key.public_blob=cert
+        return key
+    except Exception:
+        raise BadKey('Не удалось прочитать SSH-ключ. Проверьте формат, пароль ключа и сертификат, если он указан.') from None
+
+def authenticate(tr,req):
+    value=req.pop('password')
+    phrase=req.pop('keyPass','')
+    if re.match(r'\s*(?:-+BEGIN|PuTTY-User-Key-File-|ssh-\S+\s|ecdsa-\S+\s|sk-\S+\s)',value) or '\n' in value or '\r' in value or 'PRIVATE KEY' in value:
+        key=private_key(value,phrase)
+        tr.auth_publickey(req['user'],key)
+        kind='certificate' if key.public_blob else 'key'
+    else:
+        if phrase or not 0<len(value)<=512:raise BadKey('Проверьте пароль или вставьте закрытый ключ SSH целиком.')
+        tr.auth_password(req['user'],value,fallback=False)
+        kind='password'
+    if not tr.is_authenticated():raise paramiko.AuthenticationException()
+    return kind
+
 def connect(req):
     address=str(ipaddress.ip_address(req['host']))
     with socket.create_connection((address,req['port']),timeout=9) as sock:
@@ -15,10 +56,14 @@ def connect(req):
                 return {'fingerprint':fp,'algorithm':key.get_name()}
             if not hmac.compare_digest(fp,req['fingerprint']):
                 return {'error':'Ключ SSH изменился. Привязка остановлена.'}
-            tr.auth_password(req['user'],req.pop('password'),fallback=False)
+            kind=authenticate(tr,req)
+            if req['op']=='check':return {'kind':kind}
             payload=req['payload']
-            payload.update(host=address,relay=(here/'relay.py').read_text(),profile=(here/'exit_profile.py').read_text(),
-              bin={n:base64.b64encode((here/'bin'/n).read_bytes()).decode() for n in ('musl','awg','amneziawg-go')})
+            payload.update(host=address,relay=(here/'relay.py').read_text(),profile=(here/'exit_profile.py').read_text())
+            if req['op']=='move':
+                payload['move']=(here/'reverse_exit.py').read_text()
+            else:
+                payload['bin']={n:base64.b64encode((here/'bin'/n).read_bytes()).decode() for n in ('musl','awg','amneziawg-go')}
             payload['bootstrap']=(here/'exit_install.py').read_text()
             with tr.open_session(timeout=10) as chan:
                 chan.settimeout(380)
@@ -33,9 +78,11 @@ def connect(req):
                     if not piece: break
                     output+=piece
                 if len(output)>2048 or chan.recv_exit_status()!=0:
+                    if req['op']=='move':return {'error':'Не удалось подтвердить переезд. Проверьте канал, адреса и права root или sudo -n на выходе.'}
                     return {'error':'Установка не завершилась. Проверьте root или sudo -n, IPv6, TUN и наличие свободного канала.'}
-                return json.loads(output)
+                return dict(json.loads(output),kind=kind)
 if __name__=='__main__':
     try: print(json.dumps(connect(json.load(sys.stdin))))
-    except paramiko.AuthenticationException: print(json.dumps({'error':'Сервер отклонил вход SSH. Проверьте логин и пароль.'}))
+    except BadKey as e: print(json.dumps({'error':str(e)}))
+    except paramiko.AuthenticationException: print(json.dumps({'error':'Сервер отклонил вход SSH. Проверьте логин, пароль или ключ.'}))
     except Exception: print(json.dumps({'error':'Нет доступа по SSH или сервер несовместим. При блокировке IPv4 укажите IPv6.'}))

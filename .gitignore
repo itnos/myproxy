@@ -1,6 +1,8 @@
 __pycache__/
 *.pyc
 *.mpbackup
+myproxy-*-open.json
+ssh-vault.key
 .DS_Store
 *.key
 *.pem

@@ -88,16 +88,22 @@ def fixture(root):
     N.save(st)
     return st,events,clients,files
 
-def main(root):
+def main(root,plain=False):
     original,events,clients,files=fixture(root)
     phrase=secrets.token_urlsafe(24)
     raw=T.serial(original)
-    archive=C.run(dict(op='export',phrase=phrase,rev=7))['archive']
+    args=dict(format='json') if plain else dict(phrase=phrase)
+    archive=C.run(dict(op='export',rev=7,**args))['archive']
+    if plain:
+        assert json.loads(archive)['routes']==original and phrase not in archive
+        refused(T.read_archive,dict(archive=archive,phrase=phrase))
+        refused(T.read_archive,dict(archive=archive.replace('IL-01','IL-03'),**args))
+        refused(T.read_archive,dict(archive='{"time":0,'+archive[1:],**args))
     clients['10.8.1.5']=('CZ-New','test')
     live=copy.deepcopy(clients)
     T.live_files=lambda:(_ for _ in ()).throw(AssertionError('Do not read client profiles'))
     def call(op='settings_preview',**kwargs):
-        q=dict(op=op,archive=archive,phrase=phrase,rev=N.settings()['rev'])
+        q=dict(op=op,archive=archive,rev=N.settings()['rev'],**args)
         q.update(kwargs)
         return C.run(q)
     def plan(sel):return call('settings_plan',selection=sel)
@@ -256,6 +262,177 @@ def main(root):
     assert runtime[other]=='10.8.1.4'
     print('PASS individual missing profile, stale preview, add-only rollback, occupied IP retained, no server key replacement')
 
+def route_snapshot(root,plain):
+    old,events,clients,files=fixture(root)
+    person=next(iter(T.profile_parts(files)[1]))
+    d=dict(enabled=True,default='direct',unknown='block',confirmed='country:CZ',
+           lists=[dict(id='a',name='Пример',subdomains=True,domains=['example.org','1.1.1.1']),
+                  dict(id='b',name='Сеть',subdomains=False,domains=['1.0.0.0/24'])],
+           rules=[dict(list='a',client='',target='country:IL'),dict(list='a',client=person,target='country:CZ'),
+                  dict(list='b',client='',target='block')])
+    old['domainRouting']=d
+    N.save(old)
+    args=dict(format='json') if plain else dict(phrase=secrets.token_urlsafe(24))
+    saved=C.run(dict(op='export',rev=7,**args))
+    args['archive']=saved['archive']
+    assert saved['routing']==dict(servers=3,prefixes=3,default='IL',lists=2,personal=1,shared=2,enabled=True,direct=True)
+    assert T.read_archive(args)['routes']==old
+    if plain:
+        rows=json.loads(args['archive'])['overview']['Правила']
+        assert rows[0]=={'Список':'Пример','Для кого':'IL-A','Выход':'CZ · CZ-03'}
+    else:assert 'example.org' not in args['archive']
+    def request(op,**kw):return C.run(dict(op=op,rev=N.settings()['rev'],**args,**kw))
+    def plan(sel):return request('settings_plan',selection=sel)['token']
+    def apply(sel,token):return request('settings_restore',selection=sel,confirm=True,token=token)
+    C.run(dict(op='settings_reset',rev=7,confirm='ОЧИСТИТЬ'))
+    assert request('settings_preview')['routing']==saved['routing']
+    sel=dict(choice(['1','3','4'],list(old['rules']),True),domains=True)
+    active=dict(sel,resumeRouting=True,allowDirect=True)
+    refused(plan,dict(active,allowDirect=False))
+    refused(plan,dict(active,domains=False))
+    refused(apply,active,plan(sel))
+    apply(sel,plan(sel))
+    current=N.settings()
+    assert current['domainRouting']==dict(d,enabled=False)
+    assert all(current[k]==old[k] for k in ('nodes','active','rules','default'))
+    active=dict(choice(),domains=True,resumeRouting=True,allowDirect=True)
+    token=plan(active)
+    downloads=[]
+    def binary(download=False):
+        if download:downloads.append(True)
+        elif not downloads:raise N.DomainError('Not present')
+        return root/'router'
+    with patch.object(N,'domain_binary',side_effect=binary),patch.object(N,'apply') as install:
+        refused(apply,active,'stale')
+        assert not downloads
+        apply(active,token)
+        assert downloads==[True] and install.call_args.args[0]['domainRouting']==d
+    assert N.settings()['domainRouting']==d
+    assert N.domain_decision(d,person,'example.org')[0]=='country:CZ'
+    assert N.domain_decision(d,'f'*24,'example.org')[0]=='country:IL'
+    print('PASS routing snapshot, consent, safe default, preview binding and resume',saved['format'])
+
+def add_with_ssh(root):
+    st,events,clients,files=fixture(root)
+    pin='SHA256:'+key()[:-1]
+    private=key()
+    for n,remember in [(6,True),(7,False)]:
+        value=secrets.token_urlsafe(24)
+        data=dict(n=n,v4='8.8.4.'+str(n),v6='2606:4700:4700::'+str(n),pub=public(key()),kind='password')
+        with patch.object(C,'user_ssh',return_value=data) as transport,patch.object(P,'candidates',return_value=[n]), \
+             patch.object(P,'keypair',return_value=(private+'\n',public(private))):
+            request=dict(op='add',name='FR-0'+str(n),host=data['v6'],user='root',port=2222,code='FR',prefix='FR',
+                         fingerprint=pin,credential=value,remember=remember)
+            assert C.run(request)['added']==n and 'credential' not in request
+            sent=transport.call_args.args[0]
+            assert sent['password']==value and value not in json.dumps(sent['payload'])
+            node=N.settings()['nodes'][str(n)]
+            assert ('sshAccess' in node)==remember and value not in N.CONF.read_text()
+            if remember:assert T.open_ssh(node)['secret']==value
+    assert N.settings()['active']==st['active']
+    print('PASS adding an SSH exit with saved and one-time login, original routes unchanged')
+
+def access_roundtrip(root):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import BestAvailableEncryption,PrivateFormat
+    st,events,clients,files=fixture(root)
+    pin='SHA256:'+key()[:-1]
+    secret=secrets.token_hex(24)
+    phrase=secrets.token_hex(24)
+    pinpass=secrets.token_hex(12)
+    private=Ed25519PrivateKey.generate().private_bytes(Encoding.PEM,PrivateFormat.OpenSSH,
+                                                     BestAvailableEncryption(pinpass.encode())).decode()
+    def run(op,**kw):return C.run(dict(op=op,rev=N.settings()['rev'],**kw))
+    def store(n,value,protected=False):
+        args=dict(id=n,user='root',port=2222,credential=value,host=st['nodes'][str(n)]['ip'],fingerprint=pin)
+        if protected:args['keyPass']=pinpass
+        with patch.object(C,'user_ssh',return_value=dict(kind='key' if protected else 'password')):
+            run('ssh_store',**args)
+    with patch.object(C,'user_ssh',return_value={'fingerprint':pin}) as transport:
+        assert run('ssh_pin',id=1,host='1.1.1.1',port=22)['fingerprint']==pin
+        refused(run,'ssh_pin',id=1,host='9.9.9.9',port=22)
+        assert transport.call_count==1
+    store(1,secret)
+    store(3,private,True)
+    assert not events
+    stored=N.settings()
+    keyfile=root/'ssh-vault.key'
+    assert keyfile.stat().st_mode&0o777==0o600
+    assert all(k not in N.CONF.read_text() for k in (secret,pinpass,private.splitlines()[1]))
+    entry=stored['nodes']['1']['sshAccess']
+    with patch.object(N,'status',return_value=1),patch.object(P,'command',return_value='ok'),patch.object(C.I,'endpoint',return_value=None),patch.object(C.U,'status',return_value={}):
+        public_state=run('state')
+    assert public_state['nodes']['1']['ssh']['kind']=='password'
+    assert all(x not in json.dumps(public_state) for x in (secret,pinpass,entry['box'],'sshAccess'))
+    with patch.object(C,'user_ssh',return_value=dict(kind='password')) as transport:
+        run('ssh_test',id=1,host='9.9.9.9',port=22,fingerprint='other',user='nobody')
+        sent=transport.call_args.args[0]
+        assert sent==dict(op='check',host='1.1.1.1',port=2222,user='root',password=secret,keyPass='',fingerprint=pin)
+        refused(run,'ssh_move',id=1,confirm='IL-01')
+        assert transport.call_count==1
+    bad=copy.deepcopy(stored['nodes']['1']);bad['sshAccess']['user']='other'
+    refused(T.open_ssh,bad)
+    with patch.object(C,'user_ssh',side_effect=C.Reject('SSH denied')):
+        refused(run,'ssh_store',id=1,host='1.1.1.1',port=22,fingerprint=pin,user='root',credential='another')
+    assert N.settings()==stored
+    with patch.object(T.time,'time',return_value=int(time.time())):
+        plain=run('export',format='json')
+        encrypted=run('export',phrase=phrase)
+    assert plain['sshCount']==2 and all(x not in plain['archive'] for x in (pinpass,entry['box'],'sshAccess'))
+    assert json.loads(plain['archive'])['ssh']['1']['secret']==secret
+    assert json.loads(plain['archive'])['ssh']['3']['secret']==private
+    wire=base64.b64decode(encrypted['archive'])[len(T.MAGIC):]
+    raw=T.AESGCM(T.derive(phrase,wire[:16])).decrypt(wire[16:28],wire[28:],T.MAGIC)
+    assert raw==plain['archive'].encode()
+    print('PASS decrypted bytes match downloaded JSON including password, private key and all routes')
+    assert encrypted['sshCount']==2 and secret not in encrypted['archive']
+    copy_args=dict(archive=encrypted['archive'],phrase=phrase)
+    data=T.read_archive(copy_args)
+    assert data==T.read_archive(dict(archive=plain['archive'],format='json'))
+    assert data['ssh']['1']['secret']==secret and data['ssh']['3']['locked'] and pinpass not in json.dumps(data)
+    run('ssh_forget',id=1,confirm='IL-01')
+    assert 'sshAccess' not in N.settings()['nodes']['1']
+    copy_args=dict(archive=plain['archive'],format='json')
+    info=run('settings_preview',**copy_args)
+    assert info['servers'][0]['action']=='access' and secret not in json.dumps(info)
+    sel=choice(['1'])
+    review=run('settings_plan',**copy_args,selection=sel)
+    assert secret not in json.dumps(review)
+    run('settings_restore',**copy_args,selection=sel,confirm=True,token=review['token'])
+    assert not events and T.open_ssh(N.settings()['nodes']['1'])['secret']==secret
+    run('settings_reset',confirm='ОЧИСТИТЬ')
+    copy_args=dict(archive=encrypted['archive'],phrase=phrase)
+    oldkey=keyfile.read_bytes();keyfile.unlink()
+    N.put(root/'gateway','1.0.0.1')
+    fresh=key()
+    current=[dict(zip(T.FILES,[f'[Interface]\nAddress = 10.8.1.0/24\nListenPort = 50501\nPrivateKey = {fresh}\n',
+                                   '[]',fresh,public(fresh),key()]))]
+    T.live_files=lambda:copy.deepcopy(current[0])
+    T.write_files=lambda value:current.__setitem__(0,copy.deepcopy(value))
+    P.candidates=lambda st:list(range(1,221))
+    move=run('preview',**copy_args)
+    assert move['sshCount']==2 and not keyfile.exists() and secret not in json.dumps(move)
+    run('restore',**copy_args,token=move['token'],clients=[v['id'] for v in move['profiles']],confirm=P.gateway())
+    moved=N.settings()['nodes']
+    assert keyfile.read_bytes()!=oldkey and T.open_ssh(moved['1'])['secret']==secret
+    assert T.open_ssh(moved['3'])['secret']==private and 'sshAccess' not in moved['4']
+    with patch.object(C,'user_ssh',return_value=dict(kind='password',moved=True)) as transport:
+        refused(run,'ssh_move',id=1,confirm='CZ-03')
+        assert not transport.called
+        run('ssh_move',id=1,confirm='IL-01',payload={'wrong':'ignored'})
+        sent=transport.call_args.args[0]
+        assert sent['op']=='move' and sent['fingerprint']==pin and sent['password']==secret
+        assert sent['payload']==dict(n=1,owner=moved['1']['ownerKey'],transport='ssh6',exit='1.1.1.1',
+                                     gateway=P.gateway(),peer='2606:4700:4700::1001')
+        assert not N.settings()['nodes']['1'].get('relocated') and N.settings()['nodes']['3']['relocated']
+    print('PASS SSH save, metadata only, pinning, access-only recovery, encrypted move, fresh vault, explicit channel change')
+
 if __name__=='__main__':
     with tempfile.TemporaryDirectory() as d,patch('subprocess.run',side_effect=AssertionError('External command')):
-        main(Path(d))
+        add_with_ssh(Path(d))
+    with tempfile.TemporaryDirectory() as d,patch('subprocess.run',side_effect=AssertionError('External command')):
+        access_roundtrip(Path(d))
+    for plain in (False,True):
+        for test in (main,route_snapshot):
+            with tempfile.TemporaryDirectory() as d,patch('subprocess.run',side_effect=AssertionError('External command')):
+                test(Path(d),plain)

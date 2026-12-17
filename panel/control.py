@@ -53,6 +53,64 @@ def pinned(request,st):
     host=netparse(request.get('host',''),st); port=request.get('port')
     require(type(port)==int and 1<=port<=65535,'Проверьте порт SSH.')
     return {'host':host,'port':port,'op':request['op']}
+def ssh_login(q):
+    value=q.pop('credential',q.pop('password',''))
+    phrase=q.pop('keyPass','')
+    require(isinstance(q.get('user'),str) and re.fullmatch(r'[a-z_][a-z0-9_-]{0,30}',q['user'])
+            and isinstance(value,str) and 0<len(value.encode())<=10240 and isinstance(phrase,str) and len(phrase)<=512
+            and isinstance(q.get('fingerprint'),str) and re.fullmatch('SHA256:[A-Za-z0-9+/]{43}',q['fingerprint']),
+            'Проверьте пользователя, пароль или ключ SSH и отпечаток.')
+    return dict(user=q['user'],password=value,keyPass=phrase,fingerprint=q['fingerprint'])
+
+def remember(node,ssh,kind):
+    T.store_ssh(node,dict(host=ssh['host'],port=ssh['port'],user=ssh['user'],fingerprint=ssh['fingerprint'],
+                          secret=ssh['password'],locked=bool(ssh['keyPass']),kind=kind))
+
+def manage_ssh(q):
+    op=q['op']
+    with lock:
+        st=N.settings()
+        require(q.get('rev')==st['rev'],'Обновите данные. Настройки изменились.')
+        require(type(q.get('id')) is int and q['id']>0 and str(q['id']) in st['nodes'],'Выберите выходной сервер.')
+        node=st['nodes'][str(q['id'])]
+        if op=='ssh_forget':
+            require(q.get('confirm')==node['name'],'Подтвердите удаление сохранённого доступа.')
+            node.pop('sshAccess',None)
+            st['rev']+=1;N.save(st)
+            return {'ok':True}
+        if op in ('ssh_test','ssh_move'):
+            require('sshAccess' in node,'Доступ SSH ещё не сохранён.')
+            if op=='ssh_move':
+                require(q.get('confirm')==node['name'] and node.get('relocated') is True
+                        and node.get('externalPort')==54000+q['id'],'Подтвердите имя переносимого выхода.')
+                cfg=json.loads((path(q['id'])/'settings.json').read_text())
+                require(cfg['transport']==node['transport'],'Проверьте транспорт канала.')
+                move=dict(n=q['id'],transport=cfg['transport'],gateway=P.gateway(),owner=node['ownerKey'],
+                          peer=cfg['v6'] if cfg['transport']=='ssh6' else P.gateway(),exit=node['ip'])
+            entry=T.open_ssh(node)
+            # Never allow a request to redirect the saved credential or override its host pin.
+            q=dict(host=entry['host'],port=entry['port'],user=entry['user'],credential=entry['secret'],
+                   fingerprint=entry['fingerprint'],keyPass=q.get('keyPass','') if entry['locked'] else '')
+        require(q.get('host') and q['host'] in (node['ip'],node.get('v6')),'Выберите адрес этого сервера.')
+        ssh=pinned(dict(host=q['host'],port=q.get('port'),op='fingerprint' if op=='ssh_pin' else 'check'),{'nodes':{}})
+        if op!='ssh_pin':ssh.update(ssh_login(q))
+        if op=='ssh_move':ssh.update(op='move',payload=move)
+    result=user_ssh(ssh)
+    if op=='ssh_pin':return result
+    require(result.get('kind') in ('key','certificate','password'),'Проверка SSH не пройдена.')
+    if op=='ssh_move':
+        require(result.get('moved') is True,'Переезд не подтверждён. Проверьте выход.')
+        with lock:
+            require(N.settings()['rev']==st['rev'],'Настройки изменились. Проверьте состояние выхода.')
+            node.pop('relocated',None)
+            st['rev']+=1;N.save(st)
+    if op=='ssh_store':
+        with lock:
+            require(N.settings()['rev']==st['rev'],'Обновите данные и повторите проверку.')
+            remember(node,ssh,result['kind'])
+            st['rev']+=1;N.save(st)
+    return {'ok':True}
+
 def add(request):
     with lock:
         st=N.settings()
@@ -63,14 +121,15 @@ def add(request):
         isnew=target not in st['active']
         p=prefix(request['prefix']) if isnew else None
         require(not p or p not in st['rules'],'Этот префикс уже используется.')
-        require(re.fullmatch(r'[a-z_][a-z0-9_-]{0,30}',request['user']) and 0<len(request['password'])<=512 and re.fullmatch('SHA256:[A-Za-z0-9+/]{43}',request['fingerprint']),'Проверьте данные SSH и отпечаток.')
+        login=ssh_login(request)
+        require(type(request.get('remember',False)) is bool,'Проверьте выбор сохранения SSH.')
+        if request.get('remember'):T.vault_key(True)
         slots=P.candidates(st)
         _,local6=R.route('-6','2606:4700:4700::1111')
         private,pub=P.keypair()
         keys=P.shared()
-        ssh.update(user=request['user'],password=request.pop('password'),fingerprint=request['fingerprint'],
-                   payload=dict(peer6=local6,slots=slots,peerkey=pub,shared=keys))
-    data=user_ssh(ssh); ssh.clear()
+        ssh.update(**login,payload=dict(peer6=local6,slots=slots,peerkey=pub,shared=keys))
+    data=user_ssh(ssh)
     with lock:
         st=N.settings()
         v4=netparse(data['v4'],st);v6=netparse(data['v6'],st)
@@ -83,6 +142,7 @@ def add(request):
             P.configure(n,cfg,private,R.key(data['pub']),keys)
             P.start(n)
             st['nodes'][str(n)]=dict(name=title,code=target,ip=v4,v6=v6,builtIn=False,suggest=p,transport='ssh6',ownerKey=P.fingerprint(pub),externalPort=cfg['peerport'])
+            if request.get('remember'):remember(st['nodes'][str(n)],ssh,data['kind'])
             st['next']=max(st['next'],n+1); st['rev']+=1
             N.save(st)
         except Exception:
@@ -115,7 +175,9 @@ def public(st):
         if source.is_global and not source.scope_id:out['ingress6']=str(source)
     except (RuntimeError,ValueError,KeyError,IndexError):pass
     for k,v in out['nodes'].items():
-        v.pop('v6',None)
+        entry=v.pop('sshAccess',None)
+        if entry:v['ssh']={f:entry[f] for f in ('host','port','user','fingerprint','kind','locked')}
+        v['sshHosts']=[x for x in (v['ip'],v.pop('v6',None)) if x]
         v['age']=N.status(int(k))
         if v.get('ownerKey') and v.get('externalPort',0)==54000+int(k):
             v['cleanup']=P.command('leave',v['ownerKey'])
@@ -225,14 +287,29 @@ def domains(q):
         update(st)
         return dict(saved=True)
 
+def restore_routes(q):
+    # A fresh ingress may not have sing-box yet. Validate the entire plan first,
+    # then recheck it after downloading, without stopping the monitoring loop.
+    for retry in (False,True):
+        if retry:N.domain_binary(download=True)
+        with lock:
+            require(not T.journal().exists() and not U.running(),'Дождитесь завершения текущей операции.')
+            st=N.settings()
+            require(q.get('rev')==st['rev'],'Конфигурация уже изменилась. Обновите страницу.')
+            try:return T.transfer(q,st,sys.modules[__name__])
+            except T.RouterMissing:
+                if retry:raise Reject('Не удалось подготовить маршрутизацию. Настройки не изменены.')
+
 def run(q):
     op=q['op']
     if op=='update_status':return dict(version=U.current(),update=U.status())
     require(not T.journal().exists(),'Служба завершает изменение настроек. Обновите данные чуть позже.')
-    if op in ('add','fingerprint','update_check','update_install','addresses','domains','domain_preview'):
+    if op in ('add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','update_check','update_install','addresses','domains','domain_preview','settings_restore','restore'):
         if not busy.acquire(False): raise Reject('Уже выполняется другая операция. Повторите чуть позже.')
         try:
             require(not U.running(),'Идёт обновление панели. Дождитесь завершения.')
+            if op.startswith('ssh_'):return manage_ssh(q)
+            if op in ('settings_restore','restore'):return restore_routes(q)
             if op in ('domains','domain_preview'):return domains(q)
             if op=='addresses':return I.save_endpoint(q,sys.modules[__name__])
             if op=='update_check':return U.check()
@@ -257,8 +334,8 @@ def run(q):
         if op=='invite':
             return P.invite(q,st,sys.modules[__name__])
         if op=='revoke':return P.revoke(q)
-        if op in ('export','restore','preview','clients_preview','clients_restore',
-                  'settings_preview','settings_plan','settings_restore','settings_reset'):
+        if op in ('export','preview','clients_preview','clients_restore',
+                  'settings_preview','settings_plan','settings_reset'):
             return T.transfer(q,st,sys.modules[__name__])
         if op in ('activate','remove','probe'):
             n=q.get('id')

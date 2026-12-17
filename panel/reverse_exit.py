@@ -4,7 +4,6 @@ from pathlib import Path
 import relay as R
 import exit_profile as E
 from exit_profile import require
-from fetch_tools import ensure
 
 def address(s):
     a=ip.IPv4Address(s)
@@ -29,6 +28,7 @@ def register(gateway,addr,ticket,pub,used,token):
     for line in result['shared'].splitlines():R.key(line)
     return result
 def join(gateway,addr,ticket):
+    from fetch_tools import ensure
     require(re.fullmatch(r'[0-9a-f]{20}',ticket),'Неверная ссылка установки.')
     E.deps()
     dev,source=R.route('-4',gateway)
@@ -69,10 +69,12 @@ def locate(fp):
     state=R.state()
     require(state['role']=='eu' and R.UNIT.read_text().startswith('# '+R.OWNER+'\n'),'Проверьте службу выхода.')
     return n,pk,state
-def move(gateway,n,transport,peer,fp):
+def move(gateway,n,transport,peer,fp,*,verified_exit=None):
     E.ident(n)
     slot,pk,old=locate(fp)
     require(slot in (None,n),'Не совпадает номер профиля.')
+    if verified_exit is not None:
+        require(slot==n and old['v4']==verified_exit,'Не совпадает выход или номер канала.')
     new=E.config(n,transport,peer)
     require(new['v4']==old['v4'],'IPv4 выхода изменился.')
     if transport=='reverse4':require(peer==gateway,'Проверьте адрес входа.')
@@ -91,8 +93,9 @@ def move(gateway,n,transport,peer,fp):
     cfg=R.render(new,pk,keys)
     R.nft(new,True)
     oldcfg=R.CFG.read_text()
-    print('Профиль',R.IF,'· новый адрес входа',peer,'· ключ входа',fp)
-    if input('Переключить только этот канал? Введите MOVE ')!='MOVE':return
+    if verified_exit is None:
+        print('Профиль',R.IF,'· новый адрес входа',peer,'· ключ входа',fp)
+        if input('Переключить только этот канал? Введите MOVE ')!='MOVE':return
     if slot is None:original=(R.B/'node.py').read_bytes()
     try:
         if slot is None:R.put(R.B/'node.py',Path(R.__file__).read_bytes(),0o700)
@@ -103,7 +106,7 @@ def move(gateway,n,transport,peer,fp):
         R.put(R.CFG,oldcfg);R.save(old);R.nft(old)
         R.cmd('systemctl','restart',R.UNIT.name,timeout=60,soft=True)
         raise
-    print('Проверьте внешний адрес этого выхода на новой панели.')
+    if verified_exit is None:print('Проверьте внешний адрес этого выхода на новой панели.')
 def leave(fp):
     slot,pk,c=locate(fp)
     require(slot is not None,'Для исходной связки используйте её собственный установщик.')

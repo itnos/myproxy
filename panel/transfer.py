@@ -1,4 +1,4 @@
-"""Versioned, authenticated snapshots. No tar extraction or configuration from the old OS."""
+"""Versioned snapshots. Only the password-protected format authenticates its contents."""
 import base64,copy,hashlib,hmac,ipaddress as ip,json,os,re,secrets,struct,subprocess,time,zlib
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
@@ -10,6 +10,8 @@ import ingress as I
 from reverse import check
 
 MAGIC=b'MyProxy-transfer-1\n'
+JSON_FORMAT='MyProxy-JSON-1'
+MAX_SNAPSHOT=8*1024*1024
 FILES=('awg0.conf','clientsTable','wireguard_server_private_key.key','wireguard_server_public_key.key','wireguard_psk.key')
 def destination(name):
     # The archive uses stable names, even when the new installation chose different names.
@@ -19,16 +21,90 @@ def derive(p,s):
     return hashlib.scrypt(p.encode(),salt=s,n=65536,r=8,p=1,maxmem=128*1024*1024,dklen=32)
 def seal(data,password):
     salt=os.urandom(16);nonce=os.urandom(12)
-    body=json.dumps(data,ensure_ascii=False,separators=(',',':')).encode()
-    check(len(body)<8*1024*1024,'Архив слишком велик для панели.')
+    body=plain_copy(data).encode()
     return base64.b64encode(MAGIC+salt+nonce+AESGCM(derive(password,salt)).encrypt(nonce,body,MAGIC)).decode()
 def unseal(blob,password):
     try:
         data=base64.b64decode(blob,validate=True)
         if not data.startswith(MAGIC):raise ValueError()
         data=data[len(MAGIC):]
-        return json.loads(AESGCM(derive(password,data[:16])).decrypt(data[16:28],data[28:],MAGIC))
+        body=AESGCM(derive(password,data[:16])).decrypt(data[16:28],data[28:],MAGIC)
+        return unpack(body,legacy=True)
     except Exception:raise P.PairError('Пароль архива неверный или файл повреждён.')
+
+def archive_format(q):
+    fmt=q.get('format','encrypted')
+    check(fmt in ('encrypted','json'),'Выберите формат копии.')
+    if fmt=='json':
+        check('phrase' not in q,'У открытой копии нет пароля архива.')
+    else:check(isinstance(q.get('phrase'),str),'Укажите пароль архива.')
+    return fmt
+
+def snapshot_hash(value):
+    # Detect accidental edits. A checksum cannot authenticate an unencrypted file.
+    raw=json.dumps(value,sort_keys=True,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+def overview(data):
+    st=data['routes']
+    def label(code):
+        if not code:return 'Блокировка'
+        node=st['nodes'].get(str(st['active'].get(code)))
+        return code+' · '+(node['name'] if node else 'нет выхода, блокировка')
+    result={'Выход без префикса':label(st['default']),
+            'Префиксы':{p+'-':label(code) for p,code in st['rules'].items()},
+            'Доступ SSH':{st['nodes'][k]['name']:'ssh → '+k+' → secret' for k in data.get('ssh',{})}}
+    if 'domainRouting' not in st:return result
+    d=N.separate_routes(st['domainRouting'])
+    names={g['id']:g['name'] for g in d['lists']}
+    clients={N._ref(v['clientId']):v['userData'].get('clientName') for v in json.loads(data['amnezia'][FILES[1]])
+             if isinstance(v['clientId'],str)}
+    def exit_name(t):
+        if t.startswith('country:'):return label(t[8:])
+        return {'client':'Шлюз клиента','block':'Блокировка','direct':'Напрямую','paused':'Приостановлено'}[t]
+    result['Маршрутизация по доменам и IP']='Включена' if d['enabled'] else 'Выключена'
+    result['Правила']=[{'Список':names[r['list']],
+        'Для кого':(clients.get(r['client']) or r['client']) if r['client'] else 'Все клиенты',
+        'Выход':exit_name(r['target'])} for r in sorted(d['rules'],key=lambda r:not r['client'])]
+    result['Если правило не подошло']={'Домен виден':exit_name(d['default']),
+        'HTTP по IP':exit_name(d['confirmed']),'HTTPS по IP и остальные случаи':exit_name(d['unknown'])}
+    return result
+
+def plain_copy(data):
+    # This one document is both the open download and the plaintext passed to AES-GCM.
+    doc={'format':JSON_FORMAT,'overview':overview(data),**data}
+    doc['sha256']=snapshot_hash(doc)
+    text=json.dumps(doc,ensure_ascii=False,indent=2,allow_nan=False)+'\n'
+    # Leave room for escaping the file in /api/transfer and for the selection.
+    check(len(text.encode())<MAX_SNAPSHOT and len(json.dumps(text,ensure_ascii=False).encode())<11*1024*1024,
+          'Копия слишком велика для панели.')
+    return text
+
+def read_archive(q):
+    fmt=archive_format(q)
+    text=q.get('archive')
+    check(isinstance(text,str) and 0<len(text.encode())<=12*1024*1024,'Выберите файл копии до 12 МиБ.')
+    return unseal(text,q['phrase']) if fmt=='encrypted' else unpack(text)
+
+def unpack(text,legacy=False):
+    def unique(pairs):
+        obj=dict(pairs)
+        if len(obj)!=len(pairs):raise ValueError()
+        return obj
+    try:
+        doc=json.loads(text,object_pairs_hook=unique)
+        if not isinstance(doc,dict):raise ValueError()
+        if legacy and 'format' not in doc and 'ssh' not in doc:return doc
+        expected=doc.pop('sha256',None)
+        if not isinstance(expected,str) or not re.fullmatch('[a-f0-9]{64}',expected):raise ValueError()
+        if doc.get('format')!=JSON_FORMAT or type(doc.get('version')) is not int or doc['version']!=1:raise ValueError()
+        if set(doc)!={'format','overview','version','time','gateway','published','routes','peers','amnezia','ssh'}:raise ValueError()
+        if not all(isinstance(doc[k],dict) for k in ('routes','peers','amnezia','overview','ssh')):raise ValueError()
+        if not hmac.compare_digest(expected,snapshot_hash(doc)):raise ValueError()
+        del doc['format'],doc['overview']
+        return doc
+    except (TypeError,ValueError,OverflowError,RecursionError):
+        raise P.PairError('Это не открытая копия MyProxy или файл изменён. Выберите исходный JSON.') from None
 def live_files():
     result={}
     for name in FILES:
@@ -48,8 +124,89 @@ def link_keys(st):
         peers[key]=dict(sk=v['PrivateKey'],pub=v['PublicKey'],keys=[v['PresharedKey'],v['HeaderProtectionKey']],
                        oldport=cfg['peerport'],local=cfg['local'])
     return peers
+def ssh_record(node,item):
+    # Only the endpoint used for this node, never another host suggested by a request.
+    check(isinstance(item,dict) and set(item)=={'host','port','user','fingerprint','kind','secret','locked'}
+          and isinstance(item['host'],str) and item['host'] in (node['ip'],node.get('v6'))
+          and type(item['port']) is int and 1<=item['port']<=65535
+          and isinstance(item['user'],str) and re.fullmatch(r'[a-z_][a-z0-9_-]{0,30}',item['user'])
+          and isinstance(item['fingerprint'],str) and re.fullmatch(r'SHA256:[A-Za-z0-9+/]{43}',item['fingerprint'])
+          and item['kind'] in ('key','certificate','password') and type(item['locked']) is bool
+          and isinstance(item['secret'],str) and 0<len(item['secret'].encode())<=10240
+          and (item['kind']!='password' or (len(item['secret'])<=512 and not item['locked'])),
+          'Проверьте данные доступа SSH для выбранного сервера.')
+    return item
+
+def vault_key(create=False):
+    path=N.ROOT/'ssh-vault.key'
+    if create and not path.exists() and not path.is_symlink():
+        check(not any(v.get('sshAccess') for v in N.settings()['nodes'].values()),'Ключ хранилища SSH недоступен.')
+        N.put(path,AESGCM.generate_key(bit_length=256),0o600)
+    check(not path.is_symlink() and path.is_file() and path.stat().st_mode&0o077==0,
+          'Проверьте ключ хранилища SSH и права на файл.')
+    key=path.read_bytes()
+    check(len(key)==32,'Повреждён ключ хранилища SSH.')
+    return AESGCM(key)
+
+def ssh_context(node,meta):
+    return json.dumps(['MyProxy-SSH-1',node['ip'],node.get('ownerKey'),meta],sort_keys=True).encode()
+
+def store_ssh(node,item):
+    meta=ssh_record(node,item).copy()
+    secret=meta.pop('secret')
+    nonce=os.urandom(12)
+    box=vault_key(True).encrypt(nonce,secret.encode(),ssh_context(node,meta))
+    node['sshAccess']=dict(meta,box=base64.b64encode(nonce+box).decode())
+
+def open_ssh(node):
+    try:
+        meta=node['sshAccess'].copy()
+        box=base64.b64decode(meta.pop('box'),validate=True)
+        secret=vault_key().decrypt(box[:12],box[12:],ssh_context(node,meta)).decode()
+        return ssh_record(node,dict(meta,secret=secret))
+    except Exception:
+        raise P.PairError('Не удалось открыть доступ SSH для '+node['name']+'. Сохраните его заново или удалите запись SSH.') from None
+
 def serial(st):
-    return {'version':1,'time':int(time.time()),'gateway':P.gateway(),'published':N.OUTSIDE,'routes':st,'peers':link_keys(st),'amnezia':live_files()}
+    routes=copy.deepcopy(st)
+    data={'version':1,'time':int(time.time()),'gateway':P.gateway(),'published':N.OUTSIDE,'routes':routes,'ssh':{},'peers':link_keys(st),'amnezia':live_files()}
+    for key,node in routes['nodes'].items():
+        if node.pop('sshAccess',None):
+            data['ssh'][key]=open_ssh(st['nodes'][key])
+    return data
+
+def restore_ssh(data,fresh,ids):
+    for key in ids:
+        if key in data.get('ssh',{}):
+            node=fresh['nodes'][key]
+            store_ssh(node,data['ssh'][key])
+
+def routing_info(st):
+    result=dict(servers=len(st['nodes']),prefixes=len(st['rules']),default=st['default'])
+    if 'domainRouting' in st:
+        d=st['domainRouting']
+        personal=sum(bool(r['client']) for r in d['rules'])
+        result.update(lists=len(d['lists']),personal=personal,shared=len(d['rules'])-personal,
+                      enabled=d['enabled'],direct=N.domain_direct(d))
+    return result
+
+class RouterMissing(Exception):pass
+
+def resume_routing(flags,data,fresh):
+    enabled=flags.get('resumeRouting',False)
+    direct=flags.get('allowDirect',False)
+    check(type(enabled) is bool and type(direct) is bool and (enabled or not direct),
+          'Проверьте параметры включения маршрутизации.')
+    if enabled:
+        check(N.domain_enabled(data['routes']) and 'domainRouting' in fresh,'В копии маршрутизация была выключена.')
+        check(direct or not N.domain_direct(fresh['domainRouting']),'Подтвердите прямой выход с вашего сервера.')
+        fresh['domainRouting']['enabled']=True
+
+def ensure_router():
+    # Called after confirmation and before any change. Fetch outside the routing lock.
+    try:N.domain_binary()
+    except N.DomainError:raise RouterMissing() from None
+
 def conf_info(files):
     check(isinstance(files,dict) and set(files)==set(FILES),'Неполные файлы Amnezia.')
     for f in FILES:check(isinstance(files[f],str) and '\x00' not in files[f],'Неверный формат.')
@@ -278,12 +435,16 @@ def plan(data,st,c):
         except (I.Stop,OSError,RuntimeError,subprocess.TimeoutExpired):pass
     summary=dict(origin=global_ip(data['gateway'],4),target=P.gateway(),port=local,oldport=oldport,canKeep=canKeep,
                  oldDomain=oldname,clients=oldcount,replace=count,servers=[v['name'] for v in fresh['nodes'].values()],default=fresh['default'])
+    summary['routing']=routing_info(data['routes'])
+    summary['sshCount']=len(data.get('ssh',{}))
     return summary,links,current,files,fresh
 def route_plan(data,st,c,*,local):
     old=data['routes']
     check(isinstance(old,dict) and all(isinstance(old.get(k),dict) for k in ('nodes','active','rules')) and
           isinstance(data.get('peers'),dict) and set(data['peers'])==set(old['nodes']),'Неполная копия маршрутов.')
     check(len(old['nodes'])<=32 and len(old['rules'])<=128,'Превышен лимит панели.')
+    access=data.get('ssh',{})
+    check(isinstance(access,dict) and set(access)<=set(old['nodes']) and '0' not in access,'Неверный список доступов SSH.')
     fresh=dict(rev=st['rev'],nodes={},active={},default=old['default'],rules={},next=1)
     ids={};links=[];names=set();addresses=set();places=None if local else P.candidates(st)
     for key,row in sorted(old['nodes'].items(),key=lambda item:item[0]=='0'):
@@ -327,6 +488,11 @@ def route_plan(data,st,c,*,local):
         if not local or row.get('relocated') is True:node['relocated']=True
         if row.get('suggest'):node['suggest']=c.prefix(row['suggest'])
         if row.get('fingerprint'):node['fingerprint']=P.fingerprint(pk)
+        if key in access:
+            # SSH management can still use the original IPv6 after a move to a reverse tunnel.
+            if not v6 and isinstance(access[key],dict) and access[key].get('host')!=addr:
+                node['v6']=global_ip(row['v6'],6)
+            ssh_record(node,access[key])
         fresh['nodes'][str(n)]=node
         fresh['next']=max(fresh['next'],n+1)
         links.append((n,cfg,sk,pk,shared))
@@ -415,7 +581,7 @@ def replace_settings(st,fresh,links,keep,reset=False):
     return dict(ok=True)
 def server_label(node):
     return node['name']+' ('+node['ip']+')'
-def compare_nodes(st,source,peers):
+def compare_nodes(st,source,peers,access=None):
     current=link_keys(st)
     result={}
     for key,node in source['nodes'].items():
@@ -430,13 +596,20 @@ def compare_nodes(st,source,peers):
             action='activate' if primary and previous!=int(key) else 'same'
             matches=[]
         else:action='replace' if matches else 'add'
+        ssh=(access or {}).get(key)
+        if ssh and action=='same':
+            try:same='sshAccess' in st['nodes'][key] and open_ssh(st['nodes'][key])==ssh
+            except P.PairError:same=False
+            if not same:action='access'
         result[key]=dict(key=key,name=node['name'],ip=node['ip'],code=node['code'],primary=primary,
+                         sshKind=ssh['kind'] if ssh else None,
                          action=action,conflicts=matches,
                          differentKeys=key in current and current[key]!=peers[key],
                          switches=server_label(other) if primary and other and previous!=int(key) else None)
     return result
 def merge_selection(selection,st,source,options,links,c):
-    check(isinstance(selection,dict) and set(selection) in ({'servers','rules','default'},{'servers','rules','default','domains'}) and
+    check(isinstance(selection,dict) and {'servers','rules','default'}<=set(selection)<=
+          {'servers','rules','default','domains','resumeRouting','allowDirect'} and
           type(selection.get('domains',False)) is bool and
           type(selection['default']) is bool,'Выберите настройки из копии.')
     def chosen(field,available):
@@ -459,11 +632,11 @@ def merge_selection(selection,st,source,options,links,c):
     for key in servers:
         node=source['nodes'][key]
         opt=options[key]
-        if opt['action']!='activate':
+        if opt['action'] not in ('activate','access'):
             fresh['nodes'][key]=node
             fresh['next']=max(fresh['next'],int(key)+1)
-        if opt['primary']:fresh['active'][node['code']]=int(key)
-        changed.append(dict(name=server_label(node),action=opt['action'],primary=opt['primary'],
+        if opt['primary'] and opt['action']!='access':fresh['active'][node['code']]=int(key)
+        changed.append(dict(name=server_label(node),action=opt['action'],primary=opt['primary'],sshKind=opt['sshKind'],
                             replaced=[server_label(st['nodes'][k]) for k in opt['conflicts']]))
     for code,n in fresh['active'].items():
         check(fresh['nodes'].get(str(n),{}).get('code')==code and
@@ -478,8 +651,10 @@ def merge_selection(selection,st,source,options,links,c):
     routes=[]
     if selection.get('domains'):
         check('domainRouting' in source,'В этой копии нет списков доменов.')
-        fresh['domainRouting']=dict(source['domainRouting'],enabled=False)
-        routes.append(['Маршрутизация по доменам и IP','Текущие списки и правила','Списки и правила из копии, выключено'])
+        fresh['domainRouting']=copy.deepcopy(source['domainRouting'])
+        state='включено' if N.domain_enabled(fresh) else 'выключено'
+        if N.domain_enabled(fresh) and N.domain_direct(fresh['domainRouting']):state+=', разрешён прямой выход'
+        routes.append(['Маршрутизация по доменам и IP','Текущие списки и правила','Списки и правила из копии, '+state])
     for key in rules:
         code=source['rules'][key]
         check(st['rules'].get(key)!=code,'Этот префикс уже настроен.')
@@ -512,7 +687,7 @@ def merge_selection(selection,st,source,options,links,c):
         try:
             if key not in st['nodes']:P.check_slot({'nodes':{}},n)
             c.netparse(node['ip'],{'nodes':{}})
-            if node['v6']:c.netparse(node['v6'],{'nodes':{}})
+            if node['transport']=='ssh6':c.netparse(node['v6'],{'nodes':{}})
             params=P.ingress(n,node['ip'],node['transport'],node['v6'])
         except (RuntimeError,c.Reject,P.PairError):
             raise P.PairError('Проверьте адреса, маршруты и доступность порта для '+node['name']+'. Можно снять выбор этого сервера.') from None
@@ -528,7 +703,7 @@ def settings(q,st,c):
         check(q.get('pendingId')==(P.view() or {}).get('id'),'Приглашение изменилось. Проверьте список ещё раз.')
         empty=dict(nodes={},active={},rules={},default=None,next=1,rev=st['rev'])
         return replace_settings(st,empty,[],set(),reset=True)
-    data=unseal(q['archive'],q['phrase'])
+    data=read_archive(q)
     try:
         check(data['version']==1 and type(data['time']) is int and 0<data['time']<253402300800,'Неизвестный формат копии.')
         message='Копия от другого входа или другой установки Amnezia. Для переезда используйте перенос на новый сервер.'
@@ -540,14 +715,17 @@ def settings(q,st,c):
         raise P.PairError('В архиве неполные или некорректные настройки MyProxy.') from None
     except RuntimeError:
         raise P.PairError('Проверьте ключи, Amnezia и доступность сетевых маршрутов на входе.') from None
-    options=compare_nodes(st,fresh,data['peers'])
+    options=compare_nodes(st,fresh,data['peers'],data.get('ssh'))
     if op=='settings_preview':
         # Count saved server-side peers without returning names, addresses or keys.
         count=sum(line.strip()=='[Peer]' for line in data['amnezia'][FILES[0]].splitlines())
         return dict(origin=P.gateway(),time=data['time'],clients=count,servers=list(options.values()),
-                    rules=fresh['rules'],default=fresh['default'],
+                    rules=fresh['rules'],default=fresh['default'],routing=routing_info(data['routes']),
                     domains=len(fresh['domainRouting']['lists']) if 'domainRouting' in fresh else None)
     selected=q.get('selection')
+    check(isinstance(selected,dict) and (selected.get('domains') is True or
+          not ('resumeRouting' in selected or 'allowDirect' in selected)),'Выберите списки и правила из копии.')
+    resume_routing(selected,data,fresh)
     merged,prepared,keep,review=merge_selection(selected,st,fresh,options,links,c)
     # Sign what was actually reviewed. A different selection, file or revision
     # requires a fresh confirmation. Neither secrets nor the file are cached.
@@ -557,15 +735,23 @@ def settings(q,st,c):
     check(op=='settings_restore' and q.get('confirm') is True,'Подтвердите восстановление выбранных настроек.')
     check(isinstance(q.get('token'),str) and hmac.compare_digest(token.encode(),q['token'].encode()),
           'Копия или выбор изменились. Проверьте выбранные настройки заново.')
+    if selected.get('resumeRouting'):ensure_router()
+    restore_ssh(data,merged,selected['servers'])
+    if selected['servers'] and all(options[k]['action']=='access' for k in selected['servers']) and not (
+            selected['rules'] or selected['default'] or selected.get('domains')):
+        merged['rev']+=1
+        N.save(merged)
+        return dict(ok=True)
     return replace_settings(st,merged,prepared,keep)
 def transfer(q,st,c):
     if q['op'] in ('settings_preview','settings_plan','settings_restore','settings_reset'):return settings(q,st,c)
-    pwd=q['phrase']
     if q['op']=='export':
+        fmt=archive_format(q)
         x=serial(st)
         address,port,count=conf_info(x['amnezia'])
-        return dict(archive=seal(x,pwd),clients=count,port=N.OUTSIDE or port)
-    data=unseal(q['archive'],pwd)
+        archive=plain_copy(x) if fmt=='json' else seal(x,q['phrase'])
+        return dict(archive=archive,format=fmt,routing=routing_info(st),clients=count,port=N.OUTSIDE or port,sshCount=len(x.get('ssh',{})))
+    data=read_archive(q)
     if q['op'] in ('clients_preview','clients_restore'):return restore_clients(q,data,st)
     summary,links,previous,files,fresh=plan(data,st,c)
     if q['op']=='preview':
@@ -574,6 +760,7 @@ def transfer(q,st,c):
     verify_profile_token(q,previous)
     files=subset(files,q.get('clients'))
     fresh=with_client_state(fresh,data,q['clients'])
+    resume_routing(q,data,fresh)
     keep=q.get('keepPort') is True
     if keep:
         check(summary['canKeep'],'Старый порт недоступен. Снимите галочку сохранения порта или проверьте копию заново.')
@@ -582,6 +769,8 @@ def transfer(q,st,c):
     summary['clients']=len(q['clients'])
     pid,ns,paths,inside=N.namespace()
     check(inside==conf_info(files)[1],'Проверьте порт в Amnezia.')
+    if N.domain_enabled(fresh):ensure_router()
+    restore_ssh(data,fresh,data.get('ssh',{}))
     N.nft(N.host_block(paths,inside))
     N.nft(N.classifier({}),ns)
     made=[];changed=False;forwarded=False

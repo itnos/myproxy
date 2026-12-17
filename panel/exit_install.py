@@ -8,6 +8,13 @@ def boot(q):
     exec(q['relay'],R.__dict__)
     E=types.ModuleType('exit_profile')
     exec(q['profile'],E.__dict__)
+    if 'move' in q:
+        sys.modules['exit_profile']=E
+        M=types.ModuleType('reverse_exit')
+        exec(q['move'],M.__dict__)
+        with E.lock():
+            M.move(M.address(q['gateway']),q['n'],q['transport'],q['peer'],q['owner'],verified_exit=M.address(q['exit']))
+        return dict(moved=True)
     with E.lock(), tempfile.TemporaryDirectory() as tmp:
         E.deps()
         used=E.unavailable()

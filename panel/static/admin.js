@@ -201,7 +201,8 @@
       else{
         acts.append(bt('Включить',()=>activate(n),'mp-switch'))
       }
-      if(s.move)acts.append(bt('Переезд',()=>{screen(s.name,'Перенос входа');detail('Выполните на выходном VPS от root. Проверьте адрес и подтвердите MOVE только при переключении на новый вход. Затем проверьте внешний IPv4.');copyBox('Команда переключения',s.move)}))
+      if(n&&s.sshHosts?.length)acts.append(bt(s.ssh?'SSH · '+sshKind(s.ssh.kind):'SSH',()=>sshSettings(n),'mp-switch'))
+      if(s.move)acts.append(bt('Переезд',()=>moveExit(n)))
       acts.append(bt('Удалить',()=>remove(n),'mp-danger'))
       line.append(acts); servers.append(line)
     }
@@ -319,7 +320,7 @@
       dest.onchange()
       detail('Без замены префиксы этого выхода удалятся. Правила доменов и IP для этой страны будут блокировать совпадения до появления основного сервера.')
     }
-    detail('Будут удалены локальный туннель и его ключи. Зарубежный VPS и подключения других входов сохранятся.')
+    detail('Будут удалены локальный туннель и его ключи.'+(s.ssh?' Сохранённый доступ SSH тоже удалится.':'')+' Выходной VPS и подключения других входов сохранятся.')
     if(s.cleanup){
       detail('Если хотите также убрать эту связку на выходном VPS, сохраните команду сейчас и выполните её там после удаления.')
       copyBox('Команда для выходного VPS',s.cleanup)
@@ -427,16 +428,143 @@
       fields.append(txt(key.algorithm+' · '+key.fingerprint,'mp-readout mp-mono'))
       const agree=make('input');agree.type='checkbox'
       control('Отпечаток совпадает. Это мой VPS.',agree).parentElement.classList.add('check')
-      const pass=input('Разовый ввод пароля SSH','','password',512)
-      detail('Пароль передаётся через HTTPS и не записывается в базу. Установка может занять несколько минут. Действующие маршруты не меняются.')
+      const login=sshInput()
+      const remember=toggle('Сохранить доступ SSH','На сервере пароль или ключ хранится зашифрованным. В открытой копии он будет виден. Снимите галочку для разового входа.',true)
+      detail('Установка может занять несколько минут. Действующие маршруты не меняются.')
       main('Установить и добавить в резерв',()=>task(async()=>{
-        if(!agree.checked || !pass.value)throw Error('Сверьте ключ и введите пароль.')
-        const pending=api({...q,op:'add',fingerprint:key.fingerprint,password:pass.value})
-        pass.value=''
+        if(!agree.checked)throw Error('Сверьте и подтвердите отпечаток SSH.')
+        const pending=api({...q,op:'add',fingerprint:key.fingerprint,remember:remember.checked,...login.read()})
+        login.clear()
         const result=await pending
         db=await api({op:'state'})
         activate(result.added)
       },'Устанавливаю. Не закрывайте страницу…'))
+    }))
+  }
+  function sshKind(kind){return ({password:'пароль',key:'ключ',certificate:'ключ и сертификат'})[kind]||'доступ'}
+  function moveExit(id){
+    const s=db.nodes[id]
+    screen('Переезд',s.name)
+    summary(s.name+' → '+(db.endpoint?.ip||location.hostname))
+    fields.append(txt('После переключения старый вход потеряет этот канал. Остальные каналы на выходном VPS сохранятся.','mp-backup-warning'))
+    if(s.ssh&&s.externalPort===54000+id){
+      detail('MyProxy подключится по SSH к '+s.ssh.host+' и переключит только этот туннель на новый вход.')
+      const unlock=s.ssh.locked?input('Пароль ключа','','password',512):null
+      const pass=input('Текущий пароль администратора','','password',192)
+      const confirm=input('Для подтверждения введите '+s.name)
+      main('Переключить через SSH',()=>task(async()=>{
+        if(confirm.value!==s.name)throw Error('Введите имя выходного сервера.')
+        await api({op:'ssh_move',id,password:pass.value,keyPass:unlock?.value||'',confirm:confirm.value},'/api/transfer')
+        await load(s.name+' · выход подтвердил переключение. Проверьте внешний IPv4 кнопкой «Проверить».')
+      },'Переключаю выбранный канал…'))
+      fields.append(make('h2','mp-divider','Вручную через терминал'))
+    }else if(s.externalPort===54000+id)fields.append(bt('Настроить доступ SSH',()=>sshSettings(id)))
+    detail('Выполните команду на выходном VPS от root. Сверьте адрес нового входа, подтвердите MOVE и проверьте внешний IPv4.')
+    copyBox('Команда переключения',s.move)
+  }
+  function sshInput(){
+    const field=input('Пароль или закрытый SSH-ключ','','password',10240)
+    const hint=txt('Вставьте пароль или весь ключ со строками BEGIN и END. Можно выбрать файл ключа.')
+    const file=make('input');file.type='file';file.hidden=true
+    const pick=bt('Выбрать файл ключа',()=>file.click(),'mp-edit')
+    fields.append(row(pick,file),hint)
+    const unlock=input('Пароль ключа, если есть','','password',512)
+    const help=txt('Пароль ключа не сохраняется. Если хостинг выдал SSH-сертификат, вставьте его с новой строки после закрытого ключа.')
+    fields.append(help)
+    let pasted=''
+    const keyLike=s=>/^\s*(?:-+BEGIN|PuTTY-User-Key-File-|ssh-\S+\s|ecdsa-\S+\s|sk-\S+\s)/.test(s)||s.includes('PRIVATE KEY')||/[\n\r]/.test(s.trim())
+    function refresh(){
+      const key=keyLike(pasted||field.value)
+      unlock.parentElement.hidden=help.hidden=!key
+      if(!key)unlock.value=''
+      hint.textContent=key?'Выбран SSH-ключ. Для входа нужен закрытый ключ. Файла .pub недостаточно.':
+        field.value?'Вход по паролю SSH.':'Вставьте пароль или весь ключ со строками BEGIN и END. Можно выбрать файл ключа.'
+    }
+    function accept(s){
+      if(utf8(s).length>10240)throw Error('Ключ должен занимать не более 10 КиБ.')
+      pasted=s.trim()
+      field.value='•'.repeat(16)
+      unlock.value='';refresh()
+    }
+    // Password inputs drop newlines. Keep the pasted text only in this form's closure.
+    field.onpaste=e=>{
+      const s=e.clipboardData.getData('text/plain')
+      if(!keyLike(s))return
+      e.preventDefault()
+      try{accept(s)}catch(err){clear();notice('error',err.message)}
+    }
+    field.oninput=()=>{pasted='';refresh()}
+    field.onfocus=()=>{if(pasted)field.select()}
+    file.onchange=async()=>{
+      const f=file.files[0]
+      if(!f)return
+      clear()
+      try{
+        if(!f.size||f.size>10240)throw Error()
+        const s=await f.text()
+        if(!s.trimStart().startsWith('-----BEGIN '))throw Error()
+        accept(s)
+        notice('error','')
+      }catch{notice('error','Выберите закрытый SSH-ключ в формате OpenSSH или PEM до 10 КиБ. Файл .pub не подойдёт.')}
+    }
+    function clear(){pasted=field.value=file.value=unlock.value='';refresh()}
+    refresh()
+    return {clear,read(){
+      const credential=pasted||field.value
+      if(!credential)throw Error('Введите пароль сервера или вставьте закрытый SSH-ключ.')
+      if(keyLike(credential)&&!credential.trimStart().startsWith('-----BEGIN '))throw Error('Вставьте закрытый ключ SSH целиком. Одного сертификата или .pub недостаточно.')
+      if(utf8(credential).length>10240)throw Error('Проверьте размер SSH-ключа.')
+      return {credential,keyPass:unlock.value}
+    }}
+  }
+  function sshSettings(id,edit=false){
+    const s=db.nodes[id],stored=s.ssh
+    screen('Доступ SSH',s.name)
+    const auth=(request,pass)=>api({...request,id,password:pass.value},'/api/transfer')
+    if(stored&&!edit){
+      summary(stored.user+'@'+stored.host+' · порт '+stored.port+' · '+sshKind(stored.kind))
+      fields.append(txt(stored.fingerprint,'mp-readout mp-mono'))
+      detail('Доступ хранится в зашифрованном виде. Проверка выполняет вход без запуска команд.')
+      const unlock=stored.locked?input('Пароль ключа','','password',512):null
+      const admin=input('Текущий пароль администратора','','password',192)
+      main('Проверить вход по SSH',()=>task(async()=>{
+        await auth({op:'ssh_test',keyPass:unlock?.value||''},admin)
+        await load(s.name+' · вход по SSH проверен.')
+      },'Проверяю вход по SSH…'))
+      fields.append(bt('Изменить доступ',()=>sshSettings(id,true)),bt('Удалить сохранённый доступ',()=>{
+        screen('Удалить доступ SSH?',s.name)
+        detail('Исчезнет запись в MyProxy. Пароль и ключи на VPS, старые копии и работа туннеля сохранятся.')
+        const pass=input('Текущий пароль администратора','','password',192)
+        main('Удалить доступ из MyProxy',()=>task(async()=>{
+          await auth({op:'ssh_forget',confirm:s.name},pass)
+          await load(s.name+' · доступ SSH удалён из панели.')
+        }))
+      },'mp-danger'))
+      return
+    }
+    detail('Проверим вход и сохраним доступ для этого VPS. Туннель и маршруты останутся как есть.')
+    const host=select('Адрес для SSH',s.sshHosts.map(v=>[v,v]),stored?.host||s.sshHosts.at(-1))
+    const port=input('Порт SSH',String(stored?.port||22),'text',5);port.inputMode='numeric'
+    const user=input('Пользователь SSH',stored?.user||'root','text',31)
+    main('Получить отпечаток SSH',()=>task(async()=>{
+      const dest={id,host:host.value,port:Number(port.value),user:user.value.trim()}
+      const key=await api({op:'ssh_pin',...dest})
+      screen('Сохранить доступ SSH',s.name)
+      el('back').onclick=()=>sshSettings(id,true);say('back','← К адресу SSH')
+      summary(dest.user+'@'+dest.host+' · порт '+dest.port)
+      fields.append(txt(key.algorithm+' · '+key.fingerprint,'mp-readout mp-mono'))
+      if(stored&&key.fingerprint!==stored.fingerprint)fields.append(txt('Отпечаток изменился. Сверьте новый отпечаток в консоли хостинга.','mp-backup-warning'))
+      const agree=toggle('Отпечаток совпадает','Сверьте его в консоли хостинга этого VPS.',false)
+      const login=sshInput()
+      const admin=input('Текущий пароль администратора','','password',192)
+      detail('Доступ SSH войдёт в обе копии. В открытом JSON пароль или ключ будет виден.'+(stored?' Прежняя запись заменится после успешного входа.':''))
+      main('Проверить и сохранить',()=>task(async()=>{
+        if(!agree.checked)throw Error('Подтвердите отпечаток SSH.')
+        const pending=auth({op:'ssh_store',...dest,fingerprint:key.fingerprint,...login.read()},admin)
+        login.clear()
+        await pending
+        await load(s.name+' · доступ SSH проверен и сохранён.')
+      },'Проверяю вход по SSH…'))
     }))
   }
   function option(name,hint,action,danger=false,parent=fields){
@@ -1008,6 +1136,11 @@
         if(!dest.parentElement.hidden&&dest.value.trim())data.destination=dest.value.trim()
         const result=await api(data,'/api/transfer')
         answer.replaceChildren()
+        function showExit(box,t,prefix=''){
+          const ip=t==='direct'?db.endpoint?.ip:t.startsWith('country:')?active(t.slice(8))?.ip:null
+          box.append(make('b','',prefix+routeLabel(t)))
+          if(ip)box.append(make('span','mp-exit-ip','IP выхода · '+ip))
+        }
         function report(info,title){
           const box=make('div','mp-route-result')
           box.append(make('strong','',title))
@@ -1016,13 +1149,14 @@
             for(const [prefix,target] of [['http',info.confirmed],['https',info.target]]){
               if(scheme&&scheme!==prefix)continue
               const line=make('div','mp-ip-preview')
-              line.append(make('span','mp-mono',prefix+'://'+address),make('b','',routeLabel(target)))
+              line.append(make('span','mp-mono',prefix+'://'+address))
+              showExit(line,target)
               box.append(line)
             }
           }else{
             const source=info.off?'Маршрутизация выключена':info.name?'Список «'+info.name+'»':
               address?'Домен виден, совпадений нет':'Домен не виден'
-            box.append(make('b','',source+' → '+routeLabel(info.target)))
+            showExit(box,info.target,source+' → ')
             if(info.name&&isIP(address))box.append(txt('Правило для этого IP действует и для HTTP, и для HTTPS.'))
           }
           answer.append(box)
@@ -1269,7 +1403,7 @@
     fields.append(make('h2','','На этом сервере'))
     option('Маршрутизация по доменам и IP',(db.domainRouting?.enabled?'Включена':'Выключена')+' · списков — '+(db.domainRouting?.lists.length||0)+' · правил — '+(db.domainRouting?.rules.length||0),domainEditor)
     option('Домен и порт',db.endpoint?'VPN · '+db.endpoint.host+':'+db.endpoint.port+' · панель по '+(db.endpoint.site||'IP'):'Адреса панели и VPN.',addresses)
-    option('Скачать резервную копию','Зашифрованный файл с настройками MyProxy, ключами и клиентами Amnezia.',()=>migration('export'))
+    option('Скачать резервную копию','Маршруты, правила, клиенты и ключи. С паролем или в открытом JSON.',()=>migration('export'))
     option('Восстановить клиентов Amnezia','Вернуть выбранные профили из копии. Уже подключённые устройства сохранятся.',()=>migration('clients'))
     if(db.nodes['0'])detail('У вас старый туннель awg-link. Для этой установки доступен перенос на новый сервер.')
     else{
@@ -1286,9 +1420,9 @@
     screen('Очистить настройки MyProxy','Подтверждение',true)
     const names=Object.values(db.nodes).map(x=>x.name)
     summary((names.length?'Отключатся '+names.join(', ')+'. ':'')+'Будет удалено префиксов — '+Object.keys(db.rules).length+'.')
-    detail('Панель удалит местные ключи туннелей, правила и списки доменов и IP. Выход без префикса снова будет заблокирован.'+(db.pending?' Открытое приглашение будет отменено.':'')+' Клиенты Amnezia, пароль администратора и настройки на выходных серверах сохранятся.')
+    detail('Панель удалит сохранённые доступы SSH, местные ключи туннелей, правила и списки доменов и IP. Выход без префикса снова будет заблокирован.'+(db.pending?' Открытое приглашение будет отменено.':'')+' Клиенты Amnezia, пароль администратора и настройки на выходных серверах сохранятся.')
     fields.append(txt('Интернет через VPN будет заблокирован до настройки маршрутов. Если вы открыли панель через этот VPN, заранее проверьте доступ к ней по IP вне VPN.','mp-readout mp-block'))
-    detail('Для возврата настроек понадобится своя копия .mpbackup и пароль архива.')
+    detail('Для возврата настроек понадобится копия MyProxy. Для файла .mpbackup сохраните и пароль архива.')
     fields.append(bt('Сначала проверить копию',()=>migration('settings')))
     const pass=input('Текущий пароль администратора','','password',192)
     const confirm=input('Введите ОЧИСТИТЬ для подтверждения')
@@ -1304,8 +1438,20 @@
     pass.oninput=confirm.oninput=()=>{submit.disabled=!pass.value||confirm.value.trim().toUpperCase()!=='ОЧИСТИТЬ'}
     fields.append(submit)
   }
-  const restoreActions={same:'Уже есть',add:'Добавить',replace:'Заменить',activate:'Сделать основным',switch:'Добавить и сделать основным'}
+  const restoreActions={same:'Уже есть',add:'Добавить',replace:'Заменить',activate:'Сделать основным',switch:'Добавить и сделать основным',access:'Вернуть доступ SSH'}
   const serverName=node=>node.name+' ('+node.ip+')'
+  function ruleTotals(stats){
+    return 'Списков — '+stats.lists+' · персональных правил — '+stats.personal+' · общих — '+stats.shared
+  }
+  function resumeChoice(stats,checked=false){
+    if(!stats?.enabled)return
+    return toggle(stats.direct?'Включить правила и разрешить прямой выход':'Включить правила как в копии',
+      (stats.direct?'Часть соединений пойдёт напрямую. Сайты увидят IP вашего сервера. ':'')+
+      'Без галочки списки и правила сохранятся, но работать не будут.',checked)
+  }
+  function resumeOptions(box,stats){
+    return box?.checked?{resumeRouting:true,allowDirect:stats.direct}:{}
+  }
   function previewSettings(info,send,selected={servers:[],rules:[],default:false}){
     screen('Выберите настройки','2 из 3 · Выбор',true)
     fields.append(txt('Копия проверена. Пока ничего не изменилось.','mp-ready'))
@@ -1335,6 +1481,8 @@
       const text=[country(node.code),node.ip,node.primary?'основной в копии':'резерв в копии']
       if(node.conflicts.length)text.push('Заменит '+node.conflicts.map(k=>serverName(db.nodes[k])).join(', '))
       if(node.differentKeys)text.push('Ключи туннеля изменятся')
+      if(node.sshKind)text.push('SSH · '+sshKind(node.sshKind))
+      if(node.action==='access'&&db.nodes[node.key]?.ssh)text.push('Заменит текущий доступ SSH')
       if(node.switches)text.push('Сейчас основной — '+node.switches)
       const action=node.action==='add'&&node.switches?'switch':node.action
       const item=choice('servers',node.key,node.name,text.join(' · '),action,action==='add')
@@ -1347,9 +1495,14 @@
       const item=choice('rules',p,p+'-','',old===code?'same':old?'replace':'add',!old)
       routes.push({...item,code,old})
     }
+    let domains,resume
     if(Number.isInteger(info.domains)){
       fields.append(make('h2','mp-divider','Списки доменов и IP'))
-      choice('domains',null,'Восстановить списки и правила · списков — '+info.domains,'Заменит текущие списки и правила. Маршрутизация по доменам и IP будет выключена.',db.domainRouting?'replace':'add',!db.domainRouting)
+      const counts=info.routing?ruleTotals(info.routing):'Списков — '+info.domains
+      domains=choice('domains',null,'Восстановить списки и правила',counts+
+        (db.domainRouting?'. Заменит текущие списки и правила.':'.')+
+        (info.routing?.enabled?'': ' В копии маршрутизация выключена.'),db.domainRouting?'replace':'add',!db.domainRouting).box
+      resume=resumeChoice(info.routing,!!selected.resumeRouting)
     }
     fields.append(make('h2','mp-divider','Выход без префикса'))
     const item=choice('default',null,'Без префикса','',db.default===info.default?'same':'replace',empty)
@@ -1361,10 +1514,15 @@
         if(group==='default'||group==='domains')selection[group]=true
         else selection[group].push(id)
       }
+      if(selection.domains)Object.assign(selection,resumeOptions(resume,info.routing))
       const plan=await send('settings_plan',{selection})
       reviewSettings(info,send,selection,plan)
     },'Проверяю выбранные маршруты…'),'mp-mainbtn')
     function refresh(){
+      if(resume){
+        resume.parentElement.hidden=!domains.checked
+        if(!domains.checked)resume.checked=false
+      }
       let missing=false
       for(const {box,note,code,old} of routes){
         const main=info.servers.find(s=>s.code===code&&s.primary)
@@ -1401,17 +1559,18 @@
       fields.append(d)
     }
     for(const entry of plan.servers){
-      pair(restoreActions[entry.action]+' · '+entry.name,entry.replaced.length?'Будут отключены местные туннели — '+entry.replaced.join(', '):entry.primary?'Основной выход':'Резервный выход')
+      pair(restoreActions[entry.action]+' · '+entry.name,(entry.action==='access'?'Туннель не изменится':entry.replaced.length?'Будут отключены местные туннели — '+entry.replaced.join(', '):entry.primary?'Основной выход':'Резервный выход')+
+        (entry.sshKind?'. Восстановится доступ SSH из копии ('+sshKind(entry.sshKind)+').':''))
     }
     for(const [label,old,to] of plan.routes)pair(label,old+' → '+to)
     for(const change of plan.affected){
       fields.append(txt(country(change.code)+' · '+change.before+' → '+change.after+
         (change.rules.length?'. Изменится выход для '+change.rules.join(', ')+'.':''),'mp-readout mp-block'))
     }
-    detail('Текущие клиенты Amnezia и пароли сохранятся. Соединения на изменённых маршрутах могут прерваться. После восстановления проверьте связь с выходами.')
+    detail('Текущие клиенты Amnezia и пароль панели сохранятся. Соединения на изменённых маршрутах могут прерваться. После восстановления проверьте связь с выходами.')
     main('Восстановить выбранное',()=>task(async()=>{
       await send('settings_restore',{selection,token:plan.token,confirm:true})
-      await load('Выбранные настройки восстановлены. Клиенты Amnezia сохранены. Проверьте связь с выходами.')
+      await load('Выбранные настройки восстановлены. '+(selection.domains?'Маршрутизация по доменам и IP '+(selection.resumeRouting?'включена. ':'выключена. '):'')+'Проверьте связь с выходами.')
     },'Восстанавливаю выбранные настройки…'))
     fields.append(bt('Отменить',transfer))
   }
@@ -1446,9 +1605,14 @@
       }
       summary('Выбрано клиентов — '+picked.length+' из '+info.profiles.length+'.')
       detail(picked.map(c=>c.name+' ('+c.address+')').join(', ')||'В копии нет клиентов.')
-      let confirm,keepPort
+      let confirm,keepPort,resume
       if(moving){
         detail('Перенесутся все маршруты и настройки сервера AmneziaWG. Профилей на новом входе под замену — '+info.replace+'. Серверы — '+(info.servers.join(', ')||'нет')+'.')
+        if(info.sshCount)detail('Сохранённых доступов SSH — '+info.sshCount+'. Переключение выходов на новый вход подтверждается отдельно.')
+        if(info.routing?.lists!==undefined){
+          detail(ruleTotals(info.routing)+(info.routing.enabled?'.':'. В копии маршрутизация выключена.'))
+          resume=resumeChoice(info.routing)
+        }
         if(info.canKeep)keepPort=toggle('Сохранить порт из копии · '+info.oldport,'Разрешите этот UDP-порт у хостинга. Основной порт новой установки '+info.port+' продолжит работать.',true)
         const line=txt('','mp-readout'),hint=txt('')
         fields.append(line,hint)
@@ -1460,14 +1624,14 @@
         if(keepPort)keepPort.onchange=show
         show()
         if(info.oldDomain)detail('Домен из копии · '+info.oldDomain+'. Перенаправьте запись A на '+info.target+' и включите домен в настройках нового входа.')
-        detail('Если адрес входа меняется, на каждом выходе выполните команду «Переезд». До связи с выходами интернет через VPN будет закрыт.')
+        detail('После смены адреса откройте «Переезд» у каждого выхода. Подтвердите переключение по SSH или выполните команду вручную.')
         confirm=input('Введите IP нового входа '+info.target)
       }else{
         summary('Адрес для выбранных устройств · '+info.target+':'+info.port)
         detail('Выбранные устройства с сохранёнными ключами снова получат доступ к VPN. Не возвращайте отозванные профили, если больше не доверяете устройствам.')
       }
       main(moving?'Перенести настройки и выбранных клиентов':'Восстановить выбранных клиентов',()=>task(
-        ()=>apply(picked.map(c=>c.id),moving?confirm.value.trim():true,!!keepPort?.checked),'Восстанавливаю профили…'))
+        ()=>apply(picked.map(c=>c.id),moving?confirm.value.trim():true,!!keepPort?.checked,resumeOptions(resume,info.routing)),'Восстанавливаю профили…'))
       fields.append(bt('Отменить',transfer))
     },'mp-mainbtn')
     function refresh(){
@@ -1488,24 +1652,61 @@
   function migration(mode){
     const local=mode==='settings',clients=mode==='clients',restore=mode!=='export'
     screen(local?'Восстановить настройки':clients?'Клиенты Amnezia':restore?'Перенос с клиентами':'Скачать копию',restore?'1 из 3 · Проверка':'Резервная копия',true)
-    let file,repeat
+    let file,repeat,plain=false,ready,formats
+    const note=txt('','mp-info')
     if(restore){
       if(local)detail('Выберите копию с этого сервера. Проверка файла не меняет настройки и не отключает VPN.')
-      else if(clients)detail('Выберите копию с теми же ключами сервера Amnezia. Будут видны имена и адреса клиентов. На следующем шаге отметьте, кому вернуть доступ.')
-      else detail('Для нового сервера нужна чистая установка AmneziaWG с той же подсетью. Вы сможете выбрать профили из копии. Проверка файла ничего не меняет.')
+      else if(clients)detail('Выберите копию с теми же ключами сервера Amnezia. На следующем шаге отметьте, кому вернуть доступ.')
+      else detail('На новом сервере нужна чистая установка AmneziaWG с той же подсетью. Проверка файла ничего не меняет.')
       file=input('Файл резервной копии','','file')
-      file.accept='.mpbackup,application/octet-stream'
-    }else detail('Копия содержит ключи туннелей, правила и профили Amnezia. Сохраните файл отдельно от сервера, а пароль архива — в менеджере паролей.')
+      file.accept='.mpbackup,.json,application/json,application/octet-stream'
+    }else{
+      detail('Содержимое одинаковое. В обоих файлах есть маршруты, списки, правила, профили Amnezia, ключи и сохранённые данные SSH.')
+      formats=make('div','mp-backup-formats')
+      formats.setAttribute('role','radiogroup')
+      formats.setAttribute('aria-label','Формат резервной копии')
+      for(const [value,title,ext] of [['encrypted','С паролем','.mpbackup'],['json','Без шифрования','.json']]){
+        const label=make('label'),radio=make('input')
+        radio.type='radio';radio.name='mp-backup-format';radio.value=value
+        radio.checked=value==='encrypted'
+        radio.setAttribute('aria-label',title)
+        radio.onchange=()=>showFormat(value==='json')
+        const text=make('span')
+        text.append(make('b','',title),make('small','',ext))
+        label.append(radio,text);formats.append(label)
+      }
+      fields.append(formats)
+    }
+    fields.append(note)
     const pass=input('Текущий пароль администратора','','password',192)
     const key=input('Отдельный пароль архива от 15 символов','','password',256)
     if(!restore)repeat=input('Повторите пароль архива','','password',256)
-    const send=(op,extra={})=>api({op,password:pass.value,phrase:key.value,...extra},'/api/transfer')
-    main(restore?'Проверить файл':'Создать и скачать',()=>task(async()=>{
-      if(key.value.length<15||key.value===pass.value)throw Error('Укажите отдельный пароль архива от 15 символов.')
+    function showFormat(open){
+      plain=open
+      for(const field of [key,repeat])if(field){
+        field.value=''
+        field.parentElement.hidden=plain||(restore&&!ready)
+        field.disabled=field.parentElement.hidden
+      }
+      note.className=plain?'mp-backup-warning':'mp-info'
+      if(restore)note.textContent=!ready?'Подойдут файлы MyProxy .mpbackup и .json.':
+        plain?'Открытый JSON. Пароль архива не нужен. Восстанавливайте только свою копию из надёжного источника.':'Зашифрованная копия. Введите пароль, заданный при её создании.'
+      else{
+        const count=Object.values(db.nodes).filter(s=>s.ssh).length
+        note.textContent=plain?'В JSON видны пароли и закрытые ключи SSH, ключи Amnezia и туннелей. Получив файл, другой человек может войти на ваши серверы. Не пересылайте его.':
+          (count?'В копию войдут данные для входа по SSH. Серверов — '+count+'. ':'Сохранённых подключений SSH нет. ')+'Храните пароль архива отдельно от файла.'
+        submit.textContent=plain?'Скачать открытый JSON':'Создать и скачать'
+      }
+    }
+    const send=(op,extra={})=>api({op,password:pass.value,...(plain?{format:'json'}:{phrase:key.value}),...extra},'/api/transfer')
+    const submit=bt(restore?'Проверить файл':'Создать и скачать',()=>task(async()=>{
+      if(!plain&&(key.value.length<15||key.value===pass.value))throw Error('Укажите отдельный пароль архива от 15 символов.')
       if(restore){
         const f=file.files[0]
-        if(!f||f.size>12*1024*1024)throw Error('Выберите файл до 12 МиБ.')
+        if(!f||f!==ready)throw Error('Выберите файл резервной копии.')
         const archive=(await f.text()).trim()
+        if(plain!==archive.startsWith('{'))throw Error('Выберите файл заново.')
+        if(utf8(JSON.stringify(archive)).length>11.8*1024*1024)throw Error('Файл слишком велик для панели.')
         if(local){
           const info=await send('settings_preview',{archive})
           previewSettings(info,async(op,extra)=>{
@@ -1516,26 +1717,54 @@
           return
         }
         const info=await send(clients?'clients_preview':'preview',{archive})
-        chooseProfiles(info,!clients,async(ids,confirm,keepPort)=>{
-          const result=await send(clients?'clients_restore':'restore',{archive,confirm,clients:ids,token:info.token,keepPort})
+        chooseProfiles(info,!clients,async(ids,confirm,keepPort,routing)=>{
+          const result=await send(clients?'clients_restore':'restore',{archive,confirm,clients:ids,token:info.token,keepPort,...routing})
           pass.value='';key.value=''
           await load(clients?'Добавлено клиентов Amnezia — '+result.added+'. Проверьте их маршруты.':
             'Перенесено клиентов — '+result.clients+'. Адрес подключения — '+info.target+':'+(result.port||info.port)+'. Проверьте «Переезд» у выходов.')
         })
       }else{
-        if(key.value!==repeat.value)throw Error('Пароли архива не совпадают.')
+        if(!plain&&key.value!==repeat.value)throw Error('Пароли архива не совпадают.')
         const info=await send('export')
         key.value='';pass.value='';repeat.value=''
-        const url=URL.createObjectURL(new Blob([info.archive],{type:'application/octet-stream'}))
+        if((info.format||'encrypted')!==(plain?'json':'encrypted'))throw Error('Обновите страницу и повторите скачивание.')
+        const url=URL.createObjectURL(new Blob([info.archive],{type:plain?'application/json;charset=utf-8':'application/octet-stream'}))
         const link=make('a')
-        link.download='myproxy-'+new Date().toISOString().slice(0,10)+'.mpbackup'
+        link.download='myproxy-'+new Date().toISOString().slice(0,10)+(plain?'-open.json':'.mpbackup')
         link.href=url;fields.append(link);link.click();link.remove()
         setTimeout(()=>URL.revokeObjectURL(url),60000)
-        screen('Копия создана','Резервная копия')
-        summary('Клиентов в архиве — '+info.clients+'. Убедитесь, что файл .mpbackup сохранился на устройстве.')
+        screen('Копия создана','Резервная копия',true)
+        summary(link.download)
+        if(info.routing){
+          detail('Клиентов — '+info.clients+' · серверов — '+info.routing.servers+' · префиксов — '+info.routing.prefixes)
+          if(info.routing.lists!==undefined)detail(ruleTotals(info.routing))
+        }
+        detail('Серверов с сохранённым доступом SSH — '+info.sshCount+'.')
+        if(plain)fields.append(txt('В начале файла есть сводка overview. В разделе ssh поле secret содержит пароль или закрытый ключ. Не пересылайте этот файл.','mp-backup-warning'))
+        else detail('Для восстановления понадобится пароль архива.')
         if(!db.nodes['0'])main('Проверить копию',()=>migration('settings'))
       }
-    },'Проверяю архив…'))
+    },restore?'Проверяю архив…':'Подготавливаю копию…'),'mp-mainbtn')
+    fields.append(submit)
+    showFormat(false)
+    if(restore){
+      submit.disabled=true
+      file.onchange=async()=>{
+        const f=file.files[0]
+        ready=null;submit.disabled=true;showFormat(false)
+        if(!f)return
+        if(!f.size||f.size>12*1024*1024){note.textContent='Выберите непустой файл до 12 МиБ.';return}
+        let start
+        try{start=(await f.slice(0,512).text()).trimStart()}catch{note.textContent='Не удалось прочитать файл.';return}
+        if(file.files[0]!==f)return
+        if(!start.startsWith('{')&&!start.startsWith(btoa('MyProxy-transfer-1').slice(0,24))){
+          note.textContent='Выберите резервную копию MyProxy в формате .mpbackup или .json.';return
+        }
+        ready=f
+        showFormat(start.startsWith('{'))
+        submit.disabled=false
+      }
+    }
   }
   el('new-client').onclick=()=>clientEditor()
   el('transfer').onclick=transfer

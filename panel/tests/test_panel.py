@@ -115,6 +115,21 @@ def main():
             assert not send.called
             assert api('transfer',op='export',password=pw,phrase='c'*23).status_code==200
             assert 'password' not in send.call_args.args[0]
+            send.reset_mock()
+            assert api('transfer',op='export',password=pw).status_code==403
+            assert api('transfer',op='export',password='z'*20,format='json').status_code==403
+            assert api('transfer',op='export',password=pw,format='json',phrase='c'*23).status_code==400
+            assert api('transfer',op='export',password=pw,format='bad').status_code==400
+            assert not send.called
+            assert api('transfer',op='export',password=pw,format='json').status_code==200
+            assert send.call_args.args[0]=={'op':'export','format':'json'}
+            assert api('transfer',op='clients_preview',password=pw,format='json',archive='{}').status_code==200
+            assert 'password' not in send.call_args.args[0]
+            for action in ('ssh_store','ssh_test','ssh_forget','ssh_move'):
+                assert api('manage',op=action,password=pw).status_code==403
+                assert api('transfer',op=action,password='wrong'*4).status_code==403
+                assert api('transfer',op=action,password=pw).status_code==200
+                assert send.call_args.args[0]==dict(op=action)
             for op in settings:
                 send.reset_mock()
                 assert api('manage',op=op).status_code==403
