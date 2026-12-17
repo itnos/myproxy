@@ -175,6 +175,20 @@
   }
   const sampleName='Alex'
   let usagePeriod='today'
+  function closeServerMenu(restoreFocus=false){
+    const button=el('servers').querySelector('.mp-server-menu[aria-expanded=true]')
+    if(!button)return
+    button.setAttribute('aria-expanded','false')
+    button.title='Подробнее и действия'
+    document.getElementById(button.getAttribute('aria-controls')).hidden=true
+    if(restoreFocus)button.focus({preventScroll:true})
+  }
+  document.addEventListener('click',event=>{
+    if(!event.target.closest('.mp-server-menu,.mp-server-drawer'))closeServerMenu()
+  },true)
+  el('servers').addEventListener('keydown',event=>{
+    if(event.key==='Escape')closeServerMenu(true)
+  })
   function serverMeters(servers){
     const meters=[]
     if(Object.values(db.nodes).some(s=>s.usage)){
@@ -199,9 +213,13 @@
       const redraw=()=>{
         const {rx,tx}=usage[usagePeriod]||{}
         data.replaceChildren()
-        for(const [label,val] of [['↓ Принято',rx],['↑ Отправлено',tx],['Всего',rx+tx]]){
+        for(const [label,mark,val] of [['Принято','↓',rx],['Отправлено','↑',tx],['Всего','Всего',rx+tx]]){
           const figure=make('span')
-          figure.append(make('small','',label),make('b','',traffic(val)))
+          const value=traffic(val)
+          figure.title=label+' · '+value
+          const caption=make('small','',mark)
+          caption.setAttribute('aria-hidden','true')
+          figure.append(make('span','mp-sr-traffic',label+' '),caption,make('b','',value))
           data.append(figure)
         }
       }
@@ -253,9 +271,24 @@
       const n=Number(key), assigned=db.active[s.code]===n, off=!!s.disabled
       const line=make('div','mp-srow')
       line.dataset.server=key
-      const detail=make('div','mp-details')
-      detail.append(make('strong','',s.name+' · '+country(s.code)),
-        make('small','mp-mono',transport(s)+(s.subscription?' · подписка':'')+' · '+(s.imported?'Выход '+(exitIp(s)||'не проверен'):s.ip)))
+      const title=make('div','mp-server-title')
+      title.append(make('strong','',s.name),make('span','',country(s.code)))
+      const info=make('div','mp-server-info')
+      const status=off?'Выключен':healthLabel[s.health]||
+        (s.imported?'Выход не проверен':s.age===null?'Нет связи':s.age<210?'Связь '+s.age+' с назад':'Давно нет связи')
+      const ready=s.health?s.health==='up':!s.imported&&s.age!==null&&s.age<210
+      const tone=off?'':ready?'mp-ready':healthHelp[s.health]?'mp-waiting':s.health==='pending'?'':'mp-block'
+      const badge=make('span','mp-server-state '+tone,status)
+      if(!off&&healthHelp[s.health])badge.title=healthHelp[s.health]
+      info.append(badge)
+      const ip=exitIp(s)||s.ip
+      if(ip){
+        const addr=make('span','mp-server-ip mp-mono',ip)
+        addr.title=exitIp(s)?'IP выхода':'Адрес сервера. IP выхода пока не подтверждён.'
+        if(!exitIp(s))addr.prepend('Узел ')
+        info.append(addr)
+      }
+      info.append(make('span','mp-server-proto',transport(s)))
       const feedback=txt('','mp-mini')
       feedback.setAttribute('role','status')
       feedback.hidden=true
@@ -270,7 +303,7 @@
           }
         },message)
       }
-      const power=bt(off?'Выключен':'Включён',()=>perform(off?'Проверяю выход…':'Переключаю маршруты…',async()=>{
+      const power=bt('',()=>perform(off?'Проверяю выход…':'Переключаю маршруты…',async()=>{
         await api({op:'server_switch',id:n,enabled:off})
         await load('',true)
         el('servers').querySelector('[data-server="'+key+'"] .mp-toggle')?.focus({preventScroll:true})
@@ -280,16 +313,28 @@
       power.setAttribute('aria-checked',String(!off))
       power.setAttribute('aria-label',s.name)
       power.title=off?'Включить '+s.name+' после проверки выхода':'Выключить '+s.name+' и сразу перейти к следующему доступному серверу в каждом правиле'
-      line.append(row(detail,power))
-      if(!off){
-        const status=healthLabel[s.health]||
-          (s.imported?'Выход не проверен':s.age===null?'Нет связи':s.age<210?'Связь '+s.age+' с назад':'Давно нет связи')
-        const ready=s.health?s.health==='up':!s.imported&&s.age!==null&&s.age<210
-        const badge=txt(status,(ready?'mp-ready ':healthHelp[s.health]?'mp-waiting ':s.health==='pending'?'':'mp-block ')+'mp-mini')
-        if(healthHelp[s.health])badge.title=healthHelp[s.health]
-        line.append(badge)
-      }
-      if(s.externalPort)line.append(txt('UDP на входе '+(53200+n)+' · на выходе '+s.externalPort,'mp-mini'))
+      const drawer=make('div','mp-server-drawer')
+      drawer.id='mpl-server-actions-'+key
+      drawer.hidden=true
+      const menu=bt('⋯',()=>{
+        const opening=drawer.hidden
+        closeServerMenu()
+        if(opening){
+          drawer.hidden=false
+          menu.setAttribute('aria-expanded','true')
+          menu.title='Свернуть'
+        }
+      },'mp-server-menu')
+      menu.setAttribute('aria-controls',drawer.id)
+      menu.setAttribute('aria-expanded','false')
+      menu.setAttribute('aria-label','Действия · '+s.name)
+      menu.title='Подробнее и действия'
+      const buttons=make('div','mp-server-tools')
+      buttons.append(power,menu)
+      line.append(row(title,buttons),info)
+      const meta=make('div','mp-server-meta')
+      meta.append(txt(transport(s)+(s.subscription?' · подписка':'')+(s.imported&&!exitIp(s)?' · IP выхода не проверен':''),'mp-mini'))
+      if(s.externalPort)meta.append(txt('UDP на входе '+(53200+n)+' · на выходе '+s.externalPort,'mp-mini'))
       const links=assigned?tags(s.code).concat(db.default===s.code?['без префикса']:[]):[]
       const routes=db.domainRouting
       if(routes){
@@ -298,10 +343,13 @@
         if([routes.default,routes.confirmed,routes.unknown].some(t=>serverIds(t).includes(key)||(assigned&&t==='country:'+s.code)))links.push('Вне правил')
         if(dnsReserve(n))links.push('Резерв DNS')
       }
-      if(links.length)line.append(txt(links.join(' · '),'mp-mini'))
-      line.append(feedback)
+      if(links.length)meta.append(txt(links.join(' · '),'mp-mini'))
       appendUsage(line,s.usage)
-      const acts=make('div','mp-rack')
+      line.append(feedback)
+      const acts=make('div','mp-server-acts')
+      acts.addEventListener('click',event=>{
+        if(event.target.closest('button'))closeServerMenu(true)
+      },true)
       if(!off){
         acts.append(bt('Проверить',()=>perform('Проверяю выход…',async()=>{
           const test=await api({op:'probe',id:n})
@@ -314,7 +362,8 @@
       if(n&&!s.imported&&s.sshHosts?.length)acts.append(bt(s.ssh?'SSH · '+sshKind(s.ssh.kind):'SSH',()=>sshSettings(n),'mp-switch'))
       if(s.move)acts.append(bt('Переезд',()=>moveExit(n)))
       acts.append(bt('Удалить',()=>remove(n),'mp-danger'))
-      line.append(acts); servers.append(line)
+      drawer.append(meta,acts)
+      line.append(drawer);servers.append(line)
     }
     if(!Object.keys(db.nodes).length)servers.append(txt('Добавьте сервер по SSH, из конфига или подписки.'))
     renderClients()
