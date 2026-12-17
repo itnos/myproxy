@@ -1,5 +1,5 @@
 """Single-worker WSGI service. No VPN privileges, no generic proxy/command endpoint."""
-from flask import Flask, request, jsonify, send_from_directory, abort
+from flask import Flask, request, jsonify, send_from_directory, abort, redirect
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 import hashlib, json, os, re, secrets, socket, threading, time
@@ -71,7 +71,13 @@ def headers(response):
     return response
 @app.get('/private/<asset>')
 def private_asset(asset):
-    if asset not in ('admin.js','admin.html') or not authorized(): return err(code=401)
+    if asset not in ('admin.js','admin.html'):return err(code=401)
+    if not authorized():
+        # Only a browser navigation should receive an HTML login page.
+        # Keep HTTP 401 for script requests, old installers and health checks.
+        if request.headers.get('Sec-Fetch-Mode')=='navigate' or 'text/html' in request.headers.get('Accept','').lower():
+            return redirect('/#login',code=302)
+        return err(code=401)
     return send_from_directory(str(STATIC),asset,conditional=False)
 @app.post('/api/login')
 def login():
@@ -121,7 +127,13 @@ def logout():
     return res
 @app.post('/api/manage')
 def manage():
-    if not authorized(): return err('Сеанс завершён. Войдите снова.',401)
+    if not authorized():
+        res=err('Сеанс завершён. Войдите снова.',401)
+        # Older admin tabs redirect to / on a 401 during a web restart.
+        # This one-shot display hint contains no session or account data.
+        if request.cookies.get(admin):
+            res[0].set_cookie('__Host-mp-show-login','1',max_age=45,secure=True,samesite='Strict',path='/')
+        return res
     q=request.get_json(silent=True)
     if not isinstance(q,dict) or q.get('op') not in ('state','default','rule','delete','probe','activate','remove','fingerprint','add','invite','revoke','update_check','update_install','update_status'): return err()
     if q['op'].startswith('update_'):

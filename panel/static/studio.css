@@ -246,8 +246,29 @@ body.private{background:light-dark(#f5f7fb,#101724)}
 #mp-route-lab .mp-peers .mp-figure{white-space:nowrap}
 #mp-route-lab .mp-peers .mp-caption{display:none}
 #mp-route-lab .mp-peers small{display:block}
-#mp-route-lab #mpl-version{text-align:center;padding-bottom:6px}
-#mp-route-lab .mp-new-version{color:var(--ac);font-weight:650}
+#mp-route-lab .mp-account{display:flex;align-items:center;flex-wrap:wrap;gap:12px 22px;border-bottom:1px solid var(--edge);padding-bottom:18px;margin-bottom:6px}
+#mp-route-lab .mp-account .mp-title{gap:10px}
+#mp-route-lab .mp-account .mp-logo{width:34px;height:34px;border-radius:10px}
+#mp-route-lab .mp-account .mp-logo svg{width:25px;height:25px}
+#mp-route-lab .mp-brandname{font-weight:660;font-size:19px;letter-spacing:-.035em}
+#mp-route-lab #mpl-version{color:var(--soft);font-size:13px;font-weight:460;letter-spacing:0;margin-left:3px}
+#mp-route-lab .mp-account-tools{margin-left:auto;gap:10px}
+#mp-route-lab .mp-account-tools button{color:var(--soft);font-size:13px}
+#mp-route-lab .mp-account-tools #mpl-logout{border:1px solid var(--edge);color:var(--ink)}
+#mp-route-lab .mp-route-title #mpl-refresh{font-size:13px}
+@container mp (max-width:720px){
+  #mp-route-lab .mp-account{gap:10px;padding-bottom:12px;margin-bottom:2px}
+  #mp-route-lab .mp-account #mpl-update{order:3;width:100%;min-height:42px}
+  #mp-route-lab .mp-account-tools{gap:4px}
+  #mp-route-lab .mp-account-tools button{font-size:12px;padding:6px}
+}
+@container mp (max-width:460px){
+  #mp-route-lab .mp-account .mp-title{gap:7px}
+  #mp-route-lab .mp-brandname{font-size:16px;line-height:1.15}
+  #mp-route-lab #mpl-version{display:block;font-size:11px;margin:3px 0 0}
+  #mp-route-lab .mp-route-title h1{font-size:20px}
+  #mp-route-lab .mp-route-title #mpl-refresh{font-size:12px;padding-inline:0}
+}
 @container mp (max-width:920px){
   #mp-route-lab :is(.mp-peers,.mp-peers tbody){display:block}
   #mp-route-lab .mp-peers thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}

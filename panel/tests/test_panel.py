@@ -33,11 +33,16 @@ def main():
             return who.post('/api/'+path,base_url=W.ORIGIN,json=data,headers={'Origin':W.ORIGIN,'X-MP':'1'})
         def private(who=client):
             return who.get('/private/admin.js',base_url=W.ORIGIN).status_code
+        def page(who=client):
+            return who.get('/private/admin.html',base_url=W.ORIGIN,headers={'Accept':'text/html,application/xhtml+xml'})
         def sign(password=initial,who=client):
             return api('login',who,username='admin',password=password)
         def change(password=pw,who=client):
             return api('login',who,action='change',password=password,confirm=password)
         assert api('manage',op='state').status_code==401 and private()==401
+        assert page().status_code==302 and page().location=='/#login' and 'no-store' in page().headers['Cache-Control']
+        assert client.get('/private/admin.html',base_url=W.ORIGIN,headers={'Accept':'*/*'}).status_code==401
+        assert client.get('/private/admin.html',base_url=W.ORIGIN,headers={'Sec-Fetch-Mode':'navigate'}).location=='/#login'
         for op in ('update_check','update_install','update_status'):
             assert api('manage',op=op,rev=1).status_code==401
         assert api('transfer',op='export').status_code==401
@@ -66,7 +71,7 @@ def main():
         result=change()
         assert result.status_code==200 and result.json['change_required'] is False
         assert result.headers['Set-Cookie']!=cookie
-        assert private()==200 and private(second)==401 and change(who=second).status_code==401
+        assert private()==200 and page().status_code==200 and private(second)==401 and change(who=second).status_code==401
         assert not W.read()['must_change'] and 'until' not in W.read()
         with patch.object(W,'send_control',return_value=dict(ok=True)) as update:
             assert api('manage',op='update_install',rev=1,url='elsewhere').status_code==400
@@ -82,6 +87,11 @@ def main():
             assert api('transfer',op='export',password=pw,phrase='c'*23).status_code==200
             assert 'password' not in send.call_args.args[0]
         assert not W.init(other) and change().status_code==401
+        for session in W.sessions.values():session['seen']=time.time()-1201
+        expired=api('manage',op='update_status',rev=1)
+        assert expired.status_code==401 and expired.is_json and '__Host-mp-show-login=1' in expired.headers['Set-Cookie']
+        assert page().location=='/#login' and private()==401
+        assert sign(pw).status_code==200
         assert api('logout').status_code==200 and private()==401
         assert sign().status_code==401
         assert sign(pw).json['change_required'] is False and private()==200

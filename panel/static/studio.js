@@ -149,7 +149,10 @@
     drag = null
     if (state.art) draw()
   }
-  studio()
+  const loginHint=document.cookie.split(';').some(v=>v.trim()==='__Host-mp-show-login=1')
+  const loginOnOpen=location.hash==='#login'||loginHint
+  if(loginHint)document.cookie='__Host-mp-show-login=; Path=/; Max-Age=0; Secure; SameSite=Strict'
+  if(!loginOnOpen)studio()
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>{ if (state.art) draw() })
   let changing=false
   if (location.hash) history.replaceState(null,'','/')
@@ -172,6 +175,7 @@
   }
   el('entrance').onclick=show
   el('close').onclick=()=>location.replace('/')
+  if(loginOnOpen)show()
   function changeMode(on) {
     changing=on
     el('password').value=el('repeat').value=''

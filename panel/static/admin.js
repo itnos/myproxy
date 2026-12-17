@@ -57,7 +57,7 @@
   }
   async function api(data,path='/api/manage'){
     const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-MP':'1'},body:JSON.stringify({...data,rev:db?.rev})})
-    if(r.status===401){location.replace('/');throw Error('Войдите снова.')}
+    if(r.status===401){location.replace('/#login');throw Error('Войдите снова.')}
     if(r.status===429)throw Error('Слишком много запросов. Повторите чуть позже.')
     if(!r.headers.get('Content-Type')?.includes('application/json'))throw Error('Служба недоступна. Проверьте состояние ещё раз.')
     const result=await r.json()
@@ -116,7 +116,6 @@
     const body=el('clients'), rows=document.createDocumentFragment()
     const n=db.clients.length
     say('count','Всего '+n+(db.observedAt?' · данные на '+clock(db.observedAt):''))
-    say('version',db.version?'MyProxy '+db.version:'')
     el('peer-table').hidden=!n
     el('stats-note').hidden=!n
     notice('empty',n?'':db.sync?'В Amnezia пока нет клиентов.':'Не удалось получить список клиентов.')
@@ -139,15 +138,12 @@
   }
   function render(msg,keepPosition=false){
     el('admin').hidden=false;el('flow').hidden=true;fields.replaceChildren()
-    say('product',db.version?'MyProxy '+db.version:'MyProxy')
-    const recent=db.update && (db.observedAt||Date.now()/1000)-db.update.at<3600
-    notice('update-result',recent?db.update.message:'')
-    say('update',updating(db.update)?'Ход обновления':'Обновить панель')
+    say('version',db.version||'')
+    showRelease()
     say('gateway',location.hostname)
-    say('sync',db.sync?'Правила применены':'Проверьте вход Amnezia')
-    el('sync').classList.toggle('mp-block',!db.sync)
+    notice('sync',db.sync?'':'Не удалось подтвердить маршруты клиентов. Проверьте подключение Amnezia и обновите данные.')
     say('default',target(db.default)+' · клиентов без префикса — '+db.clients.filter(c=>!/^[^\s-]*-/.test(c.name.trim())).length)
-    notice('message',msg||(!db.sync?'Нет подтверждения синхронизации с Amnezia. Проверьте контейнер и защиту маршрута.':''))
+    notice('message',msg||'')
     if(!el('name').value) el('name').value=db.clients[0]?.name||'Алексей'
     const quick=el('quick');quick.replaceChildren(make('span','mp-light','Пример имени'))
     for(const p of ['',...Object.keys(db.rules).slice(0,8)]){
@@ -196,23 +192,30 @@
   }
   async function load(msg,keepPosition=false){db=await api({op:'state'});render(msg,keepPosition)}
   const updating=u=>u&&['queued','running'].includes(u.phase)
-  let releaseRequest=null
+  let releaseRequest=null, releaseInfo=null, releaseError=''
+  function showRelease(){
+    const offer=releaseInfo?.newer && releaseInfo.installed===db.version && !updating(db.update)
+    notice('update',offer?'Обновить MyProxy до '+releaseInfo.available:'')
+    const failed=db.update?.phase==='failed'&&(db.observedAt||Date.now()/1000)-db.update.at<3600
+    notice('update-result',releaseError||((failed||updating(db.update))?db.update.message:''))
+  }
   function latestRelease(){
     if(releaseRequest)return releaseRequest
-    say('available','Проверяю GitHub…')
-    el('available').classList.remove('mp-new-version')
     releaseRequest=api({op:'update_check'}).then(info=>{
-      say('available',info.newer?'Доступна '+info.available:'Версия актуальна')
-      el('available').classList.toggle('mp-new-version',info.newer)
+      releaseInfo=info
+      releaseError=''
+      showRelease()
       return info
     }).catch(error=>{
-      say('available','Не удалось проверить обновления')
+      releaseInfo=null
+      releaseError=error.message||'Не удалось проверить обновления на GitHub.'
+      showRelease()
       throw error
     }).finally(()=>{releaseRequest=null})
     return releaseRequest
   }
   async function trackUpdate(job){
-    screen('Обновление панели',job.target)
+    screen('Обновление MyProxy',job.target)
     summary('Установка версии '+job.target)
     detail('Обновление продолжится, даже если закрыть страницу. После перезапуска сайта может понадобиться повторный вход.')
     for(let i=0;i<90;i++){
@@ -231,8 +234,7 @@
     detail('Проверка заняла больше времени. Вернитесь к маршрутам и проверьте установленную версию.')
   }
   async function checkUpdate(){
-    screen('Обновление панели','MyProxy')
-    summary('Установлена версия '+db.version)
+    screen('Обновление MyProxy','Подтверждение')
     const state=await api({op:'update_status'})
     if(updating(state.update))return trackUpdate(state.update)
     const info=await latestRelease()
@@ -241,7 +243,7 @@
       main('К маршрутам',()=>task(()=>load()))
       return
     }
-    summary('Доступна версия '+info.available)
+    summary(info.installed+' → '+info.available)
     detail(info.notes)
     detail('Цифровая подпись проверена. Обновятся файлы панели. Пароль, профили Amnezia и маршруты сохранятся.')
     detail('Если сайт перезапустится, войдите с прежним паролем.')
@@ -477,12 +479,17 @@
   el('change').onclick=editDefault
   el('update').onclick=()=>task(checkUpdate,'Проверяю выпуск на GitHub и его подпись…')
   el('add').onclick=()=>onboard()
-  setInterval(()=>{if(!loading&&Date.now()-signedIn>1200000)logout()},15000)
+  function checkIdle(){
+    if(!loading&&Date.now()-signedIn>=1200000)location.replace('/#login')
+  }
+  setInterval(checkIdle,15000)
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)checkIdle()})
   window.addEventListener('pageshow',e=>{if(e.persisted)location.reload()})
   task(async()=>{
     await load()
     // Do not block the dashboard on GitHub. Installation is a separate,
     // explicit action that requires the version and the signed package ID.
-    if(!updating(db.update))latestRelease().catch(()=>{})
+    if(updating(db.update))return trackUpdate(db.update)
+    latestRelease().catch(()=>{})
   })
 })()
