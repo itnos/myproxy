@@ -202,6 +202,7 @@ def probe(n,st):
             N.health.record(n,row,value)
             return value
         N.tunnel_probe(n,row['ip'])
+        N.health.history(n,row,verified=True)
     except Exception:
         raise Reject(probe_issue(n,row)+suffix) from None
     return row['ip']
@@ -363,6 +364,28 @@ def client_policy(d,links):
     return dict(config,rules=[r for r in config['rules'] if r['client'] not in links])
 
 
+def server_status(st,only=None):
+    """Read the existing measurements. Polling must never start an exit test."""
+    watching=N.monitored(st)
+    dns_watching=N.dns_nodes(st)
+    nodes={}
+    for k,row in st['nodes'].items():
+        n=int(k)
+        if only is not None and only!=n:continue
+        age=handshake=None
+        if n not in watching and not row.get('imported') and not row.get('disabled'):
+            try:age=N.status(n)
+            except (OSError,ValueError,IndexError,sp.TimeoutExpired):pass
+            if age is not None:handshake=int(time.time())-max(0,age)
+        item=dict(age=age,usage=N.exit_usage.describe(n,row))
+        with N.health.lock:
+            item['health'],item['exitIp']=N.health.read(n,row) if n in watching else (None,None)
+            item.update(N.health.history(n,row,handshake=handshake))
+        if n in dns_watching:
+            item['dnsHealth']=N.dns_health.read(n,row,N.dns_policy(st)['delay'])[0]
+        nodes[k]=item
+    return dict(rev=st['rev'],observedAt=int(time.time()),nodes=nodes)
+
 def public(st):
     out=json.loads(json.dumps(st))
     out.pop('xray',None)
@@ -387,19 +410,16 @@ def public(st):
         source=ip.IPv6Address(R.route('-6','2606:4700:4700::1111')[1])
         if source.is_global and not source.scope_id:out['ingress6']=str(source)
     except (RuntimeError,ValueError,KeyError,IndexError):pass
-    watching=N.monitored(st)
+    status=server_status(st)
+    out['observedAt']=status['observedAt']
     dns_watching=N.dns_nodes(st)
     for k,v in out['nodes'].items():
         v.pop('outboundBox',None)
-        v['usage']=N.exit_usage.describe(int(k),v)
-        v['health'],v['exitIp']=N.health.read(int(k),st['nodes'][k]) if int(k) in watching else (None,None)
-        if int(k) in dns_watching:
-            v['dnsHealth']=N.dns_health.read(int(k),st['nodes'][k],N.dns_policy(st)['delay'])[0]
+        v.update(status['nodes'][k])
         entry=v.pop('sshAccess',None)
         if entry:v['ssh']={f:entry[f] for f in ('host','port','user','fingerprint','kind','locked')}
         v['sshHosts']=[x for x in (v['ip'],v.pop('v6',None)) if x]
         if v.get('imported'):v['sshHosts']=[]
-        v['age']=None if v.get('imported') or v.get('disabled') else N.status(int(k))
         if v.get('ownerKey') and v.get('externalPort',0)==54000+int(k):
             v['cleanup']=P.command('leave',v['ownerKey'])
         if v.get('relocated'):
@@ -415,7 +435,6 @@ def public(st):
         N.guard_legacy(st,paths,port)
         live=cmd(*ns,'nft','list','table','inet','mp_select',soft=True)
         out['clients']=clients
-        out['observedAt']=int(time.time())
         out['sync']=bool(live and (not N.domain_enabled(st) or N.domain_ready(ns)) and (ROOT/'sync').exists() and time.time()-(ROOT/'sync').stat().st_mtime<35)
     except Exception:
         out.update(sync=False,clients=[])
@@ -720,6 +739,7 @@ def run(q):
     if op=='update_status':return dict(version=U.current(),update=U.status())
     require(not T.journal().exists(),'Служба завершает изменение настроек. Обновите данные чуть позже.')
     if op=='xray_sub':return xray_sub(q.get('token'))
+    if op=='server_status':return server_status(N.settings())
     if op in ('outbound_preview','outbound_add','outbound_refresh','xray_save','xray_remove','xray_link','xray_original','xray_pause','xray_resume','xray_test','xray_rotate','add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','update_check','update_install','addresses','domains','domain_preview','settings_restore','restore'):
         if not busy.acquire(False): raise Reject('Уже выполняется другая операция. Повторите чуть позже.')
         try:
@@ -762,7 +782,9 @@ def run(q):
             require(type(n)==int and str(n) in st['nodes'],'Нет такого узла.')
             row=st['nodes'][str(n)]; target=row['code']
             if op=='server_switch':return switch_server(st,n,q.get('enabled'))
-            if op=='probe': return {'ip':probe(n,st)}
+            if op=='probe':
+                value=probe(n,st)
+                return dict(ip=value,status=server_status(st,n)['nodes'][str(n)])
             if op=='remove':
                 return remove_node(q,st,n)
             if row.get('fingerprint'):
@@ -948,6 +970,7 @@ if __name__=='__main__':
         os.chmod(SOCK,0o660)
         import signal
         N.usage=N.ClientUsage(ROOT/'usage.json')
+        N.health.load_history()
         def terminate(*args):raise SystemExit(0)
         signal.signal(signal.SIGTERM,terminate)
         threading.Thread(target=N.watch_usage,daemon=True,name='client-statistics').start()
@@ -957,4 +980,6 @@ if __name__=='__main__':
         threading.Thread(target=refresh_subscriptions,daemon=True,name='subscriptions').start()
         threading.Thread(target=WebWatchdog().watch,daemon=True,name='web-watchdog').start()
         try:server.serve_forever()
-        finally:N.usage.flush()
+        finally:
+            N.health.flush_history()
+            N.usage.flush()

@@ -54,7 +54,11 @@
 <div class="mp-plate mp-section"><div class="mp-byline"><div><h2>Выход без префикса</h2><p class="mp-sub" id="mpl-default"></p></div><button class="mp-action" id="mpl-change">Изменить выход</button></div></div>
 <div class="mp-panels">
 <section class="mp-plate mp-section"><div class="mp-split"><h2>Префиксы</h2><button id="mpl-plusrule" class="mp-action">+ Префикс</button></div><div id="mpl-rules"></div><div class="mp-note">Неизвестный префикс блокирует выход. Для кодов используйте латиницу.</div></section>
-<section class="mp-plate mp-section"><div class="mp-split"><h2>Серверы</h2><button id="mpl-add" class="mp-action">+ Добавить сервер</button></div><div id="mpl-servers"></div><details class="mp-server-help"><summary>Как работает переключение?</summary><p>Серверы можно включать независимо. Если выключить сервер, каждое правило сразу выберет следующий доступный из своего списка. Если такого нет, соединение будет заблокировано. Задержка из правила действует только при сбое связи.</p></details></section>
+<section class="mp-plate mp-section"><div class="mp-split"><h2>Серверы</h2><button id="mpl-add" class="mp-action">+ Добавить сервер</button></div><div id="mpl-server-sync" class="mp-mini"></div><div id="mpl-servers"></div><details class="mp-server-help"><summary>Статусы, проверки и переключение</summary>
+<p>Список обновляется каждые 10 секунд, пока вы его видите. «Обновить данные» перечитывает всю панель.</p>
+<p>«Доступен» означает, что через сервер удалось выйти в интернет. Время рядом показывает последнюю успешную проверку. MyProxy проверяет импортированные серверы и выходы, выбранные по имени в активной маршрутизации, примерно каждые 30 секунд.</p>
+<p>«Есть связь» показывает последний обмен с туннелем. Чтобы узнать, работает ли интернет через него, нажмите «⋯» и выберите «Проверить IP выхода».</p>
+<p>«Обновить из подписки» сверяет настройки включённых серверов с провайдером. Это происходит и автоматически раз в сутки.</p><p>Серверы можно включать независимо. Если выключить сервер, каждое правило сразу выберет следующий доступный из своего списка. Если такого нет, соединение будет заблокировано. Задержка из правила действует только при сбое связи.</p></details></section>
 </div>
 <section class="mp-plate mp-section">
   <div class="mp-split"><h2 id="mpl-clients-title">Клиенты</h2><div class="mp-rack"><span class="mp-info" id="mpl-count"></span><button id="mpl-client-refresh" class="mp-action">Обновить клиентов</button><button id="mpl-new-client" class="mp-mainbtn">+ Создать клиента</button></div></div>

@@ -77,18 +77,19 @@
   const logout=async()=>{
     try{await fetch('/api/logout',{method:'POST',headers:{'Content-Type':'application/json','X-MP':'1'},body:'{}'})}finally{location.replace('/')}
   }
-  async function api(data,path='/api/manage'){
-    const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-MP':'1'},body:JSON.stringify({...data,rev:db?.rev})})
+  async function api(data,path='/api/manage',signal){
+    const r=await fetch(path,{signal,method:'POST',headers:{'Content-Type':'application/json','X-MP':'1'},body:JSON.stringify({...data,rev:db?.rev})})
     if(r.status===401){location.replace('/#login');throw Error('Войдите снова.')}
     if(r.status===429)throw Error('Слишком много запросов. Повторите чуть позже.')
     if(!r.headers.get('Content-Type')?.includes('application/json'))throw Error('Служба недоступна. Проверьте состояние ещё раз.')
     const result=await r.json()
     if(!r.ok)throw Error(result.error||'Операция не завершена.')
-    signedIn=Date.now()
+    if(!signal)signedIn=Date.now()
     return result
   }
   async function task(fn,wait='Проверяю…'){
     if(loading)return
+    stopStatus()
     loading=true
     const lock=[...root.querySelectorAll('button,input,select,textarea')].filter(n=>!n.disabled)
     lock.forEach(n=>n.disabled=true)
@@ -98,6 +99,7 @@
     finally{loading=false;lock.forEach(n=>n.disabled=false);say('wait','')}
   }
   function screen(title,step,settings=false){
+    stopStatus()
     say('back',settings?'← К настройкам':'← К маршрутам')
     el('back').onclick=settings?transfer:()=>task(()=>load())
     el('admin').hidden=true;el('flow').hidden=false
@@ -174,6 +176,59 @@
     body.replaceChildren(rows)
   }
   const sampleName='Alex'
+  // Poll only the visible server list. Never probe tunnels or renew an idle login.
+  let statusRequest=null
+  const serverRows=new Map()
+  const dashboardOpen=()=>db&&!document.hidden&&!el('admin').hidden&&el('flow').hidden&&!loading
+  function stopStatus(){
+    statusRequest?.abort()
+    statusRequest=null
+  }
+  function serverStamp(t){
+    const d=new Date(t*1000)
+    return (d.toDateString()===new Date().toDateString()?'':handshakeDate.format(d)+' ')+clock(t)
+  }
+  function syncNote(at){
+    if(at)el('server-sync').dataset.at=String(at)
+    const last=Number(el('server-sync').dataset.at)
+    const label=last?'Данные на '+serverStamp(last):'Статусы серверов'
+    el('server-sync').classList.toggle('mp-waiting',!at)
+    say('server-sync',label+(at?' · каждые 10 с':' · не удалось обновить, повторю автоматически'))
+  }
+  async function pollServers(){
+    if(!dashboardOpen()||statusRequest||Date.now()-signedIn>=1200000)return
+    const view=db,request=new AbortController()
+    const current=()=>statusRequest===request&&view===db&&dashboardOpen()
+    statusRequest=request
+    const timer=setTimeout(()=>request.abort(),8000)
+    try{
+      const data=await api({op:'server_status'},'/api/manage',request.signal)
+      if(!current())return
+      if(data.rev!==view.rev){
+        // A subscription or another administrator changed the configuration.
+        // A menu can refer to a removed or replaced server. Wait until it closes.
+        if(el('servers').querySelector('.mp-server-menu[aria-expanded=true]')){
+          say('server-sync','Настройки изменились. Закройте меню, чтобы обновить список.')
+          return
+        }
+        const fresh=await api({op:'state',background:true},'/api/manage',request.signal)
+        if(!current()||el('servers').querySelector('.mp-server-menu[aria-expanded=true]'))return
+        db=fresh
+        render(el('message').textContent,true)
+        return
+      }
+      if(!data.observedAt||!data.nodes||[...serverRows.keys()].some(key=>!data.nodes[key]))throw Error()
+      for(const [key,refresh] of serverRows)refresh(data.nodes[key])
+      syncNote(data.observedAt)
+      preview()
+    }catch{
+      if(current())syncNote(null)
+    }finally{
+      clearTimeout(timer)
+      if(statusRequest===request)statusRequest=null
+    }
+  }
+
   let usagePeriod='today'
   function closeServerMenu(restoreFocus=false){
     const button=el('servers').querySelector('.mp-server-menu[aria-expanded=true]')
@@ -191,8 +246,9 @@
   })
   function serverMeters(servers){
     const meters=[]
-    if(Object.values(db.nodes).some(s=>s.usage)){
-      const periods=make('div','mp-periods')
+    const periods=make('div','mp-periods')
+    if(Object.keys(db.nodes).length){
+      periods.hidden=!Object.values(db.nodes).some(s=>s.usage)
       periods.setAttribute('role','group')
       periods.setAttribute('aria-label','Период статистики по серверам')
       for(const [key,name] of [['today','Сегодня'],['month','Этот месяц'],['total','Всё время']]){
@@ -206,11 +262,14 @@
       }
       servers.append(periods)
     }
-    return (line,usage)=>{
-      if(!usage)return
+    return (line,s)=>{
       const data=make('div','mp-server-meter')
-      if(usage.since)data.title='Начало учёта · '+new Date(usage.since*1000).toLocaleString('ru-RU')
       const redraw=()=>{
+        const usage=s.usage
+        data.hidden=!usage
+        if(!usage)return
+        periods.hidden=false
+        if(usage.since)data.title='Начало учёта · '+new Date(usage.since*1000).toLocaleString('ru-RU')
         const {rx,tx}=usage[usagePeriod]||{}
         data.replaceChildren()
         for(const [label,mark,val] of [['Принято','↓',rx],['Отправлено','↑',tx],['Всего','Всего',rx+tx]]){
@@ -226,6 +285,7 @@
       meters.push(redraw)
       redraw()
       line.append(data)
+      return redraw
     }
   }
   function render(msg,keepPosition=false){
@@ -262,6 +322,8 @@
       d.append(info,bt('Изменить',()=>editRule(p),'mp-edit'));rules.append(d)
     }
     const servers=el('servers');servers.replaceChildren()
+    serverRows.clear()
+    syncNote(db.observedAt||Math.floor(Date.now()/1000))
     const appendUsage=serverMeters(servers)
     if(db.pending){
       const p=db.pending
@@ -274,21 +336,32 @@
       const title=make('div','mp-server-title')
       title.append(make('strong','',s.name),make('span','',country(s.code)))
       const info=make('div','mp-server-info')
-      const status=off?'Выключен':healthLabel[s.health]||
-        (s.imported?'Выход не проверен':s.age===null?'Нет связи':s.age<210?'Связь '+s.age+' с назад':'Давно нет связи')
-      const ready=s.health?s.health==='up':!s.imported&&s.age!==null&&s.age<210
-      const tone=off?'':ready?'mp-ready':healthHelp[s.health]?'mp-waiting':s.health==='pending'?'':'mp-block'
-      const badge=make('span','mp-server-state '+tone,status)
-      if(!off&&healthHelp[s.health])badge.title=healthHelp[s.health]
-      info.append(badge)
-      const ip=exitIp(s)||s.ip
-      if(ip){
-        const addr=make('span','mp-server-ip mp-mono',ip)
-        addr.title=exitIp(s)?'IP выхода':'Адрес сервера. IP выхода пока не подтверждён.'
-        if(!exitIp(s))addr.prepend('Узел ')
-        info.append(addr)
+      const badge=make('span'),addr=make('span','mp-server-ip mp-mono')
+      const last=make('span','mp-server-last'),connection=txt('','mp-mini'),checked=txt('','mp-mini')
+      info.append(badge,last,addr,make('span','mp-server-proto',transport(s)))
+      function drawStatus(){
+        const seen=Number.isFinite(s.age)&&s.age>=0
+        const ready=s.health?s.health==='up':!s.imported&&seen&&s.age<210
+        const status=off?'Выключен':healthLabel[s.health]||
+          (s.imported?'Выход не проверен':!seen?'Нет связи':ready?'Есть связь':'Давно нет связи')
+        const tone=off?'':ready?'mp-ready':healthHelp[s.health]?'mp-waiting':s.health==='pending'?'':'mp-block'
+        badge.className='mp-server-state '+tone
+        badge.textContent=status
+        badge.title=off?'':healthHelp[s.health]||''
+        const ip=exitIp(s)
+        addr.hidden=!ip&&!s.ip
+        addr.textContent=ip||('Узел '+s.ip)
+        addr.title=ip?(ready?'IP выхода':'Последний известный IP выхода'):'Адрес сервера. IP выхода пока не подтверждён.'
+        const verified=!!(s.health||s.imported)
+        const at=verified?s.lastOk:s.lastHandshake
+        last.hidden=off||!at
+        last.textContent=at?((ready||s.health==='recovering'?'':verified?'Был доступен · ':'Последняя связь · ')+serverStamp(at)):''
+        last.title=verified?'Последняя успешная проверка выхода в интернет':'Последний обмен с туннелем'
+        connection.textContent=transport(s)+(s.subscription?' · подписка':'')+(s.imported&&!ip?' · IP выхода не проверен':'')
+        checked.textContent=s.lastOk?'Последняя успешная проверка IP · '+serverStamp(s.lastOk):
+          verified?'Время успешной проверки пока неизвестно.':'Время связи показывает последний обмен с туннелем.'
       }
-      info.append(make('span','mp-server-proto',transport(s)))
+      drawStatus()
       const feedback=txt('','mp-mini')
       feedback.setAttribute('role','status')
       feedback.hidden=true
@@ -333,7 +406,7 @@
       buttons.append(power,menu)
       line.append(row(title,buttons),info)
       const meta=make('div','mp-server-meta')
-      meta.append(txt(transport(s)+(s.subscription?' · подписка':'')+(s.imported&&!exitIp(s)?' · IP выхода не проверен':''),'mp-mini'))
+      meta.append(connection,checked)
       if(s.externalPort)meta.append(txt('UDP на входе '+(53200+n)+' · на выходе '+s.externalPort,'mp-mini'))
       const links=assigned?tags(s.code).concat(db.default===s.code?['без префикса']:[]):[]
       const routes=db.domainRouting
@@ -344,20 +417,26 @@
         if(dnsReserve(n))links.push('Резерв DNS')
       }
       if(links.length)meta.append(txt(links.join(' · '),'mp-mini'))
-      appendUsage(line,s.usage)
+      const redrawUsage=appendUsage(line,s)
+      serverRows.set(key,data=>{
+        Object.assign(s,data)
+        drawStatus()
+        redrawUsage()
+      })
       line.append(feedback)
       const acts=make('div','mp-server-acts')
       acts.addEventListener('click',event=>{
         if(event.target.closest('button'))closeServerMenu(true)
       },true)
       if(!off){
-        acts.append(bt('Проверить',()=>perform('Проверяю выход…',async()=>{
+        acts.append(bt('Проверить IP выхода',()=>perform('Проверяю выход в интернет через этот сервер…',async()=>{
           const test=await api({op:'probe',id:n})
-          feedback.textContent='Выход подтверждён · '+test.ip
+          if(test.status)serverRows.get(key)(test.status)
+          feedback.textContent='Проверка пройдена · IP выхода '+test.ip+(test.status?.lastOk?' · '+serverStamp(test.status.lastOk):'')
         }),'mp-switch'))
         if(!assigned)acts.append(bt(active(s.code)?'Назначения '+s.code:'Назначить префикс',()=>activate(n),'mp-switch'))
         if(s.fingerprint)acts.append(bt('Отпечаток',()=>{feedback.classList.remove('mp-block');feedback.textContent=s.fingerprint;feedback.hidden=false},'mp-switch'))
-        if(s.subscription)acts.append(bt('Обновить подписку',()=>refreshSubscription(n),'mp-switch'))
+        if(s.subscription)acts.append(bt('Обновить из подписки',()=>refreshSubscription(n),'mp-switch'))
       }
       if(n&&!s.imported&&s.sshHosts?.length)acts.append(bt(s.ssh?'SSH · '+sshKind(s.ssh.kind):'SSH',()=>sshSettings(n),'mp-switch'))
       if(s.move)acts.append(bt('Переезд',()=>moveExit(n)))
@@ -682,12 +761,13 @@
     else detail('Все серверы уже есть в панели.')
   }
   function refreshSubscription(id){
-    screen('Обновить подписку?',db.nodes[id].name)
-    summary('Обновятся все серверы, которые вы добавили из этой подписки. Выбранные маршруты и приоритеты сохранятся.')
-    detail('Если провайдер изменил ключи, соединения могут прерваться. Если сервер пропал из подписки, MyProxy сохранит прежние настройки.')
-    main('Обновить подписку',()=>task(async()=>{
-      await outboundApi('refresh',{id})
-      await load('Серверы подписки обновлены.',true)
+    screen('Обновить из подписки?',db.nodes[id].name)
+    summary('MyProxy заново скачает настройки у провайдера для всех включённых серверов из этой ссылки.')
+    detail('Проверка запускается автоматически раз в сутки. При ошибке MyProxy повторит её через час. Срок оплаты не меняется.')
+    detail('Если настройки изменились, MyProxy проверит новые подключения перед заменой. Связь может ненадолго прерваться. При ошибке останутся прежние настройки.')
+    main('Обновить сейчас',()=>task(async()=>{
+      const result=await outboundApi('refresh',{id})
+      await load(result.added?.length===0?'В подписке нет изменений.':'Серверы подписки обновлены.',true)
     },'Проверяю подписку…'))
   }
   function serverForm(old,reverse){
@@ -2778,7 +2858,13 @@
     if(!loading&&Date.now()-signedIn>=1200000)location.replace('/#login')
   }
   setInterval(checkIdle,15000)
-  document.addEventListener('visibilitychange',()=>{if(!document.hidden)checkIdle()})
+  setInterval(pollServers,10000)
+  document.addEventListener('visibilitychange',()=>{
+    if(document.hidden)return stopStatus()
+    checkIdle()
+    pollServers()
+  })
+  window.addEventListener('pagehide',stopStatus)
   window.addEventListener('pageshow',e=>{if(e.persisted)location.reload()})
   task(async()=>{
     await load()

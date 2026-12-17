@@ -98,6 +98,64 @@ def counters():
     assert not meter.describe(1,dict(node,ip='8.8.8.8'))
     print('PASS change of day/month, meter and interface restarts, replacement')
 
+def server_status(root):
+    sample=copy.deepcopy(st)
+    node=sample['nodes']['1']
+    node.update(code='CZ',imported='awg',outboundBox='private-config',sshAccess=dict(secret='private-ssh'))
+    sample['nodes']['2']['disabled']=True
+    sample['nodes']['4']=dict(ip='8.8.4.4',code='CZ')
+    tick=[0]
+    tracker=N.ExitHealth(lambda:tick[0])
+    now=1700000000
+    with patch.object(N,'ROOT',root),patch.object(N,'settings',return_value=sample),\
+            patch.object(N,'health',tracker),patch.object(N,'external_ip') as check,\
+            patch.object(N,'status',return_value=30) as link,patch.object(N.time,'time',return_value=now) as wall,\
+            patch.object(N,'client_rows') as clients,patch.object(N,'apply') as apply:
+        def read():
+            return C.run(dict(op='server_status',rev=sample['rev']))
+        tracker.record(1,node,node['ip'])
+        previous=copy.deepcopy(tracker.rows)
+        reply=read()
+        link.assert_called_once_with(4)
+        assert reply['rev']==5 and reply['observedAt']==now
+        assert set(reply)=={'nodes','observedAt','rev'} and 'private-' not in json.dumps(reply)
+        first=reply['nodes']['1']
+        assert first['health']=='up' and first['lastOk']==now and first['lastHandshake'] is None
+        assert reply['nodes']['2']['health'] is None and reply['nodes']['2']['age'] is None
+        assert reply['nodes']['4']['lastOk'] is None and reply['nodes']['4']['lastHandshake']==now-30
+        assert read()==reply and tracker.rows==previous
+        link.return_value=None
+        tick[0]=30
+        wall.return_value=now+30
+        tracker.record(1,node,None)
+        assert read()['nodes']['1']['health']=='checking'
+        tick[0]=100
+        tracker.record(1,node,None)
+        assert read()['nodes']['1']['health']=='down'
+        tick[0]=240
+        wall.return_value=now+240
+        tracker.record(1,node,None)
+        assert read()['nodes']['1']['lastOk']==now
+        assert read()['nodes']['4']['lastHandshake']==now-30 and read()['nodes']['4']['age'] is None
+        assert not check.called and not clients.called and not apply.called
+        tracker.flush_history()
+        disk=(root/'exit-history.json').read_text()
+        assert 'private-' not in disk and node['ip'] not in disk
+        N.health=N.ExitHealth()
+        N.health.load_history()
+        assert read()['nodes']['1']['lastOk']==now and read()['nodes']['1']['health']=='pending'
+        assert not N.health.rows
+        node['outboundBox']='replaced'
+        assert read()['nodes']['1']['lastOk'] is None
+        with patch.object(N,'start_import'),patch.object(N,'namespace',return_value=(0,[],None,None)),patch.object(N,'attach'):
+            check.return_value=node['ip']
+            result=C.run(dict(op='probe',rev=5,id=1))
+            assert result['ip']==node['ip'] and result['status']['lastOk']==now+240
+        sample['nodes'].pop('1')
+        N.health.flush_history()
+        assert N.health.history(1,node)['lastOk'] is None
+    print('PASS статусы без активных проб, времена ответа и связи, перезапуск, замена и удаление выхода')
+
 def switches(root):
     state=copy.deepcopy(st)
     state['domainRouting']=dict(d,rules=[dict(rules[1],target='chain:1,2,3@300')],dns=dict(servers=[2,3],delay=300))
@@ -239,5 +297,6 @@ def request_id(request):request('refresh',id=1)
 def request_token(request,info,items):request('add',token=info['token'],items=items)
 if __name__=='__main__':
     priority();counters()
+    with tempfile.TemporaryDirectory() as tmp:server_status(Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:switches(Path(tmp))
     with tempfile.TemporaryDirectory() as directory:import_api(directory)

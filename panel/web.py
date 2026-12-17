@@ -46,7 +46,7 @@ def set_password(password):
 def err(text='Нет доступа.',code=403):
     return jsonify(error=text),code
 def login_id(): return digest(request.host+'|'+request.cookies.get(admin,''))
-def authorized():
+def authorized(touch=True):
     now=time.time()
     sid=login_id()
     with guard:
@@ -55,7 +55,7 @@ def authorized():
             sessions.pop(sid,None)
             return False
         if s['scope']!='admin': return False
-        s['seen']=now
+        if touch:s['seen']=now
         return True
 def issue_session(now,db):
     # A setup cookie can only authorize the password change, never a panel request.
@@ -142,15 +142,18 @@ def logout():
     return res
 @app.post('/api/manage')
 def manage():
-    if not authorized():
+    q=request.get_json(silent=True)
+    # A visible dashboard must still time out when the administrator is away.
+    poll=isinstance(q,dict) and (q.get('op')=='server_status' or
+                                 (q.get('op')=='state' and q.get('background') is True))
+    if not authorized(touch=not poll):
         res=err('Сеанс завершён. Войдите снова.',401)
         # Older admin tabs redirect to / on a 401 during a web restart.
         # This one-shot display hint contains no session or account data.
         if request.cookies.get(admin):
             res[0].set_cookie('__Host-mp-show-login','1',max_age=45,secure=True,samesite='Strict',path='/')
         return res
-    q=request.get_json(silent=True)
-    if not isinstance(q,dict) or q.get('op') not in ('state','default','rule','delete','probe','server_switch','activate','remove','fingerprint','add','ssh_pin','invite','revoke','update_check','update_install','update_status',
+    if not isinstance(q,dict) or q.get('op') not in ('state','server_status','default','rule','delete','probe','server_switch','activate','remove','fingerprint','add','ssh_pin','invite','revoke','update_check','update_install','update_status',
                                                     'xray_save','xray_pause','xray_resume','xray_remove','xray_rotate','xray_link','xray_original','xray_test',
                                                     'client_add','client_rename','client_pause','client_resume','client_rotate','client_issued'): return err()
     if q['op']=='client_issued' and set(q)!={'op','rev','ref','previous','address','endpoint'}:return err()
@@ -215,7 +218,7 @@ def transfer():
 def send_control(q):
     try:
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
-            s.settimeout(440)
+            s.settimeout(6 if q.get('op')=='server_status' else 440)
             s.connect(SOCKET)
             s.sendall(json.dumps(q,ensure_ascii=False).encode()+b'\n')
             for field in ('password','credential','keyPass','source'):q.pop(field,None)

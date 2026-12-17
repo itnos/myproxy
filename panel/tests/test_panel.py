@@ -52,6 +52,7 @@ def main():
         def change(password=pw,who=client):
             return api('login',who,action='change',password=password,confirm=password)
         assert api('manage',op='state').status_code==401 and private()==401
+        assert api('manage',op='server_status').status_code==401
         assert page().status_code==302 and page().location=='/#login' and 'no-store' in page().headers['Cache-Control']
         assert client.get('/private/admin.html',base_url=W.ORIGIN,headers={'Accept':'*/*'}).status_code==401
         assert client.get('/private/admin.html',base_url=W.ORIGIN,headers={'Sec-Fetch-Mode':'navigate'}).location=='/#login'
@@ -143,6 +144,15 @@ def main():
                 assert not send.called
                 assert api('transfer',op=op,password=pw,**extra).status_code==200
                 assert 'password' not in send.call_args.args[0]
+        with patch.object(W,'send_control',return_value=dict(ok=True)):
+            last=time.time()-1190
+            for session in W.sessions.values():session['seen']=last
+            assert api('manage',op='server_status',rev=1).status_code==200
+            assert api('manage',op='state',rev=1,background=True).status_code==200
+            assert W.sessions and all(s['seen']==last for s in W.sessions.values())
+            assert api('manage',op='state',rev=1).status_code==200
+            assert any(s['seen']>last for s in W.sessions.values())
+        print('PASS автоматическое обновление требует входа и не продлевает сеанс')
         configured=(W.DB/'auth.json').read_bytes()
         assert not W.init(other) and change().status_code==401
         assert (W.DB/'auth.json').read_bytes()==configured

@@ -341,6 +341,8 @@ def watch_usage():
             usage.flush()
         except Exception:
             print('MyProxy: client counters unavailable',flush=True)
+        try:health.flush_history()
+        except Exception:pass
         try:exit_usage.poll()
         except Exception:pass
         time.sleep(10)
@@ -525,6 +527,7 @@ class ExitHealth:
     """Timers depend on elapsed monotonic time, never on number of clicks or polls."""
     def __init__(self,clock=time.monotonic):
         self.rows={}
+        self.times={}
         self.clock=clock
         self.lock=threading.RLock()
     def record(self,n,row,external):
@@ -536,6 +539,7 @@ class ExitHealth:
             # A first successful measurement can be used immediately. After
             # confirmed loss a single lucky reply cannot steal priority back.
             good=bool(external)
+            if good and isinstance(external,str):self.times.setdefault(key,{})['lastOk']=int(time.time())
             since=old['since'] if old and good==old['good'] else now
             stable=now-since
             eligible=set(old['eligible'] if old else ())
@@ -549,6 +553,34 @@ class ExitHealth:
         if self.clock()-res['at']>95:return 'down',None
         if res['good']:return ('up' if delay in res['eligible'] else 'recovering'),res['ip']
         return ('checking' if delay in res['eligible'] else 'down'),res['ip']
+    # Display history only. Restoring it must never make an exit eligible.
+    def history(self,n,row,*,verified=False,handshake=None):
+        key=_identity(n,row)
+        with self.lock:
+            seen=self.times.get(key,{})
+            if verified:seen['lastOk']=int(time.time())
+            if handshake:seen['lastHandshake']=handshake
+            if seen:self.times[key]=seen
+            return dict(lastOk=seen.get('lastOk'),lastHandshake=seen.get('lastHandshake'))
+    def load_history(self):
+        try:
+            raw=json.loads((ROOT/'exit-history.json').read_text())
+            if not isinstance(raw,dict):return
+            now=int(time.time())
+            with self.lock:
+                for key,row in raw.items():
+                    if not isinstance(row,dict):continue
+                    self.times[key]={field:t for field,t in row.items() if field in ('lastOk','lastHandshake')
+                                     and type(t) is int and 0<t<=now}
+        except (OSError,ValueError):pass
+    def flush_history(self):
+        try:
+            valid={_identity(int(k),node) for k,node in settings()['nodes'].items()}
+            with self.lock:
+                self.times={k:v for k,v in self.times.items() if k in valid}
+                data=json.dumps(self.times,sort_keys=True)
+            put(ROOT/'exit-history.json',data)
+        except (OSError,ValueError,KeyError):pass
     def forget(self,n):
         with self.lock:self.rows.pop(n,None)
 
@@ -2024,7 +2056,7 @@ def tunnel_probe(n,want):
     need(got and got[1]==want,'IPv4 probe')
     return want
 def status(n):
-    raw=cmd(B/'musl',B/'awg','show',ifname(n),'latest-handshakes',soft=True)
+    raw=cmd(B/'musl',B/'awg','show',ifname(n),'latest-handshakes',soft=True,timeout=2)
     if not raw: return None
     last=int(raw.split()[1])
     return int(time.time())-last if last else None
