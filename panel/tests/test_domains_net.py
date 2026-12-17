@@ -187,6 +187,32 @@ try:
     test(1,'1.1.1.1',None,True)
     test(1,'local.example',entry,True)
     print('PASS independent visible domain, plain HTTP IP, unnamed TLS on the same address')
+    # One policy for unnamed connections, with no special-case destination.
+    generic=dict(new,default='country:IL',confirmed='country:CZ',unknown='direct',lists=[],rules=[])
+    trial=dict(st,domainRouting=generic)
+    N.apply(trial)
+    for addr in ('1.1.1.1','1.1.1.2'):
+        test(1,addr,entry,True)
+        test(1,addr,cz)
+        test(1,'other.example',il,True,addr)
+    udp(53,'CZ','1.1.1.1')
+    udp(9889,'entry','1.1.1.1')
+    test(3,'1.1.1.1',None,True)
+    test(4,'1.1.1.1',None,True)
+    generic['confirmed']='block'
+    N.apply(trial)
+    test(1,'1.1.1.1',None)
+    test(1,'1.1.1.1',entry,True)
+    generic['confirmed']='direct'
+    N.apply(trial)
+    test(1,'1.1.1.1',entry)
+    test(1,'1.1.1.1',entry,True)
+    generic.update(lists=[group('pick','1.1.1.1')],rules=[rule('pick','block'),rule('pick','country:IL','2'*24)])
+    N.apply(trial)
+    test(1,'1.1.1.1',None,True)
+    test(2,'1.1.1.1',il,True)
+    test(1,'1.1.1.2',entry,True)
+    print('PASS direct unnamed policy, distinct HTTP, TLS and UDP, DNS, client blocks and higher priority rules')
     # No IP lists. The single global setting covers all permitted clients.
     d['unknown']='country:IL'
     N.apply(st)

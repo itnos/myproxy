@@ -134,7 +134,18 @@ def independent(d,strict,st,peers,one,two):
     assert N.domain_decision(new,one,'microsoft.com')==('country:IL','Microsoft')
     reject(N.domain_settings,dict(new,ipPolicy=strict['ipPolicy']))
     reject(N.domain_settings,dict(new,confirmed='bad'))
-    reject(N.domain_settings,dict(new,unknown='direct',confirmed='country:IL'))
+    for confirmed in values:
+        out=N.domain_settings(dict(new,lists=[],rules=[],unknown='direct',confirmed=confirmed))
+        assert N.domain_direct(out) and N.domain_decision(out,one,'1.1.1.1')==('direct',None)
+        raw,allowed,direct=N.domain_config(dict(st,domainRouting=out),peers)
+        assert direct and len(allowed)==2
+        assert all('ip_cidr' not in r for r in json.loads(raw)['route']['rules'])
+        assert json.loads(raw)['route']['rules'][-2]['outbound']=='exit'+str(N.DIRECT)
+        if confirmed!='direct':
+            with patch.object(N.subprocess,'Popen',side_effect=AssertionError('worker must not start')):
+                try:N.http_start([],raw)
+                except RuntimeError as error:assert str(error)=='HTTP policy'
+                else:raise AssertionError('Missing explicit permission for unverified HTTP')
     print('PASS independent choices, 45 legacy combinations and paused rules')
     return new
 
@@ -192,16 +203,22 @@ def main():
             assert N.settings()['domainRouting']==d
             reject(C.run,q)
             p=dict(op='domain_preview',rev=10,config=on,ref=one,host='a.microsoft.com')
-            assert C.run(p)==dict(target='country:IL',name='Microsoft')
+            off=dict(target='country:CZ',off=True)
+            assert C.run(p)==dict(saved=off,target='country:IL',name='Microsoft')
             assert C.run(dict(p,config=mixed,host='1.1.1.1'))['target']=='country:IL'
             assert C.run(dict(p,config=mixed,host='1.1.1.2'))['target']=='country:IL'
             assert C.run(dict(p,config=dict(mixed,unknown='block'),host='1.1.1.2'))['target']=='block'
             assert C.run(dict(p,config=mixed,host='other.org',destination='1.0.0.2'))['target']=='country:IL'
-            assert C.run(dict(p,config=strict,host='1.1.1.2'))==dict(confirmed='direct',target='country:CZ',name=None)
-            assert C.run(dict(p,config=strict,host='1.1.1.1'))==dict(target='country:IL',name='Microsoft')
+            assert C.run(dict(p,config=strict,host='1.1.1.2'))==dict(saved=off,confirmed='direct',target='country:CZ',name=None)
+            assert C.run(dict(p,config=strict,host='1.1.1.1'))==dict(saved=off,target='country:IL',name='Microsoft')
             assert C.run(dict(p,config=strict,host='1.1.1.2',ref=blocked))==dict(blocked=True,target='block')
-            assert C.run(dict(p,config=split,host='1.1.1.2'))==dict(target='country:IL',confirmed='direct',name=None)
-            assert C.run(dict(p,config=split,host='example.org'))==dict(target='country:CZ',name=None)
+            assert C.run(dict(p,config=split,host='1.1.1.2'))==dict(saved=off,target='country:IL',confirmed='direct',name=None)
+            assert C.run(dict(p,config=split,host='example.org'))==dict(saved=off,target='country:CZ',name=None)
+            no_name=dict(split,confirmed='block',unknown='direct',lists=[],rules=[])
+            reject(C.run,dict(q,rev=10,config=no_name))
+            for ip in ('1.1.1.1','1.1.1.2'):
+                assert C.run(dict(p,config=no_name,host=ip))==dict(saved=off,target='direct',confirmed='block',name=None)
+            assert C.run(dict(p,config=no_name,ref=blocked,host='1.1.1.1'))['blocked']
             reject(C.run,dict(q,rev=10,config=split))
             reject(C.run,dict(q,rev=10,config=dict(strict,enabled=True)))
             assert C.run(dict(p,ref=blocked))['blocked']
@@ -220,6 +237,14 @@ def main():
             assert N.settings()['rev']==10 and not N.domain_enabled(apply.call_args.args[0])
             apply.side_effect=None
             assert C.run(q)['saved'] and N.domain_enabled(N.settings())
+            actual=dict(p,rev=11,host='1.1.1.1')
+            assert C.run(actual)==dict(target='block',name=None,confirmed='block')
+            revised=dict(on,confirmed='direct',unknown='client')
+            view=C.run(dict(actual,config=revised))
+            assert view==dict(target='country:CZ',name=None,confirmed='direct',saved=dict(target='block',name=None,confirmed='block'))
+            assert N.settings()['domainRouting']==on
+            assert C.run(dict(actual,config=dict(revised,unknown='direct')))['target']=='direct'
+            print('PASS saved vs draft comparison, disabled status and unchanged files')
         with patch.object(N,'B',Path(root)),patch.object(N,'cmd') as fake,patch.object(N.os,'uname') as machine:
             machine.return_value.machine='x86_64'
             def corrupt(*args,**kw):Path(args[-2]).write_bytes(b'corrupt')

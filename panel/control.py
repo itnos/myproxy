@@ -197,13 +197,21 @@ def domains(q):
             item=next((v for v in N.read_peers().values() if v[1]==ref),None)
             require(item and isinstance(q.get('host'),str),'Выберите клиента и укажите домен или IPv4.')
             code=N.classify(item[0],st)
-            choice,name=N.domain_decision(d,ref,q['host'],q.get('destination',''))
             if code not in st['active'] or ref in st.get('paused',[]):return dict(target='block',blocked=True)
             def resolve(t):return 'country:'+code if t=='client' else t
-            result=dict(target=resolve(choice),name=name)
-            # This is a simulation. The browser can never declare real traffic verified.
-            if name is None and N.is_ipv4_item(q['host'].strip()):
-                result['confirmed']=resolve(N.separate_routes(d)['confirmed'])
+            def preview(config):
+                choice,name=N.domain_decision(config,ref,q['host'],q.get('destination',''))
+                result=dict(target=resolve(choice),name=name)
+                if name is None and N.is_ipv4_item(q['host'].strip()):
+                    result['confirmed']=resolve(N.separate_routes(config)['confirmed'])
+                return result
+            # Calculate both under the same revision. A draft is never evidence
+            # that the saved route changed or that the destination responded.
+            result=preview(d)
+            if not N.domain_enabled(st):
+                result['saved']=dict(target=resolve('client'),off=True)
+            elif N.separate_routes(d)!=N.separate_routes(st['domainRouting']):
+                result['saved']=preview(st['domainRouting'])
             return result
         if d['enabled'] and N.domain_direct(d):
             require(q.get('allowDirect') is True,'Подтвердите прямой выход с вашего сервера.')

@@ -303,10 +303,6 @@ def domain_settings(d):
                  isinstance(d['rules'],list))
     if 'confirmed' in d:
         domain_check(domain_target(d['confirmed']))
-        # The only legacy all-direct policy has both address classes direct.
-        # An independent HTTP check must never pass doubt to a direct socket.
-        domain_check(d['unknown']!='direct' or d['confirmed']=='direct',
-                     'Для соединений без имени выберите шлюз или блокировку вместо прежнего прямого выхода.')
     if 'ipPolicy' in d:
         mode=d['ipPolicy']
         domain_check(isinstance(mode,dict) and set(mode)=={'confirmed','uncertain'} and
@@ -561,7 +557,7 @@ table inet mp_direct {{
 # No keys, user settings, external listener, DNS lookups or request logs.
 _HTTP_LIMIT=16384
 def verified_http(header,host,port):
-    """Return a single bodyless origin request, or None for the protected path."""
+    """Return a single bodyless origin request, or None for the unnamed policy."""
     if len(header)>_HTTP_LIMIT or not header.endswith(b'\r\n\r\n'):return None
     lines=header[:-4].split(b'\r\n')
     if not re.fullmatch(rb'(GET|HEAD) /(?!/)[\x21-\x7e]* HTTP/1\.1',lines[0]):return None
@@ -635,7 +631,7 @@ def http_worker():
         if name not in passwords:return
         expected,yes,no=passwords[name]
         if not hmac.compare_digest(token,expected.encode('ascii')):return
-        if no==DIRECT:return
+        if no==DIRECT and settings.get('directUnknown') is not True:return
         writer.write(b'\x01\x00')
         if await read(4)!=b'\x05\x01\x00\x01':return
         addr=public_v4(str(ip.IPv4Address(await read(4))))
@@ -665,7 +661,8 @@ def http_worker():
             try:
                 header=await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'),3)
             except (asyncio.LimitOverrunError,asyncio.TimeoutError):
-                # readuntil leaves unconsumed bytes available for the gateway.
+                # An incomplete check must not initiate a direct connection.
+                if no==DIRECT:return
                 header=b''
             checked=verified_http(header,addr,port)
             node=yes if checked is not None else no
@@ -697,7 +694,7 @@ def http_worker():
                 await asyncio.sleep(1)
     asyncio.run(serve())
 
-def http_start(ns,raw):
+def http_start(ns,raw,*,direct_unknown=False):
     global _http_proc
     import select,secrets
     config=json.loads(raw)
@@ -707,7 +704,8 @@ def http_start(ns,raw):
     for outbound in tunnels:
         tag=outbound['tag']
         nodes=[None if v=='None' else int(v) for v in tag.split('-')[-2:]]
-        need(all(n is None or 0<=n<=DIRECT for n in nodes) and nodes[1]!=DIRECT,'HTTP policy')
+        need(all(n is None or 0<=n<=DIRECT for n in nodes) and
+             (nodes[1]!=DIRECT or direct_unknown is True),'HTTP policy')
         outbound['password']=secrets.token_hex(32)
         routes[tag]=[outbound['password'],*nodes]
     # CAP_NET_RAW allows SO_MARK on Linux 5.17+. No admin capabilities,
@@ -718,7 +716,7 @@ def http_start(ns,raw):
         cwd='/',stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
     try:
         with _http_proc.stdin as stream:
-            stream.write(json.dumps(dict(routes=routes)).encode())
+            stream.write(json.dumps(dict(routes=routes,directUnknown=direct_unknown)).encode())
         with _http_proc.stdout as out:
             if not select.select([out],[],[],5)[0]:raise TimeoutError()
             port=int(out.readline(10))
@@ -815,7 +813,10 @@ def apply_domains(st,pid,ns,peers):
         attach(DIRECT,pid,ns,wan)
     else:remove_direct(ns)
     if restart:
-        try:domain_start(exe,ns,http_start(ns,raw))
+        # A failed route never enables direct access. Only an explicitly
+        # selected unnamed route can authorize it for the HTTP worker.
+        direct_unknown=separate_routes(st['domainRouting'])['unknown']=='direct'
+        try:domain_start(exe,ns,http_start(ns,raw,direct_unknown=direct_unknown))
         except Exception:
             stop_domains()
             raise

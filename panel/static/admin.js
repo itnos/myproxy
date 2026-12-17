@@ -829,9 +829,12 @@
       return d.enabled&&([d.default,d.confirmed,d.unknown].includes('direct')||d.rules.some(r=>r.target==='direct'))
     }
     const savedConsent=directEnabled()
-    const legacyUnknown=d.unknown==='direct'
     let approved=savedConsent
     const expanded=new Set()
+    const pageSize=6,pages={lists:0,rules:0}
+    const pageOf=index=>Math.max(0,Math.floor(index/pageSize))
+    const ordered=()=>[...d.rules.filter(r=>r.client),...d.rules.filter(r=>!r.client)]
+    let ordering=false
     let position=0
     function rememberHome(){
       const panels=fields.querySelectorAll('details[data-route]')
@@ -880,7 +883,7 @@
         const id=g?.id||crypto.randomUUID().replaceAll('-','')
         const entry={id,name:label,domains,subdomains:sub.checked}
         if(g)Object.assign(g,entry)
-        else d.lists.push(entry)
+        else {d.lists.push(entry);pages.lists=pageOf(d.lists.length-1)}
         home()
       })
       if(g&&!used)fields.append(bt('Удалить список',()=>{d.lists=d.lists.filter(x=>x!==g);home()},'mp-danger'))
@@ -906,16 +909,27 @@
         if(d.rules.some(v=>v!==r&&v.list===entry.list&&v.client===entry.client))return notice('error','Такое правило уже есть. Измените его выход.')
         if(r)Object.assign(r,entry)
         else d.rules.push(entry)
+        pages.rules=pageOf(ordered().indexOf(r||entry))
         home()
       })
       if(r)fields.append(bt('Удалить правило',()=>{d.rules=d.rules.filter(v=>v!==r);home()},'mp-danger'))
     }
     function checkRule(){
-      back('Проверить правило')
-      detail('Проверка по черновику без подключения к сайту. Порт 53 всегда использует обычный шлюз клиента.')
+      back('Расчёт маршрута')
+      detail('Показывает маршрут по настройкам. Доступность сайта не проверяется.')
       const who=select('Клиент',clients)
-      const host=input('Домен или IPv4','','text',253)
-      host.placeholder='login.microsoft.com или 1.1.1.1'
+      const host=input('Домен, IPv4 или ссылка','','text',4096)
+      host.placeholder='https://1.1.1.1/cdn-cgi/trace'
+      function parseHost(){
+        const value=host.value.trim()
+        if(!/[/:?#@]/.test(value))return {address:value}
+        if(/^https?:\/\//i.test(value))try{
+          const u=new URL(value)
+          if(!u.username&&!u.password&&!u.port&&!u.hostname.includes(':'))
+            return {address:u.hostname,scheme:u.protocol.slice(0,-1)}
+        }catch{}
+        return null
+      }
       const dest=input('IPv4 сайта, если известен','','text',15)
       dest.placeholder='Например, 1.1.1.1'
       const ipRules=d.lists.some(g=>g.domains.some(isIP))
@@ -925,51 +939,83 @@
       answer.hidden=true
       dest.oninput=who.onchange=()=>{answer.hidden=true}
       host.oninput=()=>{
-        const value=host.value.trim()
+        const {address:value,scheme}=parseHost()||{}
         answer.hidden=true
         dest.value=''
         dest.parentElement.hidden=!ipRules||!value||isIP(value)
-        hint.textContent=!value?'Оставьте поле пустым, чтобы проверить соединение без имени и без совпадения по IP.':
+        hint.textContent=value===undefined?'Введите домен, IPv4 или ссылку HTTP/HTTPS без логина, пароля и нестандартного порта.':
+          !value?'Пустое поле проверяет выход без видимого домена и без совпадения по IP.':
+          scheme?(isIP(value)?'IPv4':'Домен')+' · '+value+' · '+scheme.toUpperCase()+'. Путь страницы не влияет на маршрут.':
           isIP(value)?'Покажем выходы для HTTP и HTTPS по этому IP.':
           ipRules?'Без IP проверим только имя. Если адрес есть в списках, он тоже может повлиять на выход.':'Если приложение скроет имя, результат может отличаться.'
       }
       host.oninput()
-      main('Показать выход',()=>task(async()=>{
-        const data={op:'domain_preview',config:d,host:host.value,ref:who.value}
+      main('Рассчитать',()=>task(async()=>{
+        const parsed=parseHost()
+        if(!parsed)throw Error(hint.textContent)
+        const {address,scheme}=parsed
+        const data={op:'domain_preview',config:d,host:address,ref:who.value}
         if(!dest.parentElement.hidden&&dest.value.trim())data.destination=dest.value.trim()
         const result=await api(data,'/api/transfer')
-        if(result.confirmed){
-          answer.replaceChildren()
-          for(const [prefix,target] of [['http',result.confirmed],['https',result.target]]){
-            const line=make('div','mp-ip-preview')
-            line.append(make('span','mp-mono',prefix+'://'+host.value.trim()),make('b','',routeLabel(target)))
-            answer.append(line)
+        answer.replaceChildren()
+        function report(info,title){
+          const box=make('div','mp-route-result')
+          box.append(make('strong','',title))
+          if(info.blocked)box.append(txt('Клиент заблокирован. Правила не применяются.'))
+          else if(info.confirmed){
+            for(const [prefix,target] of [['http',info.confirmed],['https',info.target]]){
+              if(scheme&&scheme!==prefix)continue
+              const line=make('div','mp-ip-preview')
+              line.append(make('span','mp-mono',prefix+'://'+address),make('b','',routeLabel(target)))
+              box.append(line)
+            }
+          }else{
+            const source=info.off?'Маршрутизация выключена':info.name?'Список «'+info.name+'»':
+              address?'Домен виден, совпадений нет':'Домен не виден'
+            box.append(make('b','',source+' → '+routeLabel(info.target)))
+            if(info.name&&isIP(address))box.append(txt('Правило для этого IP действует и для HTTP, и для HTTPS.'))
           }
-        }else answer.textContent=result.blocked?'Клиент заблокирован. Правила не применяются.':
-          (result.name?'Список «'+result.name+'»':!host.value.trim()?'Без видимого домена':'Домен вне правил')+' → '+routeLabel(result.target)
+          answer.append(box)
+        }
+        if(result.saved)report(result.saved,'Сохранено на сервере')
+        report(result,!result.saved?'Сохранено на сервере':d.enabled?'После сохранения':'После включения и сохранения')
+        if(result.confirmed||result.saved?.confirmed)answer.append(txt(scheme==='https'?
+          'Без правила для IP действует выход для HTTPS по IP. Сам запрос зашифрован.':
+          'Без правила для IP выход HTTP применяется, если адрес и порт подтверждены. Иначе действует выход для HTTPS по IP.'))
         answer.hidden=false
       }))
       fields.append(answer)
     }
     const cases={
       default:{
-        title:'Видимый домен',url:'https://example.org',
-        heading:'Когда видно имя сайта',
-        text:'MyProxy распознал имя example.org. В этом случае действует настройка для доменов, даже если сайт открыт по HTTPS.',
-        note:'Иногда видно только общее имя, за которым скрывается сайт. Чтобы такой сайт не вышел напрямую, выберите здесь шлюз или блокировку.'
+        title:'Домен виден',url:'https://example.org',
+        heading:'Как откроется сайт по HTTPS?',
+        intro:'Если подошло правило из списка, оно определяет выход. Иначе возможны два случая.',
+        examples:[['default','Сервер видит домен'],['unknown','Сервер не видит домен']],
+        note:'Браузер может передать другой домен. Например, если вместо shop.example он передал cdn.example, MyProxy проверит правила для cdn.example.'
       },
       confirmed:{
-        title:'Открытый HTTP по IP',url:'http://1.1.1.1',
-        heading:'Когда IP можно проверить',
-        text:'В открытом запросе HTTP MyProxy сверяет IP и порт с адресом назначения. Это работает для простых запросов GET и HEAD без тела.',
-        note:'Если браузер перейдёт на https://1.1.1.1, соединение будет зашифровано. Тогда сработает поле «Без видимого домена».'
+        title:'Да — HTTP по IP',url:'http://1.1.1.1',
+        heading:'Когда работает HTTP по IP?',
+        intro:'Если для IP нет правила, MyProxy сверяет адрес и порт в открытом запросе с адресом и портом назначения.',
+        examples:[['confirmed','IP и порт совпали'],['unknown','Проверить не удалось или браузер перешёл на HTTPS']],
+        note:'Например, http://1.1.1.1 может перенаправить браузер на https://1.1.1.1. Для нового соединения сработает настройка HTTPS по IP.'
       },
       unknown:{
-        title:'Без видимого домена',url:'https://1.1.1.1',
-        heading:'Когда имени не видно',
-        text:'Вы ввели IP вручную, но HTTPS скрывает сам запрос. MyProxy видит адрес назначения и не может подтвердить, что вы открыли сайт именно по IP.',
-        note:'Сюда также попадают приложения без имени сайта и другие неопознанные соединения. Обычные запросы DNS на порту 53 остаются на шлюзе клиента.'
+        title:'Нет — HTTPS по IP и остальные случаи',url:'https://1.1.1.1',
+        heading:'Куда пойдёт HTTPS по IP?',
+        intro:'Сервер видит IP назначения. Если этот IP подходит под правило из списка, сработает правило.',
+        examples:[['unknown','https://1.1.1.1 без подходящего правила']],
+        note:'HTTPS скрывает сам запрос. Когда домена не видно, сервер не может отличить введённый вручную IP от сайта, который открывается по тому же адресу.'
       }
+    }
+    function outcome(t){
+      if(t==='direct')return 'Трафик пойдёт напрямую с вашего сервера. Сайт увидит его IP.'
+      if(t==='client')return 'Трафик пойдёт через обычный шлюз клиента.'
+      if(t==='block')return 'Соединение будет заблокировано.'
+      const code=t.slice(8),node=active(code)
+      return node?'Трафик пойдёт через сервер «'+node.name+'» ('+country(code)+').':
+        'В этой стране нет активного сервера. Соединение будет заблокировано.'
     }
     function routeHelp(key){
       const item=cases[key]
@@ -980,21 +1026,122 @@
       title.id='mpl-ip-title'
       const close=bt('×',()=>dialog.close(),'mp-ip-close')
       close.setAttribute('aria-label','Закрыть подсказку')
-      const sample=make('div','mp-ip-example')
-      sample.append(make('span','mp-mono',item.url),make('b','',routeLabel(d[key])))
-      const intro=d.enabled?'Пример, если ни одно правило не подошло.':
-        'При выключенной маршрутизации действует обычный выход клиента. Ниже пример после включения, если ни одно правило не подойдёт.'
-      box.append(row(title,close),make('p','',intro),sample,
-        make('p','',item.text),make('p','',item.note))
-      if(d[key]==='client')box.append(make('p','','Шлюз клиента — страна, назначенная по его имени или по умолчанию.'))
-      if(d[key]==='direct'&&key==='confirmed')box.append(make('p','','На прямом выходе провайдер может прочитать открытый HTTP.'))
-      if(d[key]==='direct'&&key==='unknown')box.append(make('p','','Вы сохранили прямой выход в предыдущей версии. Он затрагивает и сайты со скрытым именем.'))
+      box.append(row(title,close))
+      if(!d.enabled)box.append(make('p','','При выключенной маршрутизации действует обычный выход клиента. Ниже показано, что изменится после включения.'))
+      box.append(make('p','',item.intro))
+      for(const [k,when] of item.examples){
+        const sample=make('div','mp-ip-example')
+        sample.append(make('span','',when),make('b','',outcome(d[k])))
+        box.append(sample)
+      }
+      box.append(make('p','',item.note))
+      if(key==='unknown')box.append(make('p','','Выберите «Напрямую с вашего сервера», чтобы открывать такие адреса напрямую без списков. Это коснётся и сайтов без видимого домена.'))
+      if(d.confirmed==='direct'&&key==='confirmed')box.append(make('p','','На прямом выходе провайдер может прочитать открытый HTTP.'))
       box.append(bt('Понятно',()=>dialog.close(),'mp-mainbtn'))
       dialog.append(box)
       dialog.onclick=e=>{if(e.target===dialog)dialog.close()}
       dialog.onclose=()=>dialog.remove()
       fields.append(dialog)
       dialog.showModal()
+    }
+    function showPage(section,items,render){
+      const key=section.wrap.dataset.route,last=pageOf(items.length-1)
+      const page=pages[key]=Math.min(last,pages[key])
+      const start=page*pageSize,end=Math.min(start+pageSize,items.length)
+      for(let i=start;i<end;i++)render(items[i],i)
+      if(!last)return
+      const bar=make('div','mp-page')
+      for(const step of [-1,1]){
+        const btn=bt(step<0?'←':'→',()=>{
+          pages[key]+=step;home()
+          fields.querySelector('details[data-route="'+key+'"] summary').focus()
+        },'mp-switch')
+        btn.disabled=step<0?page===0:page===last
+        btn.setAttribute('aria-label',step<0?'Предыдущая страница':'Следующая страница')
+        if(step>0)bar.append(make('span','',(start+1)+'–'+end+' из '+items.length))
+        bar.append(btn)
+      }
+      section.body.append(bar)
+    }
+    function displayLists(section){
+      const count=d.lists.reduce((sum,g)=>sum+g.domains.length,0)
+      const bar=make('div','mp-route-tools')
+      bar.append(make('b','',count?'Адресов — '+count:'Пока нет списков'),bt('+ Список',()=>editList()))
+      const grid=make('div','mp-list-grid')
+      section.body.append(bar,grid)
+      showPage(section,d.lists,g=>{
+        const uses=d.rules.filter(r=>r.list===g.id).length
+        option(g.name,'Адресов — '+g.domains.length+' · Правил — '+uses,()=>editList(g),false,grid)
+      })
+    }
+    function displayRules(section){
+      const body=section.body,rows=ordered()
+      if(!d.lists.length){
+        body.append(bt('Создать первый список',()=>{editList();expanded.add('lists')},'mp-switch'))
+        return
+      }
+      const sameScope=(a,b)=>!!b&&!!a.client===!!b.client
+      const canSort=rows.some((r,i)=>sameScope(r,rows[i+1]))
+      const mixed=rows.length>1&&!sameScope(rows[0],rows[rows.length-1])
+      if(!canSort)ordering=false
+      const bar=make('div','mp-route-tools')
+      const scope=!rows.length?'Пока нет правил':mixed?'':rows[0].client?'Личные правила':'Все клиенты'
+      bar.append(make('b','',ordering?'Порядок правил':scope))
+      if(canSort){
+        const sort=bt(ordering?'Готово':'Порядок',()=>{
+          ordering=!ordering;home()
+          fields.querySelector('.mp-sort').focus({preventScroll:true})
+        },'mp-sort')
+        press(sort,ordering);bar.append(sort)
+      }
+      if(!ordering)bar.append(bt('+ Правило',()=>editRule()))
+      body.append(bar)
+      if(ordering)body.append(txt('Первым срабатывает верхнее подходящее правило. Личные правила идут перед общими.'))
+      let previous,grid
+      showPage(section,rows,(r,i)=>{
+        const name=group(r.list).name,who=clientLabel(r.client),target=routeLabel(r.target)
+        if(mixed&&!sameScope(r,previous))body.append(make('b','mp-scope',r.client?'Личные правила':'Все клиенты'))
+        const number=make('span','mp-priority',String(i+1))
+        if(ordering){
+          const line=make('div','mp-domain-rule')
+          const info=make('div')
+          info.append(make('b','',name+' → '+target))
+          if(r.client)info.append(make('small','',who))
+          line.append(number,info)
+          for(const step of [-1,1]){
+            const other=rows[i+step]
+            const move=bt(step<0?'↑':'↓',()=>{
+              const a=d.rules.indexOf(r),b=d.rules.indexOf(other)
+              d.rules[a]=other;d.rules[b]=r
+              pages.rules=pageOf(i+step);home()
+              fields.querySelector('[data-priority="'+(i+step)+'"]').focus()
+            },'mp-switch')
+            move.disabled=!sameScope(r,other)
+            move.setAttribute('aria-label',(step<0?'Поднять':'Опустить')+' правило '+name)
+            line.append(move)
+          }
+          line.tabIndex=-1;line.dataset.priority=i
+          body.append(line)
+        }else{
+          // Group adjacent rules only. Sorting by destination would hide real priority.
+          if(!previous||previous.client!==r.client||previous.target!==r.target){
+            const block=make('div','mp-exit-group')
+            const index=targets.findIndex(([t])=>t===r.target)
+            block.dataset.tone=index<0?'muted':index<3?r.target:String((index-3)%5)
+            block.setAttribute('role','group')
+            block.setAttribute('aria-label',who+' → '+target)
+            if(r.client)block.append(make('small','',who))
+            block.append(make('b','mp-exit-label',target))
+            grid=make('div','mp-rule-grid')
+            block.append(grid);body.append(block)
+          }
+          const edit=bt('',()=>editRule(r),'mp-rule-link')
+          edit.setAttribute('aria-label','Изменить правило '+name+' · '+who)
+          edit.append(number,make('span','',name))
+          grid.append(edit)
+        }
+        previous=r
+      })
     }
     function home(){
       rememberHome()
@@ -1023,46 +1170,14 @@
         sections.append(wrap)
         return {wrap,body,caption}
       }
-      const lists=section('lists','Списки',d.lists.length)
-      lists.body.append(bt('+ Список',()=>editList(),'mp-switch'))
-      for(const g of d.lists){
-        const uses=d.rules.filter(r=>r.list===g.id).length
-        const ips=g.domains.filter(isIP).length,names=g.domains.length-ips
-        const parts=[]
-        if(names)parts.push('Доменов — '+names+(g.subdomains?' с поддоменами':''))
-        if(ips)parts.push('IP и подсетей — '+ips)
-        parts.push('Правил — '+uses)
-        option(g.name,parts.join(' · '),()=>editList(g),false,lists.body)
-      }
-      const rules=section('rules','Правила маршрутизации',d.rules.length)
-      if(d.lists.length)rules.body.append(bt('+ Правило',()=>editRule(),'mp-switch'))
-      else rules.body.append(bt('Создать первый список',()=>{
-        lists.wrap.open=true
-        editList()
-      },'mp-switch'))
-      if(d.rules.length>1)rules.body.append(txt('Сначала личные, затем общие. В каждой группе — сверху вниз.'))
-      for(const personal of [true,false]){
-        const part=d.rules.filter(r=>!!r.client===personal)
-        part.forEach((r,i)=>{
-          const item=make('div','mp-domain-rule')
-          const edit=bt('',()=>editRule(r),'mp-setting')
-          edit.setAttribute('aria-label','Изменить правило '+group(r.list).name+' · '+clientLabel(r.client))
-          edit.append(make('b','',group(r.list).name+' → '+routeLabel(r.target)),make('small','',clientLabel(r.client)))
-          item.append(edit)
-          if(i){
-            const up=bt('↑',()=>{
-              const j=d.rules.indexOf(r),k=d.rules.indexOf(part[i-1])
-              d.rules[j]=part[i-1];d.rules[k]=r;home()
-            },'mp-switch')
-            up.setAttribute('aria-label','Поднять правило '+group(r.list).name)
-            item.append(up)
-          }
-          rules.body.append(item)
-        })
-      }
-      const names=section('domains','Маршрутизация по доменам')
-      const ips=section('ip','Маршрутизация по IP')
-      function routeField(section,key){
+      displayLists(section('lists','Списки',d.lists.length))
+      displayRules(section('rules','Правила маршрутизации',d.rules.length))
+      const fallback=section('fallback','Если правило не подошло')
+      const visible=make('div','mp-route-branch')
+      const unnamed=make('div','mp-route-branch')
+      unnamed.append(make('b','','Домен не виден'),txt('IP назначения известен всегда. Удалось ли проверить, что в самом запросе указан этот IP?'))
+      fallback.body.append(visible,unnamed)
+      function routeField(branch,key){
         const {title,url}=cases[key]
         const area=make('div','mp-route-field')
         const label=make('label','',title)
@@ -1075,24 +1190,21 @@
         titleBox.append(label,make('span','mp-mono',url))
         const input=make('select')
         input.id=label.htmlFor
-        for(const [value,text] of outputsFor(d[key])){
-          if(key==='unknown'&&value==='direct'&&!legacyUnknown)continue
-          input.add(new Option(text,value))
-        }
+        for(const [value,text] of outputsFor(d[key]))input.add(new Option(text,value))
         input.value=d[key]
         input.onchange=()=>{d[key]=input.value;refresh()}
         area.append(row(titleBox,help),input)
-        section.body.append(area)
+        branch.append(area)
       }
-      routeField(names,'default')
-      routeField(ips,'confirmed')
-      routeField(ips,'unknown')
-      const legacyHint=txt('Раньше все соединения без имени шли напрямую. Чтобы разделить выходы, выберите для «Без видимого домена» шлюз, страну или блокировку.','mp-readout')
-      if(legacyUnknown)ips.body.append(legacyHint)
+      routeField(visible,'default')
+      routeField(unnamed,'confirmed')
+      routeField(unnamed,'unknown')
+      const risk=txt('Напрямую пойдут и сайты без видимого домена. Они увидят IP вашего сервера.','mp-route-risk')
+      unnamed.append(risk)
       const warning=toggle('Я разрешаю прямой выход','Сайт увидит IP входного сервера.',approved)
       warning.onchange=()=>{approved=warning.checked}
       const actions=make('div','mp-route-actions')
-      if(clients.length)actions.append(bt('Проверить правило',checkRule,'mp-switch'))
+      if(clients.length)actions.append(bt('Рассчитать маршрут',checkRule,'mp-switch'))
       const save=bt('Сохранить',()=>task(async()=>{
         if(directEnabled()&&!approved)throw Error('Подтвердите прямой выход или выберите другой маршрут.')
         await api({op:'domains',config:d,allowDirect:directEnabled()&&approved},'/api/transfer')
@@ -1105,9 +1217,8 @@
       function refresh(){
         d.enabled=enable.checked
         draft.hidden=d.enabled
-        names.caption.textContent='Вне правил · '+short(d.default)
-        ips.caption.textContent='HTTP по IP · '+short(d.confirmed)+'\nБез имени · '+short(d.unknown)
-        legacyHint.hidden=d.unknown!=='direct'||d.confirmed==='direct'
+        fallback.caption.textContent='Домен виден · '+short(d.default)+'\nHTTP по IP · '+short(d.confirmed)+'\nHTTPS по IP и прочее · '+short(d.unknown)
+        risk.hidden=d.unknown!=='direct'
         warning.checked=approved
         warning.parentElement.hidden=!directEnabled()||savedConsent
         state.hidden=initial===JSON.stringify(d)
