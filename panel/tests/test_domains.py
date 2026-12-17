@@ -11,6 +11,33 @@ def reject(fn,*args):
     except (N.DomainError,C.Reject):return
     raise AssertionError('Expected rejection')
 
+def rule_recipients(st,peers,one,two):
+    shared=dict(list='site',client='',target='country:IL')
+    personal=dict(list='site',client=one,target='country:CZ')
+    other=dict(list='site',client=two,target='block')
+    config=dict(enabled=True,default='block',confirmed='block',unknown='block',
+                lists=[dict(id='site',name='Example',domains=['example.org'],subdomains=True)])
+    for rules in ([shared,personal],[personal,shared]):
+        d=N.domain_settings(dict(config,rules=rules))
+        assert N.domain_decision(d,one,'www.example.org')==('country:CZ','Example')
+        assert N.domain_decision(d,two,'www.example.org')==('country:IL','Example')
+        raw=N.domain_config(dict(st,domainRouting=d),peers)[0]
+        routed=[v for v in json.loads(raw)['route']['rules'] if 'domain_suffix' in v]
+        assert routed[0]['source_ip_cidr']==['10.8.1.1/32']
+        assert [v['outbound'] for v in routed]==['exit1','exit2']
+        for duplicate in (shared,personal):
+            reject(N.domain_settings,dict(d,rules=[*rules,dict(duplicate,target='direct')]))
+        both=N.domain_settings(dict(d,rules=[*rules,other]))
+        assert N.domain_decision(both,two,'www.example.org')==('block','Example')
+        assert N.domain_decision(both,one,'www.example.org')==('country:CZ','Example')
+    other_list=dict(id='other',name='Other',domains=['www.example.org'],subdomains=False)
+    overlap=dict(shared,list='other',target='block')
+    d=N.domain_settings(dict(config,lists=[*config['lists'],other_list],rules=[overlap,shared,personal]))
+    assert N.domain_decision(d,one,'www.example.org')==('country:CZ','Example')
+    assert N.domain_decision(d,two,'www.example.org')==('block','Other')
+    assert N.domain_decision(dict(d,rules=[shared,overlap,personal]),two,'www.example.org')==('country:IL','Example')
+    print('PASS one shared rule plus individual overrides, duplicate rejection and actual routing order')
+
 def ip_lists(d,one,two,st,peers):
     common=N.domain_settings(dict(d,default='direct',unknown='country:IL',lists=[],rules=[]))
     assert N.domain_decision(common,one,'1.1.1.1')==('country:IL',None)
@@ -154,6 +181,7 @@ def main():
     peers={'10.8.1.1':('CZ-Alex',one),'10.8.1.2':('CZ-Test',two),'10.8.1.3':('ZZ-New',blocked)}
     st=dict(nodes={'1':{},'2':{}},active=dict(CZ=1,IL=2),rules=dict(CZ='CZ',IL='IL'),default='CZ',rev=9)
     assert not N.domain_enabled(st)
+    rule_recipients(st,peers,one,two)
     d=dict(enabled=False,default='client',unknown='block',lists=[
         dict(id='a',name='Microsoft',domains='Microsoft.COM. OFFICE.com,*.microsoft.com;live.com\nпример.рф',subdomains=True),
         dict(id='b',name='Other',domains=['only.example'],subdomains=False)],

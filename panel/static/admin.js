@@ -834,7 +834,6 @@
     const pageSize=6,pages={lists:0,rules:0}
     const pageOf=index=>Math.max(0,Math.floor(index/pageSize))
     const ordered=()=>[...d.rules.filter(r=>r.client),...d.rules.filter(r=>!r.client)]
-    let ordering=false
     let position=0
     function rememberHome(){
       const panels=fields.querySelectorAll('details[data-route]')
@@ -894,7 +893,12 @@
       const list=select('Список доменов и IP',d.lists.map(v=>[v.id,v.name]),r?.list)
       const who=[['','Все клиенты'],...clients]
       if(r?.client&&!clients.some(([v])=>v===r.client))who.push([r.client,clientLabel(r.client)])
-      const client=select('Для кого',who,r?.client)
+      const client=select('Для кого',[['-','Выберите клиента'],...who],r?.client??'')
+      const empty=client.options[0]
+      empty.disabled=true
+      const scope=txt('')
+      scope.setAttribute('aria-live','polite')
+      fields.append(scope)
       const available=outputsFor(r?.target)
       const dest=select('Выход',available,r?.target)
       const hint=txt('')
@@ -904,14 +908,60 @@
           dest.value==='client'?'Останется выход, назначенный по имени клиента.':dest.value==='direct'?'Сайт увидит IP вашего входного сервера. На пути от него до сайта может быть видно имя домена.':dest.value==='block'?'Соединения с адресами из списка будут заблокированы.':'Используется основной сервер выбранной страны. При обрыве соединение блокируется.'
       }
       dest.onchange()
-      main(r?'Готово':'Добавить правило',()=>{
+      // Only rules with the same recipient can compete within one group.
+      // Changing a rule's position must never promote it above a personal rule.
+      const peers=r?d.rules.filter(v=>v.client===r.client):[]
+      const overlap=make('details','mp-rule-overlap')
+      const orderSelect=make('select')
+      if(peers.length>1){
+        overlap.append(make('summary','','Если подходят несколько списков'),
+          txt('Для одного получателя срабатывает верхнее подходящее правило. Персональные правила всегда важнее общих.'))
+        const label=make('label','mp-label','Когда проверять этот список')
+        orderSelect.setAttribute('aria-label','Когда проверять этот список')
+        orderSelect.add(new Option('Первым'))
+        for(const v of peers)if(v!==r)orderSelect.add(new Option('После «'+group(v.list).name+'»'))
+        orderSelect.selectedIndex=peers.indexOf(r)
+        label.append(orderSelect);overlap.append(label);fields.append(overlap)
+      }
+      const submit=bt(r?'Готово':'Добавить правило',()=>{
+        if(client.selectedIndex<1||client.selectedOptions[0].disabled)return
         const entry={list:list.value,client:client.value,target:dest.value}
         if(d.rules.some(v=>v!==r&&v.list===entry.list&&v.client===entry.client))return notice('error','Такое правило уже есть. Измените его выход.')
+        if(r&&entry.client===r.client&&peers.length>1&&orderSelect.selectedIndex!==peers.indexOf(r)){
+          peers.splice(peers.indexOf(r),1)
+          peers.splice(orderSelect.selectedIndex,0,r)
+          let i=0
+          d.rules=d.rules.map(v=>v.client===r.client?peers[i++]:v)
+        }
         if(r)Object.assign(r,entry)
         else d.rules.push(entry)
         pages.rules=pageOf(ordered().indexOf(r||entry))
         home()
-      })
+      },'mp-mainbtn')
+      fields.append(submit)
+      function choicesForList(){
+        const used=new Map(d.rules.filter(v=>v!==r&&v.list===list.value).map(v=>[v.client,v.target]))
+        const current=client.value
+        let free=0
+        who.forEach(([ref,label],i)=>{
+          const option=client.options[i+1]
+          option.disabled=used.has(ref)
+          option.textContent=label+(option.disabled?' · уже есть правило':'')
+          if(!option.disabled)free++
+        })
+        // Never substitute another client when the previous choice is taken.
+        client.value=used.has(current)?'-':current
+        empty.textContent=free?'Выберите клиента':'Все варианты заняты'
+        client.disabled=!free
+        submit.disabled=dest.disabled=hint.hidden=client.selectedIndex<1
+        overlap.hidden=client.value!==r?.client
+        scope.textContent=!free?'Для всех вариантов уже есть правила. Вернитесь к таблице и нажмите нужную строку, чтобы изменить выход.':
+          used.has('')?'Общее правило уже есть — «'+routeLabel(used.get(''))+'». '+(client.value==='-'?'Выберите клиента для персонального правила.':'Для этого клиента сработает персональное правило.'):
+          client.value===''&&used.size?'У клиентов с личным правилом сохранится свой выход.':''
+        scope.hidden=!scope.textContent
+      }
+      list.onchange=client.onchange=choicesForList
+      choicesForList()
       if(r)fields.append(bt('Удалить правило',()=>{d.rules=d.rules.filter(v=>v!==r);home()},'mp-danger'))
     }
     function checkRule(){
@@ -1080,67 +1130,49 @@
         body.append(bt('Создать первый список',()=>{editList();expanded.add('lists')},'mp-switch'))
         return
       }
-      const sameScope=(a,b)=>!!b&&!!a.client===!!b.client
-      const canSort=rows.some((r,i)=>sameScope(r,rows[i+1]))
-      const mixed=rows.length>1&&!sameScope(rows[0],rows[rows.length-1])
-      if(!canSort)ordering=false
-      const bar=make('div','mp-route-tools')
-      const scope=!rows.length?'Пока нет правил':mixed?'':rows[0].client?'Личные правила':'Все клиенты'
-      bar.append(make('b','',ordering?'Порядок правил':scope))
-      if(canSort){
-        const sort=bt(ordering?'Готово':'Порядок',()=>{
-          ordering=!ordering;home()
-          fields.querySelector('.mp-sort').focus({preventScroll:true})
-        },'mp-sort')
-        press(sort,ordering);bar.append(sort)
+      const add=bt('+ Правило',()=>editRule())
+      if(!rows.length){
+        const bar=make('div','mp-route-tools')
+        bar.append(make('b','','Пока нет правил'),add)
+        body.append(bar)
+        return
       }
-      if(!ordering)bar.append(bt('+ Правило',()=>editRule()))
-      body.append(bar)
-      if(ordering)body.append(txt('Первым срабатывает верхнее подходящее правило. Личные правила идут перед общими.'))
-      let previous,grid
-      showPage(section,rows,(r,i)=>{
-        const name=group(r.list).name,who=clientLabel(r.client),target=routeLabel(r.target)
-        if(mixed&&!sameScope(r,previous))body.append(make('b','mp-scope',r.client?'Личные правила':'Все клиенты'))
-        const number=make('span','mp-priority',String(i+1))
-        if(ordering){
-          const line=make('div','mp-domain-rule')
-          const info=make('div')
-          info.append(make('b','',name+' → '+target))
-          if(r.client)info.append(make('small','',who))
-          line.append(number,info)
-          for(const step of [-1,1]){
-            const other=rows[i+step]
-            const move=bt(step<0?'↑':'↓',()=>{
-              const a=d.rules.indexOf(r),b=d.rules.indexOf(other)
-              d.rules[a]=other;d.rules[b]=r
-              pages.rules=pageOf(i+step);home()
-              fields.querySelector('[data-priority="'+(i+step)+'"]').focus()
-            },'mp-switch')
-            move.disabled=!sameScope(r,other)
-            move.setAttribute('aria-label',(step<0?'Поднять':'Опустить')+' правило '+name)
-            line.append(move)
-          }
-          line.tabIndex=-1;line.dataset.priority=i
-          body.append(line)
-        }else{
-          // Group adjacent rules only. Sorting by destination would hide real priority.
-          if(!previous||previous.client!==r.client||previous.target!==r.target){
-            const block=make('div','mp-exit-group')
-            const index=targets.findIndex(([t])=>t===r.target)
-            block.dataset.tone=index<0?'muted':index<3?r.target:String((index-3)%5)
-            block.setAttribute('role','group')
-            block.setAttribute('aria-label',who+' → '+target)
-            if(r.client)block.append(make('small','',who))
-            block.append(make('b','mp-exit-label',target))
-            grid=make('div','mp-rule-grid')
-            block.append(grid);body.append(block)
-          }
-          const edit=bt('',()=>editRule(r),'mp-rule-link')
-          edit.setAttribute('aria-label','Изменить правило '+name+' · '+who)
-          edit.append(number,make('span','',name))
-          grid.append(edit)
+      let table,personal
+      showPage(section,rows,r=>{
+        if(personal!==!!r.client){
+          personal=!!r.client
+          const title=personal?'Персональные правила':'Общие правила'
+          const block=make('section','mp-rule-set')
+          block.setAttribute('aria-label',title)
+          const bar=make('div','mp-route-tools')
+          bar.append(make('h3','',title))
+          if(!table)bar.append(add)
+          block.append(bar)
+          if(personal)block.classList.add('mp-personal')
+          else if(rows[0].client)block.append(txt('Действуют, если персональное правило не подошло.'))
+          table=make('div','mp-rules')
+          const head=make('div','mp-rule-line mp-rule-head')
+          for(const text of ['Список','Для кого','Выход'])head.append(make('span','',text))
+          table.append(head);block.append(table);body.append(block)
         }
-        previous=r
+        const name=group(r.list).name,who=clientLabel(r.client),target=routeLabel(r.target)
+        const client=r.client&&db.clients.find(c=>c.ref===r.client)
+        const person=make('span','mp-rule-who',client?client.name:who)
+        if(client)person.append(make('small','',client.address+(client.paused||!active(client.code)?' · заблокирован':'')))
+        const out=make('span','mp-rule-out',target)
+        const index=targets.findIndex(([t])=>t===r.target)
+        out.dataset.tone=index<0?'muted':index<3?r.target:String((index-3)%5)
+        if(r.target==='client'&&client&&!client.paused&&active(client.code)){
+          out.append(make('small','',routeLabel('country:'+client.code)))
+        }else if(r.target.startsWith('country:')&&active(r.target.slice(8))){
+          const code=r.target.slice(8)
+          out.textContent=country(code)
+          out.append(make('span','mp-rule-server',active(code).name))
+        }
+        const line=bt('',()=>editRule(r),'mp-rule-line mp-rule-link')
+        line.setAttribute('aria-label','Изменить правило '+name+' · '+who+' · '+target)
+        line.append(make('span','mp-rule-name',name),person,out)
+        table.append(line)
       })
     }
     function home(){
