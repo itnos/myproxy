@@ -102,6 +102,7 @@ def public(st):
     out=json.loads(json.dumps(st))
     out.pop('paused',None)
     out.pop('clientEntries',None)
+    if 'domainRouting' in out:out['domainRouting']=N.separate_routes(out['domainRouting'])
     try:out['endpoint']=I.endpoint(st)
     except (I.Stop,OSError,ValueError):out['endpoint']=None
     out['pending']=P.view()
@@ -201,8 +202,8 @@ def domains(q):
             def resolve(t):return 'country:'+code if t=='client' else t
             result=dict(target=resolve(choice),name=name)
             # This is a simulation. The browser can never declare real traffic verified.
-            if 'ipPolicy' in d and name is None and N.is_ipv4_item(q['host'].strip()):
-                result['confirmed']=resolve(d['ipPolicy']['confirmed'])
+            if name is None and N.is_ipv4_item(q['host'].strip()):
+                result['confirmed']=resolve(N.separate_routes(d)['confirmed'])
             return result
         if d['enabled'] and N.domain_direct(d):
             require(q.get('allowDirect') is True,'Подтвердите прямой выход с вашего сервера.')

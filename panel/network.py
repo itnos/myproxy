@@ -296,10 +296,17 @@ def domain_target(value):
                                       re.fullmatch('country:[A-Z]{2}',value) is not None)
 
 def domain_settings(d):
-    domain_check(isinstance(d,dict) and set(d)-{'ipPolicy'}=={'enabled','default','unknown','lists','rules'} and
+    domain_check(isinstance(d,dict) and set(d)-{'ipPolicy','confirmed'}=={'enabled','default','unknown','lists','rules'} and
+                 not ('ipPolicy' in d and 'confirmed' in d) and
                  type(d['enabled']) is bool and domain_target(d['default']) and
                  domain_target(d['unknown']) and isinstance(d['lists'],list) and
                  isinstance(d['rules'],list))
+    if 'confirmed' in d:
+        domain_check(domain_target(d['confirmed']))
+        # The only legacy all-direct policy has both address classes direct.
+        # An independent HTTP check must never pass doubt to a direct socket.
+        domain_check(d['unknown']!='direct' or d['confirmed']=='direct',
+                     'Для соединений без имени выберите шлюз или блокировку вместо прежнего прямого выхода.')
     if 'ipPolicy' in d:
         mode=d['ipPolicy']
         domain_check(isinstance(mode,dict) and set(mode)=={'confirmed','uncertain'} and
@@ -328,7 +335,7 @@ def domain_settings(d):
         domain_check(isinstance(rule,dict) and set(rule)=={'list','client','target'} and
                      all(isinstance(v,str) for v in rule.values()) and rule['list'] in lists and
                      (not rule['client'] or re.fullmatch('[a-f0-9]{24}',rule['client'])) and
-                     domain_target(rule['target']))
+                     (domain_target(rule['target']) or 'confirmed' in d and rule['target']=='paused'))
         key=(rule['list'],rule['client'])
         domain_check(key not in used,'Для этого клиента и списка уже есть правило. Измените его выход.')
         used.add(key)
@@ -336,9 +343,21 @@ def domain_settings(d):
     domain_check(len(json.dumps(result,ensure_ascii=False).encode())<=120000,'Сократите списки до 120 КБ.')
     return result
 
+def separate_routes(d):
+    """Present the effective v1.4.0–2 settings without changing stored data."""
+    if 'confirmed' in d:return d
+    if 'ipPolicy' not in d:return dict(d,confirmed=d['unknown'])
+    result=dict(d)
+    old=result.pop('ipPolicy')
+    result.update(default=old['uncertain'],unknown=old['uncertain'],confirmed=old['confirmed'])
+    # The previous switch suspended all direct rules. Do not reactivate them
+    # by opening, saving or restoring the new form.
+    result['rules']=[dict(r,target='paused') if r['target']=='direct' else r for r in d['rules']]
+    return result
+
 def domain_direct(d):
     if 'ipPolicy' in d:return d['ipPolicy']['confirmed']=='direct'
-    return 'direct' in (d['default'],d['unknown']) or any(r['target']=='direct' for r in d['rules'])
+    return 'direct' in (d['default'],d['unknown'],d.get('confirmed')) or any(r['target']=='direct' for r in d['rules'])
 
 def domain_matchers(d):
     # Match the real destination address, never resolved DNS lists or a
@@ -380,7 +399,7 @@ def domain_decision(d,client,hostname,destination=''):
 
 def domain_order(d):
     # Never let an old direct exception or a shared CDN address bypass verification.
-    rules=(r for r in d['rules'] if 'ipPolicy' not in d or r['target']!='direct')
+    rules=(r for r in d['rules'] if r['target']!='paused' and ('ipPolicy' not in d or r['target']!='direct'))
     return sorted(rules,key=lambda r:not r['client'])
 
 def route_node(st,target,client):
@@ -393,7 +412,7 @@ def route_node(st,target,client):
     return n
 
 def domain_config(st,peers):
-    d=domain_settings(st['domainRouting'])
+    d=separate_routes(domain_settings(st['domainRouting']))
     choices=assignments(st,peers)
     matches=domain_matchers(d)
     permitted={str(ip.IPv4Address(a)):n for a,n in choices.items() if n is not None}
@@ -419,15 +438,13 @@ def domain_config(st,peers):
     for rule in domain_order(d):
         routes(rule['target'],rule['client'],**matches[rule['list']])
     outs=[]
-    if 'ipPolicy' in d:
-        mode=d['ipPolicy']
-        fallback=mode['uncertain']
-        # Even a visible TLS name may be an ECH cover. The HTTP sniffer strips
-        # numeric hosts, so a missing domain is never itself proof of an IP.
-        routes(fallback,domain_regex=['.+'])
+    # First consume all visible names. The HTTP sniffer strips numeric hosts,
+    # so absence of a name is never itself proof of an IP.
+    routes(d['default'],domain_regex=['.+'])
+    if d['confirmed']!=d['unknown']:
         groups={}
         for addr,client in permitted.items():
-            pair=tuple(route_node(st,mode[k],client) for k in ('confirmed','uncertain'))
+            pair=tuple(route_node(st,d[k],client) for k in ('confirmed','unknown'))
             if pair[0]!=pair[1]:groups.setdefault(pair,[]).append(addr+'/32')
         for (yes,no),addresses in groups.items():
             tag='http-ip-'+str(yes)+'-'+str(no)
@@ -436,10 +453,7 @@ def domain_config(st,peers):
                              version='5',username=tag,password='pending',network='tcp'))
             rules.append(dict(network='tcp',protocol='http',source_ip_cidr=sorted(addresses),
                               action='route',outbound=tag))
-        routes(fallback)
-    else:
-        routes(d['default'],domain_regex=['.+'])
-        routes(d['unknown'])
+    routes(d['unknown'])
     rules.append(reject)
     for n in sorted(exits):
         out=dict(type='direct',tag='exit'+str(n))
@@ -451,7 +465,7 @@ def domain_config(st,peers):
     conf=dict(log=dict(disabled=True),inbounds=[tun],outbounds=outs,route=dict(rules=rules))
     raw=json.dumps(conf,sort_keys=True,separators=(',',':'))
     domain_check(len(raw)<=4_000_000,'Эти списки повторяются в слишком многих правилах. Сократите их или задайте общее правило.')
-    return raw,permitted,DIRECT in exits or bool(permitted and 'ipPolicy' in d and domain_direct(d))
+    return raw,permitted,DIRECT in exits or bool(permitted and d['confirmed']=='direct')
 
 def domain_binary(download=False):
     import tarfile,tempfile

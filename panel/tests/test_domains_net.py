@@ -163,6 +163,30 @@ try:
     # Same defaults as a direct route for visible, unmatched names plus
     # a block on unnamed connections. Only the configured IPs may pass.
     test(1,'1.1.1.1',None,True)
+    # Independent choices, including both IP cases on the SAME address.
+    new=N.separate_routes(d)
+    new.update(default='country:CZ',confirmed='direct',unknown='country:IL')
+    split=dict(st,domainRouting=new)
+    N.apply(split)
+    test(1,'example.org',cz,True,'1.1.1.1')
+    test(1,'1.1.1.1',entry)
+    test(1,'1.1.1.1',il,True)
+    test(1,'example.com',il,True)
+    new['default']='block'
+    N.apply(split)
+    test(1,'example.org',None,True,'1.1.1.1')
+    test(1,'1.1.1.1',entry)
+    test(1,'1.1.1.1',il,True)
+    new['confirmed']='country:CZ'
+    N.apply(split)
+    test(1,'1.1.1.1',cz)
+    test(1,'1.1.1.1',il,True)
+    new['unknown']='block'
+    N.apply(split)
+    test(1,'1.1.1.1',cz)
+    test(1,'1.1.1.1',None,True)
+    test(1,'local.example',entry,True)
+    print('PASS independent visible domain, plain HTTP IP, unnamed TLS on the same address')
     # No IP lists. The single global setting covers all permitted clients.
     d['unknown']='country:IL'
     N.apply(st)
@@ -195,6 +219,9 @@ try:
     d.update(unknown='direct',ipPolicy=dict(confirmed='direct',uncertain='country:IL'))
     d['lists'][1]['domains'].append('1.1.1.2')
     N.apply(st)
+    process=N._domain_proc
+    N.apply(dict(st,domainRouting=N.separate_routes(d)))
+    assert process is N._domain_proc
     test(2,'1.1.1.2',entry)
     test(2,'1.1.1.2',il,True)
     test(2,'local.example',il,True)

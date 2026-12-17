@@ -33,20 +33,20 @@
     return b
   }
   const row=(...nodes)=>{const d=make('div','mp-byline'); d.append(...nodes); return d}
-  const control=(name,node)=>{
+  const control=(name,node,parent=fields)=>{
     const label=make('label','mp-label',name)
-    label.append(node); fields.append(label)
+    label.append(node); parent.append(label)
     return node
   }
   function input(label,value='',type='text',max=64){
     const i=make('input'); i.type=type;i.value=value;i.maxLength=max;i.autocomplete=type==='password'?'new-password':'off';i.spellcheck=false
     return control(label,i)
   }
-  function select(label,items,choice){
+  function select(label,items,choice,parent=fields){
     const sel=make('select');sel.setAttribute('aria-label',label)
     for (const [value,name] of items) sel.add(new Option(name,value))
     if(choice!==undefined) sel.value=choice
-    return control(label,sel)
+    return control(label,sel,parent)
   }
   const locations=()=>Object.keys(db.active).map(c=>[c,target(c)])
   const detail=t=>fields.append(txt(t))
@@ -156,7 +156,7 @@
     if(exitHeading)exitHeading.textContent=domains?.enabled?'Обычный выход':'Выход'
     el('domains').hidden=!domains?.enabled
     el('domains').onclick=domainEditor
-    if(domains?.enabled)say('domains',domains.ipPolicy?'Отдельный выход для IP включён · Настройки':'Маршрутизация по доменам и IP · правил — '+domains.rules.length+'. На схеме показан обычный выход.')
+    if(domains?.enabled)say('domains','Маршрутизация по доменам и IP · активных правил — '+domains.rules.filter(r=>r.target!=='paused').length)
     say('gateway',db.endpoint?.ip||location.hostname)
     notice('sync',db.sync?'':'Не удалось подтвердить маршруты клиентов. Проверьте подключение Amnezia и обновите данные.')
     say('default',target(db.default)+' · клиентов без префикса — '+db.clients.filter(c=>!/^[^\s-]*-/.test(c.name.trim())).length)
@@ -302,7 +302,7 @@
       if(db.default===s.code)refs.push('без префикса')
       const routes=db.domainRouting
       if(routes){
-        const rest=routes.ipPolicy?Object.values(routes.ipPolicy):[routes.default,routes.unknown]
+        const rest=[routes.default,routes.confirmed,routes.unknown]
         const count=[...rest,...routes.rules.map(r=>r.target)].filter(t=>t==='country:'+s.code).length
         if(count)refs.push('правил по доменам и IP — '+count)
       }
@@ -439,11 +439,11 @@
       },'Устанавливаю. Не закрывайте страницу…'))
     }))
   }
-  function option(name,hint,action,danger=false){
+  function option(name,hint,action,danger=false,parent=fields){
     const button=bt('',action,'mp-setting'+(danger?' mp-risk':''))
     button.setAttribute('aria-label',name)
     button.append(make('b','',name),make('small','',hint))
-    fields.append(button)
+    parent.append(button)
   }
   function toggle(label,hint,enabled){
     const wrap=make('label','mp-choice')
@@ -813,21 +813,37 @@
   }
   window.addEventListener('pagehide',()=>fields.replaceChildren())
   function domainEditor(){
-    const d=JSON.parse(JSON.stringify(db.domainRouting||{enabled:false,default:'client',unknown:'client',lists:[],rules:[]}))
+    const d=JSON.parse(JSON.stringify(db.domainRouting||{enabled:false,default:'client',confirmed:'client',unknown:'client',lists:[],rules:[]}))
     const initial=JSON.stringify(d)
     const modes=[['client','Обычный шлюз клиента'],['direct','Напрямую с вашего сервера'],['block','Блокировать']]
     const targets=[...modes,...locations().map(([code,name])=>['country:'+code,name])]
     const clients=db.clients.map(c=>[c.ref,c.name+' · '+c.address+(c.paused||!active(c.code)?' · заблокирован':'')])
-    const routeLabel=t=>targets.find(([k])=>t===k)?.[1]||country(t.slice(8))+' · нет выхода, блокировка'
+    const routeLabel=t=>t==='paused'?'Приостановлено':targets.find(([k])=>t===k)?.[1]||country(t.slice(8))+' · нет выхода, блокировка'
     const outputsFor=t=>t&&!targets.some(([k])=>t===k)?[...targets,[t,routeLabel(t)]]:targets
-    const guarded=t=>outputsFor(t).filter(([v])=>v!=='direct')
-    const strictDraft=d.ipPolicy||{confirmed:'direct',uncertain:'client'}
     const group=id=>d.lists.find(g=>g.id===id)
     const isIP=v=>/^(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:\/(?:[0-9]|[12][0-9]|3[0-2]))?$/.test(v)
     const clientLabel=ref=>!ref?'Все клиенты':clients.find(([id])=>id===ref)?.[1]||'Нет клиента · правило не действует'
-    const hasDirect=()=>d.enabled&&(d.ipPolicy?d.ipPolicy.confirmed==='direct':
-      [d.default,d.unknown].includes('direct')||d.rules.some(r=>r.target==='direct'))
+    // A committed active direct route already required explicit approval on
+    // this server. Drafts and restores are disabled and cannot grant it.
+    function directEnabled(){
+      return d.enabled&&([d.default,d.confirmed,d.unknown].includes('direct')||d.rules.some(r=>r.target==='direct'))
+    }
+    const savedConsent=directEnabled()
+    const legacyUnknown=d.unknown==='direct'
+    let approved=savedConsent
+    const expanded=new Set()
+    let position=0
+    function rememberHome(){
+      const panels=fields.querySelectorAll('details[data-route]')
+      if(!panels.length)return
+      position=window.scrollY
+      for(const panel of panels){
+        if(panel.open)expanded.add(panel.dataset.route)
+        else expanded.delete(panel.dataset.route)
+      }
+    }
     function back(title){
+      rememberHome()
       screen(title,'Маршрутизация по доменам и IP',true)
       say('back','← К спискам и правилам')
       el('back').onclick=home
@@ -876,13 +892,12 @@
       const who=[['','Все клиенты'],...clients]
       if(r?.client&&!clients.some(([v])=>v===r.client))who.push([r.client,clientLabel(r.client)])
       const client=select('Для кого',who,r?.client)
-      const available=d.ipPolicy?guarded(r?.target):outputsFor(r?.target)
-      if(d.ipPolicy&&r?.target==='direct')available.push(['direct','Напрямую · приостановлено'])
+      const available=outputsFor(r?.target)
       const dest=select('Выход',available,r?.target)
       const hint=txt('')
       fields.append(hint)
       dest.onchange=()=>{
-        hint.textContent=dest.value==='direct'&&d.ipPolicy?'Это правило приостановлено, пока включён отдельный выход для IP.':
+        hint.textContent=dest.value==='paused'?'Раньше это правило было приостановлено. Чтобы включить его, выберите выход.':
           dest.value==='client'?'Останется выход, назначенный по имени клиента.':dest.value==='direct'?'Сайт увидит IP вашего входного сервера. На пути от него до сайта может быть видно имя домена.':dest.value==='block'?'Соединения с адресами из списка будут заблокированы.':'Используется основной сервер выбранной страны. При обрыве соединение блокируется.'
       }
       dest.onchange()
@@ -915,8 +930,7 @@
         dest.value=''
         dest.parentElement.hidden=!ipRules||!value||isIP(value)
         hint.textContent=!value?'Оставьте поле пустым, чтобы проверить соединение без имени и без совпадения по IP.':
-          isIP(value)&&d.ipPolicy?'Покажем маршруты для HTTP и HTTPS.':
-          isIP(value)?'Проверяется один адрес без имени сайта. Для проверки подсети введите IP из неё.':
+          isIP(value)?'Покажем выходы для HTTP и HTTPS по этому IP.':
           ipRules?'Без IP проверим только имя. Если адрес есть в списках, он тоже может повлиять на выход.':'Если приложение скроет имя, результат может отличаться.'
       }
       host.oninput()
@@ -932,34 +946,50 @@
             answer.append(line)
           }
         }else answer.textContent=result.blocked?'Клиент заблокирован. Правила не применяются.':
-          (result.name?'Список «'+result.name+'»':d.ipPolicy?'Остальные соединения':!host.value.trim()||isIP(host.value.trim())?'Все IP без видимого домена':'Домен вне правил')+' → '+routeLabel(result.target)
+          (result.name?'Список «'+result.name+'»':!host.value.trim()?'Без видимого домена':'Домен вне правил')+' → '+routeLabel(result.target)
         answer.hidden=false
       }))
       fields.append(answer)
     }
-    function ipHelp(){
+    const cases={
+      default:{
+        title:'Видимый домен',url:'https://example.org',
+        heading:'Когда видно имя сайта',
+        text:'MyProxy распознал имя example.org. В этом случае действует настройка для доменов, даже если сайт открыт по HTTPS.',
+        note:'Иногда видно только общее имя, за которым скрывается сайт. Чтобы такой сайт не вышел напрямую, выберите здесь шлюз или блокировку.'
+      },
+      confirmed:{
+        title:'Открытый HTTP по IP',url:'http://1.1.1.1',
+        heading:'Когда IP можно проверить',
+        text:'В открытом запросе HTTP MyProxy сверяет IP и порт с адресом назначения. Это работает для простых запросов GET и HEAD без тела.',
+        note:'Если браузер перейдёт на https://1.1.1.1, соединение будет зашифровано. Тогда сработает поле «Без видимого домена».'
+      },
+      unknown:{
+        title:'Без видимого домена',url:'https://1.1.1.1',
+        heading:'Когда имени не видно',
+        text:'Вы ввели IP вручную, но HTTPS скрывает сам запрос. MyProxy видит адрес назначения и не может подтвердить, что вы открыли сайт именно по IP.',
+        note:'Сюда также попадают приложения без имени сайта и другие неопознанные соединения. Обычные запросы DNS на порту 53 остаются на шлюзе клиента.'
+      }
+    }
+    function routeHelp(key){
+      const item=cases[key]
       const dialog=make('dialog','mp-ip-help')
       dialog.setAttribute('aria-labelledby','mpl-ip-title')
       const box=make('div','mp-ip-body')
-      const title=make('h2','','Как работает выход для IP?')
+      const title=make('h2','',item.heading)
       title.id='mpl-ip-title'
       const close=bt('×',()=>dialog.close(),'mp-ip-close')
       close.setAttribute('aria-label','Закрыть подсказку')
-      box.append(row(title,close),make('p','',d.ipPolicy?'Допустим, для 1.1.1.1 нет правил в списках. Тогда посмотрите на начало адреса.':'Включите эту настройку, чтобы выбрать два выхода. Вот пример без правил из списков.'))
-      function sample(url,target,description){
-        const item=make('div','mp-ip-example')
-        item.append(make('span','mp-mono',url),make('b','',routeLabel(target)),make('p','',description))
-        box.append(item)
-      }
-      sample('http://1.1.1.1',strictDraft.confirmed,'Сервер видит IP в открытом запросе и проверяет, что запрос идёт именно туда.')
-      sample('https://1.1.1.1',strictDraft.uncertain,'Буква s означает, что запрос зашифрован. Даже если вы набрали IP вручную, выбирается второй выход.')
-      const more=make('details')
-      more.append(make('summary','','Что будет с сайтами и приложениями?'),
-        make('p','','Сначала действуют ваши блокировки и правила через шлюзы. Остальные сайты, в том числе со скрытым именем, идут по второму пути. Если шлюз недоступен, соединение блокируется.'),
-        make('p','','«Обычный шлюз клиента» — страна, назначенная по имени клиента или по умолчанию. Чтобы узнать маршрут конкретного адреса, нажмите «Проверить правило».'),
-        make('p','','Правила «Напрямую» временно пропускаются. Вернутся, когда вы отключите отдельный выход для IP и сохраните настройки. Обычный DNS на порту 53 идёт через шлюз клиента.'),
-        make('p','','Первый выход доступен только для простых открытых запросов HTTP без тела. При переходе с HTTP на HTTPS маршрут выбирается заново. Провайдер может прочитать открытый HTTP.'))
-      box.append(more,bt('Понятно',()=>dialog.close(),'mp-mainbtn'))
+      const sample=make('div','mp-ip-example')
+      sample.append(make('span','mp-mono',item.url),make('b','',routeLabel(d[key])))
+      const intro=d.enabled?'Пример, если ни одно правило не подошло.':
+        'При выключенной маршрутизации действует обычный выход клиента. Ниже пример после включения, если ни одно правило не подойдёт.'
+      box.append(row(title,close),make('p','',intro),sample,
+        make('p','',item.text),make('p','',item.note))
+      if(d[key]==='client')box.append(make('p','','Шлюз клиента — страна, назначенная по его имени или по умолчанию.'))
+      if(d[key]==='direct'&&key==='confirmed')box.append(make('p','','На прямом выходе провайдер может прочитать открытый HTTP.'))
+      if(d[key]==='direct'&&key==='unknown')box.append(make('p','','Вы сохранили прямой выход в предыдущей версии. Он затрагивает и сайты со скрытым именем.'))
+      box.append(bt('Понятно',()=>dialog.close(),'mp-mainbtn'))
       dialog.append(box)
       dialog.onclick=e=>{if(e.target===dialog)dialog.close()}
       dialog.onclose=()=>dialog.remove()
@@ -967,35 +997,57 @@
       dialog.showModal()
     }
     function home(){
+      rememberHome()
       screen('Маршрутизация по доменам и IP','MyProxy',true)
       el('back').onclick=()=>{if(initial===JSON.stringify(d)||confirm('Выйти без сохранения изменений?'))transfer()}
-      const enable=toggle('Включить маршрутизацию','Задавайте выход для сайтов и IP сразу всем клиентам или отдельным устройствам.',d.enabled)
-      const state=txt('','mp-readout')
-      fields.append(state)
-      fields.append(row(make('h2','','Списки доменов и IP'),bt('+ Список',()=>editList())))
-      if(!d.lists.length)detail('В одном списке можно указать домены, публичные IPv4 и подсети. Для проверки выхода добавьте 1.1.1.1.')
+      const enable=toggle('Включить маршрутизацию','',d.enabled)
+      enable.parentElement.classList.add('mp-routing-switch')
+      enable.setAttribute('role','switch')
+      const draft=txt('Пока маршрутизация выключена, эти настройки не влияют на трафик.')
+      fields.append(draft)
+      const sections=make('div','mp-route-sections')
+      fields.append(sections)
+      function section(key,title,count){
+        const wrap=make('details','mp-route-section')
+        wrap.dataset.route=key
+        wrap.open=expanded.has(key)
+        const head=make('summary')
+        head.setAttribute('aria-label',title)
+        const titleBox=make('span','mp-route-heading')
+        const caption=make('small')
+        titleBox.append(make('b','',title),caption)
+        head.append(titleBox)
+        if(count!==undefined)head.append(make('span','mp-route-count',String(count)))
+        const body=make('div','mp-route-body')
+        wrap.append(head,body)
+        sections.append(wrap)
+        return {wrap,body,caption}
+      }
+      const lists=section('lists','Списки',d.lists.length)
+      lists.body.append(bt('+ Список',()=>editList(),'mp-switch'))
       for(const g of d.lists){
         const uses=d.rules.filter(r=>r.list===g.id).length
         const ips=g.domains.filter(isIP).length,names=g.domains.length-ips
         const parts=[]
-        if(names)parts.push('Доменов — '+names+(g.subdomains?' с поддоменами':' без поддоменов'))
+        if(names)parts.push('Доменов — '+names+(g.subdomains?' с поддоменами':''))
         if(ips)parts.push('IP и подсетей — '+ips)
         parts.push('Правил — '+uses)
-        option(g.name,parts.join(' · '),()=>editList(g))
+        option(g.name,parts.join(' · '),()=>editList(g),false,lists.body)
       }
-      const actions=row(make('h2','','Правила'))
-      if(d.lists.length)actions.append(bt('+ Правило',()=>editRule()))
-      fields.append(actions)
-      if(!d.rules.length)detail('Выберите список, клиента и выход. Один и тот же список можно использовать для разных клиентов.')
-      else detail('Сначала личные правила, затем общие. В каждой группе действует первое совпадение сверху.')
+      const rules=section('rules','Правила маршрутизации',d.rules.length)
+      if(d.lists.length)rules.body.append(bt('+ Правило',()=>editRule(),'mp-switch'))
+      else rules.body.append(bt('Создать первый список',()=>{
+        lists.wrap.open=true
+        editList()
+      },'mp-switch'))
+      if(d.rules.length>1)rules.body.append(txt('Сначала личные, затем общие. В каждой группе — сверху вниз.'))
       for(const personal of [true,false]){
         const part=d.rules.filter(r=>!!r.client===personal)
         part.forEach((r,i)=>{
           const item=make('div','mp-domain-rule')
           const edit=bt('',()=>editRule(r),'mp-setting')
           edit.setAttribute('aria-label','Изменить правило '+group(r.list).name+' · '+clientLabel(r.client))
-          const inactive=d.ipPolicy&&r.target==='direct'
-          edit.append(make('b','',group(r.list).name+' → '+routeLabel(r.target)),make('small','',clientLabel(r.client)+(inactive?' · приостановлено':'')))
+          edit.append(make('b','',group(r.list).name+' → '+routeLabel(r.target)),make('small','',clientLabel(r.client)))
           item.append(edit)
           if(i){
             const up=bt('↑',()=>{
@@ -1005,56 +1057,66 @@
             up.setAttribute('aria-label','Поднять правило '+group(r.list).name)
             item.append(up)
           }
-          fields.append(item)
+          rules.body.append(item)
         })
       }
-      fields.append(make('h2','mp-divider','Остальные соединения'))
-      const strict=toggle('Отдельный выход для IP','',!!d.ipPolicy)
-      const help=bt('',ipHelp,'mp-ip-question')
-      help.append(make('span','','?'))
-      help.setAttribute('aria-label','Как работает выход для IP?')
-      help.setAttribute('aria-haspopup','dialog')
-      const switchRow=make('div','mp-ip-choice')
-      switchRow.append(strict.parentElement,help)
-      fields.append(switchRow)
-      strict.onchange=()=>{
-        const y=strict.getBoundingClientRect().top
-        if(strict.checked)d.ipPolicy=strictDraft
-        else delete d.ipPolicy
-        home()
-        const next=fields.querySelector('.mp-ip-choice input')
-        next.focus({preventScroll:true})
-        window.scrollBy(0,next.getBoundingClientRect().top-y)
+      const names=section('domains','Маршрутизация по доменам')
+      const ips=section('ip','Маршрутизация по IP')
+      function routeField(section,key){
+        const {title,url}=cases[key]
+        const area=make('div','mp-route-field')
+        const label=make('label','',title)
+        label.htmlFor='mp-route-'+key
+        const help=bt('',()=>routeHelp(key),'mp-ip-question')
+        help.append(make('span','','?'))
+        help.setAttribute('aria-label','Подсказка · '+title)
+        help.setAttribute('aria-haspopup','dialog')
+        const titleBox=make('div')
+        titleBox.append(label,make('span','mp-mono',url))
+        const input=make('select')
+        input.id=label.htmlFor
+        for(const [value,text] of outputsFor(d[key])){
+          if(key==='unknown'&&value==='direct'&&!legacyUnknown)continue
+          input.add(new Option(text,value))
+        }
+        input.value=d[key]
+        input.onchange=()=>{d[key]=input.value;refresh()}
+        area.append(row(titleBox,help),input)
+        section.body.append(area)
       }
-      const rest=d.ipPolicy||d,first=d.ipPolicy?'confirmed':'default',second=d.ipPolicy?'uncertain':'unknown'
-      let fallback,unknown
-      if(d.ipPolicy){
-        fallback=select('Открытый HTTP по IP',outputsFor(rest.confirmed),rest.confirmed)
-        unknown=select('HTTPS и всё остальное',guarded(rest.uncertain),rest.uncertain)
-      }else{
-        fallback=select('Домен виден, но правило не подошло',outputsFor(d.default),d.default)
-        unknown=select('Все IP без видимого домена',outputsFor(d.unknown),d.unknown)
-      }
-      if(clients.length)fields.append(bt('Проверить правило',checkRule,'mp-switch'))
-      const warning=toggle('Я разрешаю прямой выход',d.ipPolicy?'Провайдер может прочитать открытый HTTP.':'Сайт увидит IP входного сервера. Это возможно и при скрытом имени сайта.',false)
-      const note=txt('')
-      fields.append(note)
+      routeField(names,'default')
+      routeField(ips,'confirmed')
+      routeField(ips,'unknown')
+      const legacyHint=txt('Раньше все соединения без имени шли напрямую. Чтобы разделить выходы, выберите для «Без видимого домена» шлюз, страну или блокировку.','mp-readout')
+      if(legacyUnknown)ips.body.append(legacyHint)
+      const warning=toggle('Я разрешаю прямой выход','Сайт увидит IP входного сервера.',approved)
+      warning.onchange=()=>{approved=warning.checked}
+      const actions=make('div','mp-route-actions')
+      if(clients.length)actions.append(bt('Проверить правило',checkRule,'mp-switch'))
       const save=bt('Сохранить',()=>task(async()=>{
-        if(hasDirect()&&!warning.checked)throw Error('Подтвердите прямой выход или выберите другой маршрут.')
-        await api({op:'domains',config:d,allowDirect:hasDirect()&&warning.checked},'/api/transfer')
+        if(directEnabled()&&!approved)throw Error('Подтвердите прямой выход или выберите другой маршрут.')
+        await api({op:'domains',config:d,allowDirect:directEnabled()&&approved},'/api/transfer')
         await load(d.enabled?'Маршрутизация по доменам и IP включена.':'Списки и правила сохранены. Маршрутизация по доменам и IP выключена.')
       },'Проверяю и сохраняю настройки. При первом включении загрузка с GitHub может занять до трёх минут…'),'mp-mainbtn')
-      fields.append(save)
+      actions.append(save)
+      const state=txt('','mp-route-draft')
+      fields.append(actions,state)
+      const short=t=>({client:'Шлюз клиента',direct:'Напрямую',block:'Блокировка'})[t]||routeLabel(t)
       function refresh(){
-        d.enabled=enable.checked;rest[first]=fallback.value;rest[second]=unknown.value
-        warning.checked=false;warning.parentElement.hidden=!hasDirect()
-        state.textContent=initial!==JSON.stringify(d)?'Есть несохранённые изменения. Нажмите «'+(d.enabled?'Сохранить и применить':'Сохранить')+'» внизу.':d.enabled?'Включено. Применяются сохранённые правила.':'Выключено. Можно подготовить списки и правила заранее.'
-        note.hidden=initial===JSON.stringify(d)
-        note.textContent=d.enabled?'Соединения могут кратко прерваться.':'Списки и правила сохранятся.'
+        d.enabled=enable.checked
+        draft.hidden=d.enabled
+        names.caption.textContent='Вне правил · '+short(d.default)
+        ips.caption.textContent='HTTP по IP · '+short(d.confirmed)+'\nБез имени · '+short(d.unknown)
+        legacyHint.hidden=d.unknown!=='direct'||d.confirmed==='direct'
+        warning.checked=approved
+        warning.parentElement.hidden=!directEnabled()||savedConsent
+        state.hidden=initial===JSON.stringify(d)
+        state.textContent=d.enabled?'Изменения не сохранены. При применении возможен короткий перерыв.':'Изменения не сохранены.'
         save.textContent=d.enabled?'Сохранить и применить':'Сохранить'
       }
-      enable.onchange=fallback.onchange=unknown.onchange=refresh
+      enable.onchange=refresh
       refresh()
+      window.scrollTo(0,position)
     }
     home()
   }

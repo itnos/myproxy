@@ -105,6 +105,39 @@ def http_policy(mixed,st,peers,one,two):
     print('PASS strict IP, direct rule isolation, conservative HTTP parsing and protected fallback')
     return d
 
+def independent(d,strict,st,peers,one,two):
+    values=['block','client','country:IL','country:ZZ','direct']
+    for visible in values:
+        for other in values:
+            old=dict(d,enabled=True,default=visible,unknown=other)
+            updated=N.separate_routes(old)
+            assert updated==dict(old,confirmed=other)
+            assert N.domain_settings(updated)==updated
+            assert N.domain_config(dict(st,domainRouting=old),peers)==N.domain_config(dict(st,domainRouting=updated),peers)
+            assert N.domain_direct(old)==N.domain_direct(updated)
+    for yes in values:
+        for no in values[:-1]:
+            old=dict(strict,enabled=True,ipPolicy=dict(confirmed=yes,uncertain=no))
+            updated=N.separate_routes(old)
+            assert N.domain_settings(updated)==updated and 'ipPolicy' not in updated
+            assert updated['default']==updated['unknown']==no and updated['confirmed']==yes
+            assert N.domain_direct(old)==N.domain_direct(updated)
+            assert all(r['target']!='direct' for r in updated['rules'])
+            assert any(r['target']=='paused' for r in updated['rules'])
+            assert any(r['target']=='direct' for r in old['rules'])
+            assert N.domain_config(dict(st,domainRouting=updated),peers)==N.domain_config(dict(st,domainRouting=old),peers)
+            assert N.domain_decision(updated,two,'only.example')==(no,None)
+    new=dict(updated,confirmed='direct',unknown='country:IL',default='country:CZ')
+    assert N.domain_decision(new,one,'example.org')==('country:CZ',None)
+    assert N.domain_decision(new,one,'1.1.1.2')==('country:IL',None)
+    assert N.domain_decision(new,two,'only.example')==('country:CZ',None)
+    assert N.domain_decision(new,one,'microsoft.com')==('country:IL','Microsoft')
+    reject(N.domain_settings,dict(new,ipPolicy=strict['ipPolicy']))
+    reject(N.domain_settings,dict(new,confirmed='bad'))
+    reject(N.domain_settings,dict(new,unknown='direct',confirmed='country:IL'))
+    print('PASS independent choices, 45 legacy combinations and paused rules')
+    return new
+
 def main():
     one,two,blocked='a'*24,'b'*24,'c'*24
     peers={'10.8.1.1':('CZ-Alex',one),'10.8.1.2':('CZ-Test',two),'10.8.1.3':('ZZ-New',blocked)}
@@ -118,6 +151,7 @@ def main():
     d=N.domain_settings(d)
     mixed=ip_lists(d,one,two,st,peers)
     strict=http_policy(mixed,st,peers,one,two)
+    split=independent(d,strict,st,peers,one,two)
     assert d['lists'][0]['domains']==['microsoft.com','office.com','live.com','xn--e1afmkfd.xn--p1ai']
     assert N.domain_settings(d)==d
     for v in ['microsoft.com','a.b.microsoft.com','LOGIN.OFFICE.COM.','пример.рф','live.com']:
@@ -166,6 +200,9 @@ def main():
             assert C.run(dict(p,config=strict,host='1.1.1.2'))==dict(confirmed='direct',target='country:CZ',name=None)
             assert C.run(dict(p,config=strict,host='1.1.1.1'))==dict(target='country:IL',name='Microsoft')
             assert C.run(dict(p,config=strict,host='1.1.1.2',ref=blocked))==dict(blocked=True,target='block')
+            assert C.run(dict(p,config=split,host='1.1.1.2'))==dict(target='country:IL',confirmed='direct',name=None)
+            assert C.run(dict(p,config=split,host='example.org'))==dict(target='country:CZ',name=None)
+            reject(C.run,dict(q,rev=10,config=split))
             reject(C.run,dict(q,rev=10,config=dict(strict,enabled=True)))
             assert C.run(dict(p,ref=blocked))['blocked']
             assert C.run(dict(p,ref=two,host='other.test'))['target']=='country:CZ'
