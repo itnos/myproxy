@@ -480,8 +480,8 @@ body.private{background:light-dark(#f5f7fb,#101724)}
   #mp-route-lab .mp-route-tools button{min-height:44px;padding-inline:8px}
 }
 #mp-route-lab .mp-route-branch{display:grid;gap:7px;min-width:0;padding:10px 13px 13px;border-radius:10px;background:var(--mat);border-left:3px solid var(--ac)}
-#mp-route-lab .mp-route-branch:first-child{border-color:var(--green)}
-#mp-route-lab .mp-route-branch:first-child label,#mp-route-lab .mp-route-branch>b{font-size:15px;font-weight:620}
+#mp-route-lab .mp-route-branch.mp-visible-domain{border-color:var(--green)}
+#mp-route-lab .mp-route-branch.mp-visible-domain label,#mp-route-lab .mp-route-branch>b{font-size:15px;font-weight:620}
 #mp-route-lab .mp-route-field{display:grid;gap:6px;min-width:0}
 #mp-route-lab .mp-route-field+.mp-route-field{border-top:1px solid var(--edge);padding-top:10px}
 #mp-route-lab .mp-route-field .mp-byline{gap:5px;flex-wrap:nowrap}
@@ -578,3 +578,10 @@ body.private{background:light-dark(#f5f7fb,#101724)}
 #mp-route-lab .mp-dns-help{border-top:1px solid var(--edge);padding:5px 3px 0}
 #mp-route-lab .mp-dns-help .mp-info+.mp-info{margin-top:10px}
 #mp-route-lab [data-route=dns] .mp-failover-help summary{font-size:14px;padding-block:7px}
+#mp-route-lab .mp-ech{padding:0 3px 6px;min-width:0}
+#mp-route-lab .mp-ech .mp-routing-switch span{font-size:15px}
+#mp-route-lab .mp-ech .mp-failover-help summary{font-size:14px;padding:6px 0 2px}
+#mp-route-lab .mp-ech .mp-info+.mp-info{margin-top:8px}
+#mp-route-lab .mp-ech-case{display:grid;gap:4px}
+#mp-route-lab .mp-ech-case+.mp-ech-case{margin-top:4px;border-top:1px solid var(--line);padding-top:8px}
+#mp-route-lab .mp-ech-case>.mp-info:first-child{color:var(--ac);font-weight:550}

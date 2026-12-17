@@ -1207,6 +1207,7 @@
   function domainEditor({saved='',showDns=false}={}){
     const d=JSON.parse(JSON.stringify(db.domainRouting||{enabled:false,default:'client',confirmed:'client',unknown:'client',lists:[],rules:[]}))
     const initial=JSON.stringify(d)
+    const checkEch=policy=>policy?.ech!==false
     const modes=[['client','Основной маршрут клиента'],['direct','Напрямую с вашего сервера'],['block','Блокировать']]
     const targets=[...modes,...locations().map(([code,name])=>['country:'+code,name])]
     const routeClients=db.clients
@@ -1455,7 +1456,7 @@
       const choices=make('div','mp-rule-options')
       const details={
         client:'У каждого клиента свой шлюз',
-        direct:db.endpoint?.ip?'Сайт увидит IP '+db.endpoint.ip:'Сайт увидит IP вашего сервера',
+        direct:(db.endpoint?.ip?'IP выхода · '+db.endpoint.ip:'IP вашего сервера')+(checkEch(d)?'. При ECH или сомнениях — основной шлюз клиента.':''),
         block:'Закрыть доступ к адресам из списка',
         paused:'Выберите выход, чтобы включить правило',
         fixed:'Задайте основной сервер и при желании резервные'
@@ -1679,31 +1680,56 @@
             box.append(txt('Проверка новых серверов начнётся после применения правил. До подтверждения MyProxy их пропускает.'))
           }
         }
-        function report(info,title){
+        const client=routeClients.find(c=>c.ref===data.ref)
+        const gateway=client&&!client.paused&&active(client.code)?'country:'+client.code:'block'
+        function report(info,title,policy){
           const box=make('div','mp-route-result')
           box.append(make('strong','',title))
+          const guarded=checkEch(policy)&&!info.off
+          const list=info.name?'Список «'+info.name+'»':''
+          function route(parent,target,chain,source='',proto=scheme){
+            const prefix=source?source+' → ':''
+            if(!guarded||target!=='direct'||proto==='http'){
+              showExit(parent,target,chain,prefix)
+              return
+            }
+            if(isIP(address)&&proto==='https'){
+              showExit(parent,gateway,null,prefix)
+              parent.append(txt('HTTPS по IP без видимого имени. Проверка ECH заменяет прямой выход на основной шлюз клиента.'+
+                (gateway==='block'?' Доступного шлюза нет.':'')))
+              return
+            }
+            if(source)parent.append(txt(source))
+            for(const [condition,exit] of [[address?'Домен виден, ECH нет':'Обычное соединение без признаков ECH','direct'],
+              ['ECH, его имитация или сомнения при проверке',gateway]]){
+              const scenario=make('div','mp-ech-case')
+              scenario.append(txt(condition))
+              showExit(scenario,exit)
+              parent.append(scenario)
+            }
+            parent.append(txt('По ссылке нельзя узнать, использует ли браузер ECH.'))
+          }
           if(info.blocked)box.append(txt('Клиент заблокирован. Правила не применяются.'))
-          else if(info.confirmed){
-            for(const [prefix,target] of [['http',info.confirmed],['https',info.target]]){
+          else if(info.confirmed||(!scheme&&guarded&&info.target==='direct'&&isIP(address))){
+            if(list)box.append(txt(list))
+            for(const [prefix,target] of [['http',info.confirmed||info.target],['https',info.target]]){
               if(scheme&&scheme!==prefix)continue
               const line=make('div','mp-ip-preview')
               line.append(make('span','mp-mono',prefix+'://'+address))
-              showExit(line,target,prefix==='http'?info.confirmedChain:info.chain)
+              route(line,target,prefix==='http'?info.confirmedChain:info.chain,'',prefix)
               box.append(line)
             }
           }else{
-            const source=info.off?'Маршрутизация выключена':info.name?'Список «'+info.name+'»':
-              address?'Домен виден, совпадений нет':'Домен не виден'
-            showExit(box,info.target,info.chain,source+' → ')
-            if(info.name&&isIP(address))box.append(txt('Правило для этого IP действует и для HTTP, и для HTTPS.'))
+            const source=info.off?'Маршрутизация выключена':list||(address?'Домен виден, совпадений нет':'Домен не виден')
+            route(box,info.target,info.chain,source)
+            if(info.name&&isIP(address)&&(!guarded||info.target!=='direct'))box.append(txt('Правило для этого IP действует и для HTTP, и для HTTPS.'))
           }
           answer.append(box)
         }
-        if(result.saved)report(result.saved,'Сохранено на сервере')
-        report(result,!result.saved?'Сохранено на сервере':d.enabled?'После сохранения':'После включения и сохранения')
-        if(result.confirmed||result.saved?.confirmed)answer.append(txt(scheme==='https'?
-          'Без правила для IP действует выход для HTTPS по IP. Сам запрос зашифрован.':
-          'Без правила для IP выход HTTP применяется, если адрес и порт подтверждены. Иначе действует выход для HTTPS по IP.'))
+        if(result.saved)report(result.saved,'Сохранено на сервере',db.domainRouting)
+        report(result,!result.saved?'Сохранено на сервере':d.enabled?'После сохранения':'После включения и сохранения',d)
+        if((result.confirmed||result.saved?.confirmed)&&scheme!=='https')answer.append(txt(
+          'Для HTTP без правила из списка MyProxy проверяет совпадение адреса и порта. После перехода на HTTPS маршрут может измениться.'))
         answer.hidden=false
       }))
       fields.append(answer)
@@ -1731,7 +1757,9 @@
         note:'HTTPS скрывает сам запрос. Когда домена не видно, сервер не может отличить введённый вручную IP от сайта, который открывается по тому же адресу.'
       }
     }
-    function outcome(t){
+    function outcome(t,key){
+      if(t==='direct'&&checkEch(d)&&key==='unknown')return 'Для HTTPS без видимого имени сработает проверка ECH. Запрос пойдёт через основной шлюз клиента. Без шлюза он будет заблокирован.'
+      if(t==='direct'&&checkEch(d)&&key==='default')return 'Без ECH запрос пойдёт напрямую. При признаках ECH или сомнениях — через основной шлюз клиента.'
       if(t==='direct')return 'Трафик пойдёт напрямую с вашего сервера. Сайт увидит его IP.'
       if(t==='client')return 'Трафик пойдёт через обычный шлюз клиента.'
       if(t==='block')return 'Соединение будет заблокировано.'
@@ -1755,11 +1783,13 @@
       box.append(make('p','',item.intro))
       for(const [k,when] of item.examples){
         const sample=make('div','mp-ip-example')
-        sample.append(make('span','',when),make('b','',outcome(d[k])))
+        sample.append(make('span','',when),make('b','',outcome(d[k],k)))
         box.append(sample)
       }
       box.append(make('p','',item.note))
-      if(key==='unknown')box.append(make('p','','Выберите «Напрямую с вашего сервера», чтобы открывать такие адреса напрямую без списков. Это коснётся и сайтов без видимого домена.'))
+      if(key==='unknown')box.append(make('p','',checkEch(d)?
+        'Проверка ECH действует и на явное правило «Напрямую» для IP. Блокировка или выбор другого сервера сохраняются.':
+        'При выборе «Напрямую» сайты без видимого домена тоже смогут увидеть IP вашего сервера.'))
       if(d.confirmed==='direct'&&key==='confirmed')box.append(make('p','','На прямом выходе провайдер может прочитать открытый HTTP.'))
       box.append(bt('Понятно',()=>dialog.close(),'mp-mainbtn'))
       dialog.append(box)
@@ -1893,10 +1923,24 @@
       displayLists(section('lists','Списки',d.lists.length))
       const selected=displayRules(section('rules','Правила маршрутизации',d.rules.length),edited)
       const fallback=section('fallback','Если правило не подошло')
-      const visible=make('div','mp-route-branch')
+      const guard=make('div','mp-ech')
+      const ech=toggle('Проверять ECH','',checkEch(d))
+      ech.setAttribute('role','switch')
+      ech.parentElement.classList.add('mp-routing-switch')
+      const guardBrief=txt('')
+      const guardHelp=make('details','mp-failover-help')
+      const current=txt(''),simulation=txt('')
+      guardHelp.append(make('summary','','Что меняет проверка ECH?'),
+        txt('ECH позволяет браузеру скрыть домен сайта. MyProxy видит признаки ECH, но не может прочитать скрытый домен.'),
+        current,
+        simulation,
+        txt('Блокировки и назначенные шлюзы сохраняются. Проверка не меняет маршрутизацию DNS.'))
+      guard.append(ech.parentElement,guardBrief,guardHelp)
+      ech.onchange=()=>{d.ech=ech.checked;refresh()}
+      const visible=make('div','mp-route-branch mp-visible-domain')
       const unnamed=make('div','mp-route-branch')
       unnamed.append(make('b','','Домен не виден'),txt('IP назначения известен всегда. Удалось ли проверить, что в самом запросе указан этот IP?'))
-      fallback.body.append(visible,unnamed)
+      fallback.body.append(guard,visible,unnamed)
       function routeField(branch,key){
         const {title,url}=cases[key]
         const area=make('div','mp-route-field')
@@ -1945,11 +1989,11 @@
       routeField(visible,'default')
       routeField(unnamed,'confirmed')
       routeField(unnamed,'unknown')
-      const risk=txt('Напрямую пойдут и сайты без видимого домена. Они увидят IP вашего сервера.','mp-route-risk')
+      const risk=txt('','mp-route-risk')
       unnamed.append(risk)
       const dns=section('dns','Маршрутизация DNS')
       const refreshDns=dnsEditor(dns,refresh)
-      const warning=toggle('Я разрешаю прямой выход','Сайт увидит IP входного сервера.',approved)
+      const warning=toggle('Я разрешаю прямой выход','При прямом выходе сайт увидит IP входного сервера.',approved)
       warning.onchange=()=>{approved=warning.checked}
       const actions=make('div','mp-route-actions')
       if(clients.length)actions.append(bt('Рассчитать маршрут',checkRule,'mp-switch'))
@@ -1981,7 +2025,23 @@
       function refresh(){
         d.enabled=enable.checked
         draft.hidden=d.enabled
-        fallback.caption.textContent='Домен виден · '+short(d.default)+'\nHTTP по IP · '+short(d.confirmed)+'\nHTTPS по IP и прочее · '+short(d.unknown)
+        const guarded=checkEch(d)
+        guardBrief.textContent=!d.enabled?'Маршрутизация выключена. Проверка пока не действует.':guarded?
+          'Если браузер скрывает домен с помощью ECH или проверка не удалась, вместо прямого выхода используем основной шлюз клиента.':
+          'Проверка выключена. Сайт со скрытым доменом может увидеть IP вашего сервера.'
+        current.textContent=guarded?
+          'Проверка влияет на любой прямой выход, даже по правилу из списка. Если есть признаки ECH или не удалось проверить HTTPS или QUIC (в том числе HTTP/3), запрос идёт через основной шлюз клиента. Это касается и HTTPS по IP без видимого имени. Без шлюза запрос блокируется.':
+          'Сейчас проверка выключена. Если по правилам выбран прямой выход, он возможен и при ECH, и для HTTPS по IP без видимого имени.'
+        simulation.textContent=guarded?
+          'Браузер может имитировать ECH. Тогда проверка сработает даже для сайта с открытым именем. Если домен виден и проверка не нашла признаков ECH, сохраняется выбранный маршрут.':
+          'При выключенной проверке MyProxy применяет правила по доступному имени или IP. Если браузер передал другое имя, правило для скрытого домена может не сработать.'
+        const safeIp=guarded&&d.unknown==='direct'
+        visible.querySelector('option[value=direct]').textContent=guarded?'Напрямую, если нет ECH':'Напрямую с вашего сервера'
+        unnamed.querySelector('#mp-route-unknown option[value=direct]').textContent=guarded?'Напрямую с проверкой ECH':'Напрямую с вашего сервера'
+        risk.textContent=safeIp?'HTTPS по IP без видимого имени пойдёт через основной шлюз клиента. Другие запросы могут выйти напрямую.':
+          'Напрямую пойдут и сайты без видимого домена. Они увидят IP вашего сервера.'
+        fallback.caption.textContent='Домен виден · '+short(d.default)+(guarded&&d.default==='direct'?' без ECH':'')+
+          '\nHTTP по IP · '+short(d.confirmed)+'\n'+(safeIp?'HTTPS по IP · основной шлюз клиента\nПрочее · '+short(d.unknown):'HTTPS по IP и прочее · '+short(d.unknown))
         refreshDns()
         risk.hidden=d.unknown!=='direct'
         warning.checked=approved

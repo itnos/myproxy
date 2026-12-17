@@ -707,8 +707,9 @@ def external_ip(n,want=None):
 
 
 def domain_settings(d):
-    domain_check(isinstance(d,dict) and set(d)-{'ipPolicy','confirmed','dns'}=={'enabled','default','unknown','lists','rules'} and
+    domain_check(isinstance(d,dict) and set(d)-{'ipPolicy','confirmed','dns','ech'}=={'enabled','default','unknown','lists','rules'} and
                  not ('ipPolicy' in d and 'confirmed' in d) and
+                 type(d.get('ech',True)) is bool and
                  type(d['enabled']) is bool and domain_target(d['default']) and
                  domain_target(d['unknown']) and isinstance(d['lists'],list) and
                  isinstance(d['rules'],list))
@@ -837,17 +838,31 @@ def domain_config(st,peers):
     choices=assignments(st,peers)
     matches=domain_matchers(d)
     permitted={str(ip.IPv4Address(a)):n for a,n in choices.items() if n is not None}
-    exits=set();rules=[]
+    exits=set();rules=[];guards=set()
+    guard=d['enabled'] and d.get('ech',True)
     reject=dict(action='reject',method='drop')
     def routes(target,who='',**match):
         sources={}
         for addr,client in permitted.items():
             if who and peers[addr][1]!=who:continue
             n=dns_node(st,client) if target=='dns' else route_node(st,target,client)
+            if n==DIRECT and guard:
+                # Unique hand-off per client's actual gateway. Never let
+                # another owner's fallback or a direct dial replace it.
+                n=('ech',client)
             sources.setdefault(n,[]).append(addr+'/32')
         for n,addresses in sources.items():
             action=reject
-            if n is not None:
+            if isinstance(n,tuple):
+                client=n[1]
+                if type(client) is int and 0<=client<=220 and str(client) in st['nodes']:
+                    # If sniffing timed out before a name could be matched,
+                    # a later TLS parse alone cannot authorize direct access.
+                    prefix='ech' if match else 'ech-unknown'
+                    tag=f'{prefix}-{DIRECT}-{client}'
+                    guards.add(tag)
+                    action=dict(action='route',outbound=tag)
+            elif n is not None:
                 exits.add(n)
                 action=dict(action='route',outbound='exit'+str(n))
             rules.append(dict(match,source_ip_cidr=sorted(addresses),**action))
@@ -876,6 +891,10 @@ def domain_config(st,peers):
                               action='route',outbound=tag))
     routes(d['unknown'])
     rules.append(reject)
+    for tag in sorted(guards):
+        outs.append(dict(type='socks',tag=tag,server='127.0.0.1',server_port=1,
+                         version='5',username=tag,password='pending',
+                         udp_over_tcp=dict(enabled=True,version=1)))
     for n in sorted(exits):
         out=dict(type='direct',tag='exit'+str(n))
         # Node zero uses the separately guarded legacy Docker path.
@@ -886,7 +905,7 @@ def domain_config(st,peers):
     conf=dict(log=dict(disabled=True),inbounds=[tun],outbounds=outs,route=dict(rules=rules))
     raw=json.dumps(conf,sort_keys=True,separators=(',',':'))
     domain_check(len(raw)<=4_000_000,'Эти списки повторяются в слишком многих правилах. Сократите их или задайте общее правило.')
-    return raw,permitted,DIRECT in exits or bool(permitted and d['confirmed']=='direct')
+    return raw,permitted,bool(guards) or DIRECT in exits or bool(permitted and d['confirmed']=='direct')
 
 def domain_binary(download=False):
     import tarfile,tempfile
@@ -978,8 +997,167 @@ table inet mp_direct {{
 }}
 """
 
-# The optional worker runs as nobody, inside the ingress namespace. It sees
-# ONLY the TCP streams identified by sing-box as HTTP without a DNS name.
+# A direct route is only a candidate. Inspect the initial handshake before
+# opening ANY upstream socket. Never look up a name or decode application data.
+class _Wire:
+    def __init__(self,data):
+        self.data=data
+        self.at=0
+    def left(self):return len(self.data)-self.at
+    def take(self,n):
+        if n<0 or n>self.left():raise ValueError()
+        self.at+=n
+        return self.data[self.at-n:self.at]
+    def num(self,n):return int.from_bytes(self.take(n),'big')
+    def vector(self,n):return self.take(self.num(n))
+    def var(self):
+        if not self.left():raise ValueError()
+        n=1<<(self.data[self.at]>>6)
+        return self.num(n)&((1<<(8*n-2))-1)
+
+def clear_hello(message):
+    # RFC 8446 ClientHello. Only a complete, unambiguous, positive SNI
+    # permits a direct connection. RFC 9849 GREASE uses the same code point.
+    try:
+        h=_Wire(message)
+        if h.num(1)!=1 or h.num(3)!=h.left() or h.num(2)!=0x0303:return False
+        h.take(32)
+        if len(h.vector(1))>32:return False
+        suites=h.vector(2)
+        if not suites or len(suites)%2 or h.vector(1)!=b'\0':return False
+        ext=_Wire(h.vector(2))
+        if h.left():return False
+        seen=set()
+        while ext.left():
+            kind=ext.num(2)
+            if kind in seen or kind in (0xfe0d,0xffce):return False
+            seen.add(kind)
+            body=ext.vector(2)
+            if kind==0:
+                s=_Wire(body)
+                if s.num(2)!=s.left() or s.num(1)!=0:return False
+                name=s.vector(2).decode('ascii')
+                if s.left() or name.lower()!=domain_name(name):return False
+        return 0 in seen
+    except (ValueError,DomainError,UnicodeError):return False
+
+async def inspect_stream(reader):
+    # Bytes already consumed must be replayed intact on the chosen route,
+    # including partial records on timeout. No TLS termination or logging.
+    import asyncio
+    prefix=bytearray()
+    async def take(n):
+        buf=await reader.readexactly(n)
+        prefix.extend(buf)
+        return buf
+    async def inspect():
+        first=await take(1)
+        if first!=b'\x16':
+            if not b'A'<=first<=b'Z':return False
+            line=await reader.readuntil(b'\r\n')
+            prefix.extend(line)
+            return bool(re.fullmatch(rb'[A-Z]{3,16} [\x21-\x7e]+ HTTP/1\.[01]\r\n',prefix))
+        hello=bytearray()
+        for i in range(16):
+            if i and await take(1)!=b'\x16':return False
+            if await take(2) not in (b'\x03\x01',b'\x03\x03'):return False
+            size=int.from_bytes(await take(2),'big')
+            if not 1<=size<=16384 or len(hello)+size>65536:return False
+            hello.extend(await take(size))
+            if len(hello)>=4:
+                end=4+int.from_bytes(hello[1:4],'big')
+                if end>65536:return False
+                if len(hello)>=end:return clear_hello(bytes(hello))
+        return False
+    try:ok=await asyncio.wait_for(inspect(),1.2)
+    except (asyncio.TimeoutError,asyncio.LimitOverrunError):ok=False
+    except asyncio.IncompleteReadError as error:
+        prefix.extend(error.partial)
+        ok=False
+    return ok,bytes(prefix)
+
+# RFC 9001 / RFC 9369. Initial packet protection uses public inputs.
+# Inspect only client Initial packets, never 0-RTT or application data.
+_QUIC_INITIAL={
+    1:(0xc0,'38762cf7f55934b34d179ae6a4c80cadccbb7f0a',b'quic '),
+    0x6b3343cf:(0xd0,'0dede3def700a6db819381be6e269dcbf9bd2ed9',b'quicv2 ')}
+def quic_candidate(packet):
+    # The fixed bit can be greased on a connection using a known version.
+    return packet[0]&0xc0==0xc0 or bool(packet[0]&0x80 and int.from_bytes(packet[1:5],'big') in _QUIC_INITIAL)
+
+def clear_quic(packet,original=None):
+    try:
+        if len(packet)>65507 or (original is None and len(packet)<1200):return False
+        q=_Wire(packet)
+        flags=q.num(1)
+        version=q.num(4)
+        first,salt,label=_QUIC_INITIAL[version]
+        if flags&0xf0!=first:return False
+        dcid=q.vector(1)
+        if len(dcid)>20 or len(q.vector(1))>20:return False
+        if original is not None:
+            # A server can replace the CID on the wire. ACKs still use
+            # Initial keys derived from the *original* client destination.
+            if int.from_bytes(original[1:5],'big')!=version:return False
+            dcid=original[6:6+original[5]]
+        if len(dcid)<8:return False
+        q.take(q.var())
+        size=q.var()
+        if size>q.left() or size<20:return False
+        end=q.at+size
+        if size!=q.left():
+            if original is None:return False
+            # A client may coalesce an Initial ACK with its Handshake.
+            tail=_Wire(packet[end:])
+            while tail.left():
+                flag=tail.num(1)
+                if flag&0xc0==0x40:break
+                if flag&0xf0!=(0xe0 if version==1 else 0xf0) or tail.num(4)!=version:return False
+                if len(tail.vector(1))>20 or len(tail.vector(1))>20:return False
+                tail.take(tail.var())
+        import hmac
+        from cryptography.hazmat.primitives.ciphers import Cipher,algorithms,modes
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.exceptions import InvalidTag
+        def expand(secret,name,size):
+            info=size.to_bytes(2,'big')+bytes([len(name)+6])+b'tls13 '+name+b'\0\x01'
+            return hmac.digest(secret,info,'sha256')[:size]
+        secret=expand(hmac.digest(bytes.fromhex(salt),dcid,'sha256'),b'client in',32)
+        hp=expand(secret,label+b'hp',16)
+        mask=Cipher(algorithms.AES(hp),modes.ECB()).encryptor().update(packet[q.at+4:q.at+20])
+        flags^=mask[0]&15
+        if flags&12:return False
+        count=1+(flags&3)
+        number=bytes(x^y for x,y in zip(q.take(count),mask[1:]))
+        header=bytes([flags])+packet[1:q.at-count]+number
+        nonce=int.from_bytes(expand(secret,label+b'iv',12),'big')^int.from_bytes(number,'big')
+        try:
+            clear=AESGCM(expand(secret,label+b'key',16)).decrypt(nonce.to_bytes(12,'big'),packet[q.at:end],header)
+        except InvalidTag:return False
+        frames=_Wire(clear)
+        msg=bytearray()
+        ack=False
+        while frames.left():
+            kind=frames.var()
+            if kind in (0,1):continue
+            if original is not None:
+                # In continuation mode only accept authenticated ACKs. In
+                # particular, never mistake a second ClientHello for an ACK.
+                if kind not in (2,3):return False
+                frames.var()
+                frames.var()
+                ranges=frames.var()
+                if ranges>frames.left()//2:return False
+                for _ in range(1+2*ranges+(3 if kind==3 else 0)):frames.var()
+                ack=True
+                continue
+            if kind!=6 or frames.var()!=len(msg):return False
+            msg.extend(frames.take(frames.var()))
+        return ack if original is not None else clear_hello(bytes(msg))
+    except (ImportError,ValueError,KeyError,OverflowError):return False
+
+
+# Local hand-off for verified HTTP and guarded direct connections. Runs as nobody.
 # No keys, user settings, external listener, DNS lookups or request logs.
 _HTTP_LIMIT=16384
 def verified_http(header,host,port):
@@ -1018,13 +1196,20 @@ def verified_http(header,host,port):
     return b'\r\n'.join(send)+b'\r\nConnection: close\r\n\r\n'
 
 def http_worker():
-    import asyncio,hmac,socket
+    import asyncio,hmac,socket,resource
+    # The isolated interpreter runs with -S. Only load the packaged
+    # cryptography bindings from this root-owned Debian/Ubuntu path.
+    sys.path.append('/usr/lib/python3/dist-packages')
     settings=json.load(sys.stdin)
     passwords=settings['routes']
     parent=os.getppid()
     active=0
-    def bound_socket(node):
-        sock=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+    # Each connection uses two file descriptors plus room for the listener,
+    # event loop and bursts of local accepts.
+    soft,_=resource.getrlimit(resource.RLIMIT_NOFILE)
+    capacity=1024 if soft==resource.RLIM_INFINITY else max(1,min(1024,(soft-128)//2))
+    def bound_socket(node,kind=socket.SOCK_STREAM):
+        sock=socket.socket(socket.AF_INET,kind)
         try:
             sock.setblocking(False)
             if settings.get('bindings') is not None:
@@ -1064,12 +1249,67 @@ def http_worker():
         if not hmac.compare_digest(token,expected.encode('ascii')):return
         if no==DIRECT and settings.get('directUnknown') is not True:return
         writer.write(b'\x01\x00')
-        if await read(4)!=b'\x05\x01\x00\x01':return
+        guard=name if name.startswith('ech-') else ''
+        request=await read(4)
+        if guard and request==b'\x05\x01\x00\x03':
+            if await read((await read(1))[0])!=b'sp.udp-over-tcp.arpa':return
+            await read(2)
+            writer.write(b'\x05\x00\x00\x01'+b'\0'*6)
+            return None,0,yes,no,guard
+        if request!=b'\x05\x01\x00\x01':return
         addr=public_v4(str(ip.IPv4Address(await read(4))))
         port=int.from_bytes(await read(2),'big')
         if port in (0,53):return
         writer.write(b'\x05\x00\x00\x01'+b'\0'*6)
-        return addr,port,yes,no
+        return addr,port,yes,no,guard
+    async def datagrams(reader,writer,direct,gateway,unknown):
+        # Local authenticated sing-box UDP-over-TCP v1 framing. A flow
+        # cannot change its destination or upgrade a protected path to direct.
+        loop=asyncio.get_running_loop()
+        async def receive():
+            head=await reader.readexactly(9)
+            if head[0]!=0:raise ValueError()
+            addr=public_v4(str(ip.IPv4Address(head[1:5])))
+            port=int.from_bytes(head[5:7],'big')
+            if port in (0,53):raise ValueError()
+            packet=await reader.readexactly(int.from_bytes(head[7:9],'big'))
+            if not packet or len(packet)>65507:raise ValueError()
+            return head[:7],(addr,port),packet
+        dest,peer,packet=await asyncio.wait_for(receive(),5)
+        # No first packet is sent on the WAN until classification succeeds.
+        web=peer[1]==443 or quic_candidate(packet)
+        allowed=not web or (not unknown and clear_quic(packet))
+        node=direct if allowed else gateway
+        if node is None:return
+        sock=bound_socket(node,socket.SOCK_DGRAM)
+        async def uplink():
+            while True:
+                target,_,data=await asyncio.wait_for(receive(),90)
+                if target!=dest:return
+                if node==direct and quic_candidate(data):
+                    # Do not reuse a direct UDP mapping for a new, hidden
+                    # connection. A new Initial must pass its own check.
+                    entry=_QUIC_INITIAL.get(int.from_bytes(data[1:5],'big'))
+                    if not entry or not data[0]&0x40:return
+                    if data[0]&0xf0==entry[0] and not clear_quic(data):
+                        if not web or not clear_quic(data,packet):return
+                await loop.sock_sendall(sock,data)
+        async def downlink():
+            while True:
+                data=await asyncio.wait_for(loop.sock_recv(sock,65535),90)
+                writer.write(dest+len(data).to_bytes(2,'big')+data)
+                await asyncio.wait_for(writer.drain(),10)
+        tasks=[]
+        try:
+            await loop.sock_connect(sock,peer)
+            await loop.sock_sendall(sock,packet)
+            tasks=[asyncio.create_task(uplink()),asyncio.create_task(downlink())]
+            await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:task.cancel()
+            if tasks:await asyncio.gather(*tasks,return_exceptions=True)
+            sock.close()
+
     async def copy(reader,writer):
         while True:
             data=await asyncio.wait_for(reader.read(65536),60)
@@ -1079,7 +1319,7 @@ def http_worker():
         if writer.can_write_eof():writer.write_eof()
     async def handle(reader,writer):
         nonlocal active
-        if active>=192:
+        if active>=capacity:
             writer.close()
             return
         active+=1
@@ -1088,7 +1328,21 @@ def http_worker():
         try:
             args=await asyncio.wait_for(accept(reader,writer),4)
             if not args:return
-            addr,port,yes,no=args
+            addr,port,yes,no,guard=args
+            if guard:
+                unknown=guard.startswith('ech-unknown-')
+                if not addr:
+                    await datagrams(reader,writer,yes,no,unknown)
+                    return
+                clear,header=await inspect_stream(reader)
+                node=yes if clear and not (unknown and header[:1]==b'\x16') else no
+                if node is None:return
+                upstream,remote=await asyncio.wait_for(connect(node,addr,port),10)
+                remote.write(header)
+                await asyncio.wait_for(remote.drain(),10)
+                tasks.append(asyncio.create_task(copy(reader,remote)))
+                await copy(upstream,writer)
+                return
             try:
                 header=await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'),3)
             except (asyncio.LimitOverrunError,asyncio.TimeoutError):

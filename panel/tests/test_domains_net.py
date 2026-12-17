@@ -65,17 +65,27 @@ for host in ('8.8.8.8','1.1.1.1'):
     for port in (53,9889,443):threading.Thread(target=udp,args=(host,port),daemon=True).start()
 tcp=socketserver.ThreadingTCPServer(('0.0.0.0',53),TcpDNS)
 threading.Thread(target=tcp.serve_forever,daemon=True).start()
+class TLSWebServer(http.server.ThreadingHTTPServer):
+    def get_request(self):
+        conn,addr=self.socket.accept()
+        # Record the actual receiving namespace before attempting TLS.
+        # Modified ClientHello messages cannot complete a trusted handshake.
+        with open(sys.argv[5],'a') as log:print(sys.argv[1],addr[0],file=log)
+        conn.settimeout(3)
+        try:return ctx.wrap_socket(conn,server_side=True),addr
+        except OSError:
+            conn.close()
+            raise
 web=http.server.ThreadingHTTPServer(('0.0.0.0',80),Handler)
-tls=http.server.ThreadingHTTPServer(('0.0.0.0',443),Handler)
+tls=TLSWebServer(('0.0.0.0',443),Handler)
 ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(sys.argv[2],sys.argv[3])
-tls.socket=ctx.wrap_socket(tls.socket,server_side=True)
 threading.Thread(target=tls.serve_forever,daemon=True).start()
 print('ready',flush=True)
 web.serve_forever()"""
     for host in ('8.8.8.8','1.1.1.1','1.1.1.2','1.0.0.1'):
         cmd(*ns,'ip','addr','add',host+'/32','dev','lo')
-    p=subprocess.Popen(ns+['python3','-u','-c',s,label,crt,key,str(quic_log)],stdout=subprocess.PIPE,text=True)
+    p=subprocess.Popen(ns+['python3','-u','-c',s,label,crt,key,str(quic_log),str(tls_log)],stdout=subprocess.PIPE,text=True)
     children.append(p)
     assert p.stdout.readline().strip()=='ready'
 def test(i,host,want,tls=False,destination='8.8.8.8'):
@@ -94,20 +104,115 @@ def http_host(request_host,want,extra=()):
                'http://1.1.1.2/cdn-cgi/trace',soft=True)
     print('HTTP Host',request_host,extra,result or 'blocked',flush=True)
     assert result==want,(request_host,want,result)
-def quic(name='a.example.com'):
+def quic(name='a.example.com',want='IL 10.221.2.1'):
     # A real QUIC Initial with a visible name. Capture the arrival of the
     # first packet, without completing an HTTP/3 handshake or using DNS.
     quic_log.unlink(missing_ok=True)
-    p=subprocess.Popen(cs+['openssl','s_client','-quic','-alpn','h3','-servername',name,
+    p=subprocess.Popen(cs+['openssl','s_client','-quic','-alpn','h3','-groups','X25519','-servername',name,
                             '-connect','8.8.8.8:443'],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
     try:
         for _ in range(40):
             time.sleep(.05)
-            if quic_log.exists() or p.poll() is not None:break
+            if quic_log.exists() and quic_log.stat().st_size or p.poll() is not None:break
         if p.poll() is not None:print(p.stderr.read().decode()[:220])
-        assert quic_log.exists() and set(quic_log.read_text().splitlines())=={'IL 10.221.2.1'}
-        print('PASS QUIC Initial, visible name routed to IL',flush=True)
+        got=set(quic_log.read_text().splitlines()) if quic_log.exists() else set()
+        assert got=={want},(name,want,got)
+        print('PASS QUIC Initial',name,want,flush=True)
     finally:p.terminate();p.wait()
+
+def udp443(client,want):
+    quic_log.unlink(missing_ok=True)
+    cmd(*cs,'python3','-c',"""import socket,sys
+with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+    sock.bind((sys.argv[1],0))
+    sock.sendto(b'unrecognized test datagram',('8.8.8.8',443))
+""",'10.8.1.'+str(client))
+    for _ in range(45):
+        if quic_log.exists() and quic_log.stat().st_size:break
+        time.sleep(.05)
+    got=set(quic_log.read_text().splitlines()) if quic_log.exists() else set()
+    assert got==({want} if want else set()),('UDP 443',client,want,got)
+    print('UDP 443',client,want or 'blocked',flush=True)
+
+def synthetic_tls(client,mode,want,name='front.example'):
+    import ssl
+    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    output=ssl.MemoryBIO()
+    tls=ctx.wrap_bio(ssl.MemoryBIO(),output,server_hostname=name)
+    try:tls.do_handshake()
+    except ssl.SSLWantReadError:pass
+    packet=bytearray(output.read())
+    read=lambda i:int.from_bytes(packet[i:i+2],'big')
+    assert packet[0]==22 and packet[5]==1 and len(packet)==read(3)+5 and name.encode() in packet
+    i=44+packet[43]    # session id
+    i+=2+read(i)       # cipher suites
+    i+=1+packet[i]     # compression methods
+    assert i+2+read(i)==len(packet)
+    split=len(packet)
+    if mode in ('ech','truncated'):
+        # Syntactically shaped ECH outer extension with opaque test bytes.
+        # This only exercises classification, not decryption or key exchange.
+        body=bytes.fromhex('0000010001010020')+os.urandom(32)+bytes.fromhex('0020')+os.urandom(32)
+        ext=bytes.fromhex('fe0d')+len(body).to_bytes(2,'big')+body
+        packet.extend(ext)
+        packet[3:5]=(len(packet)-5).to_bytes(2,'big')
+        packet[6:9]=(len(packet)-9).to_bytes(3,'big')
+        packet[i:i+2]=(len(packet)-i-2).to_bytes(2,'big')
+        if mode=='truncated':del packet[-14:]
+    elif mode=='invalid':
+        packet[5]=255
+    else:assert mode=='plain'
+    tls_log.unlink(missing_ok=True)
+    cmd(*cs,'python3','-c',"""import socket,sys,time
+raw=bytes.fromhex(sys.argv[2])
+cut=int(sys.argv[3])
+with socket.socket() as sock:
+    sock.settimeout(2.5)
+    sock.bind((sys.argv[1],0))
+    try:
+        sock.connect(('8.8.8.8',443))
+        sock.sendall(raw[:cut])
+        if len(raw)>cut:
+            time.sleep(.05)
+            sock.sendall(raw[cut:])
+        sock.recv(4096)
+    except OSError:pass
+""",'10.8.1.'+str(client),packet.hex(),split)
+    got=set(tls_log.read_text().splitlines()) if tls_log.exists() else set()
+    print('ClientHello',mode,client,name,got or 'blocked',flush=True)
+    if mode in ('invalid','truncated'):assert not got or got=={want},(mode,client,want,got)
+    else:assert got==({want} if want else set()),(mode,client,want,got)
+
+def encrypted_hello(proto,want):
+    # The pinned client can build genuine ECH with an ephemeral public
+    # config. The private key never leaves this process. Observe arrival
+    # only; the test sink is deliberately not a provider or a TLS terminator.
+    binary=N.domain_binary()
+    pem=cmd(binary,'generate','ech-keypair','front.example',masked=True).split('-----BEGIN ECH KEYS-----')[0].strip()
+    assert pem.startswith('-----BEGIN ECH CONFIGS-----') and pem.endswith('-----END ECH CONFIGS-----')
+    tls=dict(enabled=True,server_name='hidden.example',min_version='1.3',curve_preferences=['X25519'],
+             ech=dict(enabled=True,config=[pem]))
+    profile=dict(type=proto,tag='trial',server='8.8.8.8',server_port=443,password='local-test',tls=tls)
+    body=json.dumps(dict(outbounds=[profile]))
+    cmd(binary,'check','-c','stdin',data=body,masked=True)
+    target=quic_log if proto=='hysteria2' else tls_log
+    target.unlink(missing_ok=True)
+    proc=subprocess.Popen(cs+[binary,'tools','fetch','-o','trial','-c','stdin','http://1.1.1.1/'],
+                          stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    try:
+        proc.stdin.write(body.encode())
+        proc.stdin.close()
+        for _ in range(60):
+            if target.exists() and target.stat().st_size:break
+            time.sleep(.05)
+        got=set(target.read_text().splitlines()) if target.exists() else set()
+        assert got=={want},('ECH',proto,want,got)
+        print('PASS encrypted ClientHello via',proto,want,flush=True)
+    finally:
+        proc.terminate()
+        try:proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:proc.kill();proc.wait()
+
 def udp(port,want,address='8.8.8.8'):
     result=cmd(*cs,'python3','-c',"""import socket,sys
 s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
@@ -155,9 +260,69 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
     print('DNS UDP/TCP',dict(zip(sources,zip(answers[::2],answers[1::2]))),flush=True)
     assert answers==[label for label in expected.values() for _ in range(2)],(answers,expected)
     if not calibrate:assert dns_count()==dns_baseline,'Client DNS reached direct WAN'
+
+def ech_checks():
+    # Two distinct gateways. Both the outer name and the destination have
+    # explicit direct rules, and unmatched traffic can use direct as well.
+    original=N.read_peers
+    N.read_peers=lambda:{**original(),'10.8.1.2':('IL-Second','2'*24)}
+    policy=dict(enabled=True,default='direct',unknown='direct',confirmed='direct',dns=dict(servers=[],delay=60),
+                lists=[group('front','front.example',False),group('addr','8.8.8.8')],
+                rules=[rule('front','direct'),rule('addr','direct')])
+    state=dict(st,domainRouting=policy)
+    try:
+        # Omitting the flag must enable protection on existing installations.
+        N.apply(state)
+        test(1,'front.example',entry,True)
+        synthetic_tls(1,'plain',entry)
+        synthetic_tls(1,'ech',cz)
+        synthetic_tls(2,'ech',il)
+        synthetic_tls(2,'ech',il,'different.example')
+        encrypted_hello('trojan',cz)
+        test(1,'8.8.8.8',cz,True)
+        test(2,'8.8.8.8',il,True)
+        synthetic_tls(1,'truncated',cz)
+        synthetic_tls(2,'invalid',il)
+        synthetic_tls(3,'ech',None)
+        synthetic_tls(4,'ech',None)
+        print('PASS visible SNI, split ECH, no SNI, malformed TLS, unknown prefix and paused client')
+        quic('front.example',entry)
+        encrypted_hello('hysteria2',cz)
+        udp443(1,cz)
+        udp443(2,il)
+        udp(9889,'entry')
+        print('PASS QUIC Initial, encrypted QUIC, unknown UDP on 443 and ordinary UDP')
+        # A dead gateway must not open a direct route. Another user remains independent.
+        cmd('ip','link','set',N.ifname(1),'down')
+        try:
+            synthetic_tls(1,'ech',None)
+            udp443(1,None)
+            synthetic_tls(2,'ech',il)
+            test(1,'front.example',entry,True)
+        finally:
+            cmd('ip','link','set',N.ifname(1),'up')
+            cmd('ip','route','replace','default','dev',N.ifname(1),'table',49001)
+        policy.update(ech=True,rules=[rule('front','block'),rule('addr','country:IL')])
+        N.apply(state)
+        synthetic_tls(1,'ech',None)
+        synthetic_tls(1,'ech',il,'different.example')
+        test(1,'8.8.8.8',il,True)
+        udp443(1,il)
+        print('PASS protected direct selection, dead gateway, explicit block and fixed gateway')
+        policy.update(ech=False,rules=[rule('front','direct'),rule('addr','direct')])
+        N.apply(state)
+        encrypted_hello('trojan',entry)
+        encrypted_hello('hysteria2',entry)
+        synthetic_tls(1,'ech',entry)
+        test(2,'8.8.8.8',entry,True)
+        udp443(2,entry)
+        print('PASS explicit ECH opt-out restores prior direct routing')
+    finally:N.read_peers=original
+
 try:
     tmp=tempfile.TemporaryDirectory()
     quic_log=Path(tmp.name)/'quic'
+    tls_log=Path(tmp.name)/'tls'
     N.ROOT=Path(tmp.name)
     crt=tmp.name+'/test.crt';key=tmp.name+'/test.key'
     cmd('openssl','req','-x509','-newkey','rsa:2048','-nodes','-subj','/CN=example.com','-addext','subjectAltName=IP:1.1.1.1','-keyout',key,'-out',crt,'-days','1')
@@ -192,11 +357,12 @@ try:
     N.read_peers=lambda:{'10.8.1.'+str(i):(name,str(i)*24) for i,name in enumerate(('CZ-First','CZ-Second','ZZ-Test','CZ-Paused'),1)}
     def group(k,name,sub=True):return dict(id=k,name=k,domains=[name],subdomains=sub)
     def rule(k,to,who=''):return dict(list=k,target=to,client=who)
-    d=dict(enabled=True,default='client',unknown='block',dns=dict(servers=[],delay=60),
+    d=dict(enabled=True,default='client',unknown='block',dns=dict(servers=[],delay=60),ech=False,
            lists=[group('service','example.com'),group('home','local.example',False),group('lost','gone.example')],
            rules=[rule('service','client'),rule('service','country:IL','1'*24),rule('home','direct'),rule('lost','country:DE')])
     st=dict(rules=dict(CZ='CZ',IL='IL'),nodes={'1':{},'2':{}},default=None,active=dict(CZ=1,IL=2),domainRouting=d,paused=['4'*24])
     cz='CZ 10.221.1.1';il='IL 10.221.2.1';entry='entry 9.9.9.1'
+    ech_checks()
     # Third exit stays in reserve. The default and shared rule both allow
     # direct access, so an incorrect fall-through is immediately visible.
     planned=dict(st,nodes={'1':{},'2':{},'3':{}},domainRouting=dict(d,default='direct',unknown='direct',

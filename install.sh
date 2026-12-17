@@ -1,5 +1,5 @@
 #!/bin/bash
-# MyProxy v1.6.2. Only verified regular files are materialized.
+# MyProxy v1.6.3. Only verified regular files are materialized.
 set -euo pipefail
 umask 077
 if [[ ${1:-} != --check ]]; then export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; fi
@@ -70,7 +70,7 @@ fi
 trap 'mp_stop_timer; rm -rf -- "$dir"' EXIT
 cd "$dir"
 mp_stage 'Загружаю файлы MyProxy с GitHub и проверяю их целостность'
-archive='https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.6.2'
+archive='https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.6.3'
 if command -v curl >/dev/null; then
   curl -q --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 --max-filesize 4194304 -fsSL "$archive" -o source.tar.gz
 else
@@ -92,44 +92,45 @@ files={
   "myproxy-fresh.service": "5bd2b3fe24d483b856925fc7e68d4b3d33d21351999aee0cd59440b0c98f9376",
   "myproxy-update.service": "a9bfeedc7ac93c2bff6622840680f66a798eb640f4ffd82e47d36658c74cb44f",
   "myproxy-web.service": "98e0d42e3f91ca0a2d9d01555bc019b3cc3fd7f742ea849312e0a63e53775cc8",
-  "network.py": "eb3dc3c7282194a177aad1ceaf98e13c4abdbe2d95e8dff1b320e52a3effcfb6",
+  "network.py": "b8eb4272f0364ad86c0bf38985fd9f08ef7f299ccb5e63468891a823b0378fc8",
   "nginx-ip.in": "46b9219e2d5969bf41357d2c3e4777600f94c13d2ea3f12f4be5a21eebc5049d",
   "progress.sh": "56986bdf59fe1620cc3944fd3db9b814810017005fc6bc58153a0eef7c64488d",
   "relay.py": "6f969eaf890b097c634b0ff60001a2d7c91e77ed6e4961d727816890b47a5e10",
-  "repository.json": "4e41a606a12654fc54dc87d8500333de17971eda4069a17f055496aeb2787cdb",
+  "repository.json": "0f3b9c7a721c54d4da97f9c0326047cf6c49819c3171dd69778a989add9db17f",
   "reverse.py": "bd56d6288cc6df5bca96448e3d7ae887e45718333dcc94ae9795962174ce5059",
   "reverse_exit.py": "45b821b639afc82bb92606d066c1f5d8fb5f9cb3dbe44556c8c4d0685c77fbf1",
   "sshops.py": "44b629b672c089b40a9a4acc0d139437a7286d8a4f7209f2dac2e69c22ca1674",
   "static/admin.html": "f1aedd161fe81ea71062f0818e853846e14fe73225639b38732165969b36393e",
-  "static/admin.js": "d0b4b451a38bad998f5c1a0abe173edd9357466e0296071033c5af06e30a15b9",
-  "static/studio.css": "8af6b7b29e5ae1af01d8821bb5af05d943dbaf76b11fc2a0b5a428d825f3b296",
+  "static/admin.js": "dea4ab1c3fe49df408aca67a60bcd05e0c1dc67c67f7ed5d102f4a7ea74db1f0",
+  "static/studio.css": "52ec23cd1961703871db0cfff2d94971330a173fa319fa518971de4619f424cb",
   "static/studio.html": "5a50fa854efee26a36c5de4137e9d990b5e3a5538465753e34f3768de2276975",
   "static/studio.js": "0524d79a9da6123bad8a94ec81e1c76cde9b46329c5dac774283d1d12db1e7c2",
   "tests/test_client_link.py": "b1a397fac54452bd512b6f5854f9ff93cee5193f460c89aa3b7b7c54a650d5fd",
   "tests/test_clients.py": "4d6e6fec48e7a86a1f79cbfa3a635dfdda6e3f854e7ef37e237b9de002ceb810",
   "tests/test_dns.py": "23c3eefc64ea566c7a5e9a13ae2d4fc7de7e2a29b85dcd85de3c764133a0ef9e",
-  "tests/test_dns_xray_net.py": "d1fca29203b50c881bc96e131ef7805833a9da61d04c81af9e14287052575f9c",
-  "tests/test_domains.py": "a3e1f65d947cb690dac547561fbdf2e23e0c86693b1e5ab375e9e08aa42e74e1",
-  "tests/test_domains_net.py": "57d1a85190256562e6d00263fc3afa7410bdcbf0d62a694a3fc435d6e3415c93",
+  "tests/test_dns_xray_net.py": "06ab432fadad9fdda6274ea8a5b15385b81a7472e9077dd71f78ca9771b7ef31",
+  "tests/test_domains.py": "6463fb601d5048c34845f96035432fe4c93a6ddeebd2163ed6c475f81f273588",
+  "tests/test_domains_net.py": "f66c0d674a7c118de05301eea8a135f1f5be7901d7cf687b83986a3fa893e36e",
+  "tests/test_ech.py": "bb90980fe153fc2c6bdeedfc7da5f7515ee4927d68107a564b832ac7b35adcb7",
   "tests/test_failover.py": "a16edf1cb1212484528513a6a600de4a0cb8129e1f1ac06bb738237c185393cb",
   "tests/test_features.py": "fc2644d633f7b76e972958769e76f7f074ee017c68b25c1c0e830f0f74c4024b",
   "tests/test_ingress.py": "6cd8119f6663679a1e40bf5da3a964999b016d368ff091f11ccbffb0fbbd7a3f",
   "tests/test_net.py": "9e12af8b85f9a366246182d1c6c6f3984726b7f1dc0025f8a1e7fed1ee7d3069",
   "tests/test_outbound_awg_net.py": "0f6f5e32f571ebd0c4cabf4f462ba963274661d9696454c7f9cf6cf4dfbcb912",
-  "tests/test_outbound_backup.py": "750a1b48cad78c1c482cb4caf388451f04086c9209ffee6bf438d31feeafcbd8",
+  "tests/test_outbound_backup.py": "756e2516e5adba606c69bbbfda03ef8daa712f7d75b31f7c5a2061fb77673fbc",
   "tests/test_outbound_import.py": "410a6cdc84c3f3645b4cc31330bbf4630730278a86b01883ac68130d8add30d0",
   "tests/test_outbound_xray_net.py": "04049e93e3140e3ab440dab3c291fa1ee7d6fcdcf8f08b58509db22a68dfefd2",
   "tests/test_pair.py": "b265fb134a56da0c23c82b709eee055076698e2a36db39c74627535bceb3beae",
   "tests/test_panel.py": "6674df7ef400123c10c9e208d7738ce23fba90d6d8497ddd3864349195f10463",
   "tests/test_reverse.py": "368c1d7df378d95179607937ef3e83fcde4b1d058247586183e697b15a869200",
-  "tests/test_settings.py": "354a99053190ed0d1745c31ac80d4befc40ea3251e20c86be1fa7776f264aea1",
+  "tests/test_settings.py": "33c0ce55e3b7d064ffba768f1d9be4197c3a15b795307588881aff2108c71ba7",
   "tests/test_shared.py": "a908575099bebb345d73119d9ece2244f8519eeb0af0ac329c33e4c3869c7081",
   "tests/test_ssh.py": "1c5602908b39c53650c0e3d3a138d058c463ab648bb516056b0dfeec2a1d7ed1",
   "tests/test_update.py": "cb3a82ff77b5c166dc5a50217d5585e6ebcfb1e0dc6e0f3e951e2b96a6c0cd18",
   "tests/test_watchdog.py": "63c70628ebf09b393adb30022984a8b947a5c847b9ffb7ec766f89811fe6f69f",
   "tests/test_xray.py": "464ebf1d20fe50e370980bc57284176b6773e157fa48090acd9e1b1c23dcf10f",
   "tls.sh": "72e6b0c62c41116c9992c5e3ab7172b9b5cde09a7f1370dc5913c649213d1edc",
-  "transfer.py": "b8aa6d5c56d3406595429977d9b06b15a05d282dfba15e4a5608c826bd301775",
+  "transfer.py": "b1e4f5cf08a7be06aa4e37711e89979e851815c51bfab0393c927aa55414c2bd",
   "updater.py": "31f5bb349bc67932e78802d428b073f7e42fa278241b0ab35b545de4a74cdd8a",
   "web.py": "df5a04dd27f4c786a6b49da816029b9905568071c356a879b5ce29a9d2c1c334"
 }
@@ -145,7 +146,7 @@ with tarfile.open('source.tar.gz','r:gz') as arc:
         path.parent.mkdir(parents=True,exist_ok=True)
         path.write_bytes(data)
 if files:raise SystemExit('Missing files: '+str(list(files)))
-print('PASS MyProxy v1.6.2 SHA-256')
+print('PASS MyProxy v1.6.3 SHA-256')
 PY
 mp_stop_timer
 if [[ ${1:-} = --check ]]; then exit 0; fi

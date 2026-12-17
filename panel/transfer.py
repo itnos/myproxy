@@ -12,6 +12,7 @@ from reverse import check
 
 MAGIC=b'MyProxy-transfer-1\n'
 JSON_FORMAT='MyProxy-JSON-1'
+ECH_LABEL='Защита HTTPS при скрытом домене (ECH)'
 MAX_SNAPSHOT=8*1024*1024
 FILES=('awg0.conf','clientsTable','wireguard_server_private_key.key','wireguard_server_public_key.key','wireguard_psk.key')
 def destination(name):
@@ -55,6 +56,10 @@ def dns_label(st):
     sequence=['Шлюз клиента',*(st['nodes'][str(n)]['name'] for n in dns['servers'])]
     return ' → '.join(sequence)+' · резерв через '+str(dns['delay']//60)+' мин'
 
+def ech_label(d):
+    if not d.get('ech',True):return 'Выключена'
+    return 'Включена' if d['enabled'] else 'Включится вместе с маршрутизацией'
+
 def overview(data):
     st=data['routes']
     def label(code):
@@ -84,6 +89,10 @@ def overview(data):
             return route
         return {'client':'Шлюз клиента','block':'Блокировка','direct':'Напрямую','paused':'Приостановлено'}[t]
     result['Маршрутизация по доменам и IP']='Включена' if d['enabled'] else 'Выключена'
+    result[ECH_LABEL]=ech_label(d)
+    if d.get('ech',True):
+        result[ECH_LABEL]+=(' · если домен скрыт или его нельзя надёжно определить, '
+                            'вместо прямого выхода используется основной шлюз клиента')
     result['Правила']=[{'Список':names[r['list']],
         'Для кого':(clients.get(r['client']) or r['client']) if r['client'] else 'Все клиенты',
         'Выход':exit_name(r['target'])} for r in sorted(d['rules'],key=lambda r:not r['client'])]
@@ -322,7 +331,7 @@ def routing_info(st):
         d=st['domainRouting']
         personal=sum(bool(r['client']) for r in d['rules'])
         result.update(lists=len(d['lists']),personal=personal,shared=len(d['rules'])-personal,
-                      enabled=d['enabled'],direct=N.domain_direct(d))
+                      enabled=d['enabled'],direct=N.domain_direct(d),ech=d.get('ech',True))
         if 'dns' in d:result['dns']=copy.deepcopy(d['dns'])
     return result
 
@@ -871,6 +880,8 @@ def merge_selection(selection,st,source,options,links,c):
         state='включено' if N.domain_enabled(fresh) else 'выключено'
         if N.domain_enabled(fresh) and N.domain_direct(fresh['domainRouting']):state+=', разрешён прямой выход'
         routes.append(['Маршрутизация по доменам и IP','Текущие списки и правила','Списки и правила из копии, '+state])
+        routes.append([ECH_LABEL,ech_label(st['domainRouting']) if 'domainRouting' in st else 'Не настроена',
+                       ech_label(fresh['domainRouting'])])
         routes.append(['Резерв DNS',dns_label(st),dns_label(fresh)])
     elif removed:
         check(not any(str(n) in removed for n in st.get('domainRouting',{}).get('dns',{}).get('servers',())),

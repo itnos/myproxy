@@ -1,5 +1,5 @@
-"""Optional VLESS + DNS integration test. Only under unshare -n in an offline container."""
-import json,os,sys,subprocess,tempfile,time,uuid
+"""Optional VLESS + DNS and ECH integration test. Only under unshare -n in an offline container."""
+import json,os,socket,ssl,sys,subprocess,tempfile,time,uuid
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import network as N
@@ -35,6 +35,22 @@ def answer():
         data=msg[:2]+bytes.fromhex('81800001000100000000')+q+bytes.fromhex('c00c000100010000003c0004')+socket.inet_aton('8.8.4.'+tag)
         sock.sendto(data,addr)
 threading.Thread(target=answer,daemon=True).start()
+def tls():
+    while True:
+        conn,_=listener.accept()
+        with conn:
+            conn.settimeout(3)
+            try:
+                # Return the exit and resolved IP plus the original record.
+                # No TLS session or certificate is needed for this probe.
+                with conn.makefile('rb') as f:
+                    head=f.read(5)
+                    if len(head)!=5:continue
+                    body=f.read(int.from_bytes(head[3:5],'big'))
+                    conn.sendall((tag+'/'+conn.getsockname()[0].split('.')[-1]).encode()+head+body)
+            except OSError:pass
+listener=socket.create_server(('',443))
+threading.Thread(target=tls,daemon=True).start()
 class HTTP(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200);self.end_headers()
@@ -60,7 +76,10 @@ def create(n,log):
     cmd(*ns,'ip','link','set','lo','up')
     for ip in ['1.1.1.1','8.8.4.1','8.8.4.2','8.8.4.3']:
         cmd(*ns,'ip','addr','add',ip+'/32','dev','lo')
-    if n==3:cmd('ip','route','add','default','via',N.other(n),'dev',dev)
+    if n==3:
+        cmd('ip','addr','add','8.8.9.9/32','dev',dev)
+        cmd(*ns,'ip','route','add','8.8.9.9/32','via',N.src(n),'dev','peer')
+        cmd('ip','route','add','default','via',N.other(n),'dev',dev)
     else:
         N.host_policy(n)
         cmd('ip','route','add','default','via',N.other(n),'dev',dev,'table',49000+n)
@@ -78,6 +97,46 @@ def request(i,host='example.org'):
     p=subprocess.run(['curl','-q','--noproxy','','--socks5-hostname','127.0.0.1:'+str(19000+i),
                       '--max-time','3','-fs','http://'+host+'/'],stdout=subprocess.PIPE,text=True)
     return p.stdout if not p.returncode else None
+
+def hello(mode):
+    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    output=ssl.MemoryBIO()
+    name=None if mode=='no-sni' else 'example.org'
+    tls=ctx.wrap_bio(ssl.MemoryBIO(),output,server_hostname=name)
+    try:tls.do_handshake()
+    except ssl.SSLWantReadError:pass
+    packet=bytearray(output.read())
+    read=lambda i:int.from_bytes(packet[i:i+2],'big')
+    assert packet[0]==22 and packet[5]==1 and len(packet)==5+read(3)
+    if mode=='ech':
+        # Add an outer ECH extension with dummy ciphertext.
+        i=44+packet[43]
+        i+=2+read(i)
+        i+=1+packet[i]
+        assert i+2+read(i)==len(packet)
+        body=bytes.fromhex('0000010001010020')+os.urandom(32)+bytes.fromhex('0020')+os.urandom(32)
+        packet+=bytes.fromhex('fe0d')+len(body).to_bytes(2,'big')+body
+        packet[3:5]=(len(packet)-5).to_bytes(2,'big')
+        packet[6:9]=(len(packet)-9).to_bytes(3,'big')
+        packet[i:i+2]=(len(packet)-i-2).to_bytes(2,'big')
+    return bytes(packet)
+
+def tls_request(i,host,mode):
+    packet=hello(mode)
+    domain=host.encode('ascii')
+    dest=(b'\x03'+bytes([len(domain)])+domain if host=='example.org' else b'\x01'+socket.inet_aton(host))
+    with socket.create_connection(('127.0.0.1',19000+i),timeout=4) as sock,sock.makefile('rb') as stream:
+        sock.sendall(b'\x05\x01\x00')
+        assert stream.read(2)==b'\x05\x00'
+        sock.sendall(b'\x05\x01\x00'+dest+(443).to_bytes(2,'big'))
+        response=stream.read(4)
+        assert response[:3]==b'\x05\x00\x00',response
+        size=stream.read(1)[0] if response[3]==3 else {1:4,4:16}[response[3]]
+        assert len(stream.read(size+2))==size+2
+        sock.sendall(packet)
+        answer=stream.read(3+len(packet))
+        assert answer[3:]==packet,(i,host,mode,len(answer))
+        return answer[:3].decode()
 
 def test(base):
     log=base/'dns'
@@ -117,6 +176,24 @@ def test(base):
         stop(server)
         print('PASS VLESS, HTTP/DNS exits',expected,flush=True)
     record([1,2]);stage(['1/1','2/2'])
+    N.R.route=lambda *_:('mpawg3','8.8.9.9')
+    direct=dict(st,domainRouting=dict(policy,default='direct',unknown='direct'))
+    raw,bindings=N.xray_config(direct,rows,peers)
+    N.nft(N.xray_guard(bindings))
+    try:
+        raw=N.http_start([],raw,direct_unknown=True,bindings=bindings)
+        assert N._xray_http is not None
+        N._xray_proc=start(base/'entry.json',raw)
+        for i in (1,2):
+            for host,octet in [('example.org',i),('8.8.4.2',2)]:
+                log.write_text('')
+                for mode in ('http','plain','ech','no-sni'):
+                    via=3 if mode in ('http','plain') else i
+                    got=request(i,host) if mode=='http' else tls_request(i,host,mode)
+                    assert got==f'{via}/{octet}',(i,host,mode,got,log.read_text())
+                assert log.read_text()==(str(i)*4 if host=='example.org' else ''),log.read_text()
+                print('PASS VLESS, HTTP/visible SNI direct, ECH/no SNI via gateway',i,host,flush=True)
+    finally:N.stop_xray()
     for t in (30,60,90):clock[0]=t;record([2])
     stage(['1/2','2/2'])
     for t in (120,150,180):clock[0]=t;record([])

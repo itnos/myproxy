@@ -162,7 +162,7 @@ def independent(d,strict,st,peers,one,two):
     reject(N.domain_settings,dict(new,ipPolicy=strict['ipPolicy']))
     reject(N.domain_settings,dict(new,confirmed='bad'))
     for confirmed in values:
-        out=N.domain_settings(dict(new,lists=[],rules=[],unknown='direct',confirmed=confirmed))
+        out=N.domain_settings(dict(new,lists=[],rules=[],unknown='direct',confirmed=confirmed,ech=False))
         assert N.domain_direct(out) and N.domain_decision(out,one,'1.1.1.1')==('direct',None)
         raw,allowed,direct=N.domain_config(dict(st,domainRouting=out),peers)
         assert direct and len(allowed)==2

@@ -275,7 +275,7 @@ def route_snapshot(root,plain):
     args=dict(format='json') if plain else dict(phrase=secrets.token_urlsafe(24))
     saved=C.run(dict(op='export',rev=7,**args))
     args['archive']=saved['archive']
-    assert saved['routing']==dict(servers=3,prefixes=3,default='IL',lists=2,personal=1,shared=2,enabled=True,direct=True,dns=dict(mode='auto'))
+    assert saved['routing']==dict(servers=3,prefixes=3,default='IL',lists=2,personal=1,shared=2,enabled=True,direct=True,ech=True,dns=dict(mode='auto'))
     assert T.read_archive(args)['routes']==old
     if plain:
         rows=json.loads(args['archive'])['overview']['Правила']

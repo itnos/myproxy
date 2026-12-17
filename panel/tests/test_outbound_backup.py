@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 from test_settings import C,N,P,T,fixture,key,public,choice,refused
 
-def scenario(root):
+def scenario(root,ech):
     current,events,clients,files=fixture(root)
     testid='3e53197c-72c4-401c-b6f5-56a329b27f37'
     secret=secrets.token_urlsafe(20)
@@ -29,9 +29,11 @@ Endpoint = 1.0.0.1:5500
     current['dnsOrder']=[6,4,3,5,1]
     auto=dict(mode='auto')
     only=dict(servers=[],delay=60)
-    assert T.routing_info(current)['dns']==auto
+    label='Защита HTTPS при скрытом домене (ECH)'
+    assert T.routing_info(current)['dns']==auto and 'ech' not in T.routing_info(current)
+    assert label not in T.overview(T.serial(current))
     d=dict(enabled=True,default='chain:5,1,6',unknown='chain:1,5@300',confirmed='node:6',
-           dns=dict(servers=[4,5],delay=120),
+           dns=dict(servers=[4,5],delay=120),ech=ech,
            lists=[dict(id='a',name='Сайты',subdomains=True,domains=['example.org'])],
            rules=[dict(list='a',client='',target='chain:6,3,5@120')])
     current['domainRouting']=d
@@ -53,6 +55,9 @@ Endpoint = 1.0.0.1:5500
     plain=T.plain_copy(data)
     assert all(x in plain for x in (private,secret,testid)) and 'outboundBox' not in plain
     overview=json.loads(plain)['overview']
+    assert json.loads(plain)['routes']['domainRouting']['ech'] is ech
+    if ech:assert 'основной шлюз клиента' in overview[label]
+    else:assert overview[label]=='Выключена'
     assert overview['Правила'][0]['Выход']=='VPN-6 → CZ-03 → VPN-5 · резерв через 2 мин'
     assert overview['Если правило не подошло']['Домен виден'].endswith('через 1 мин')
     assert overview['Если правило не подошло']['HTTPS по IP и остальные случаи'].endswith('через 5 мин')
@@ -62,6 +67,7 @@ Endpoint = 1.0.0.1:5500
     locked=T.seal(data,phrase)
     assert not any(x in locked for x in (private,secret,testid))
     assert data==T.unpack(plain)==T.unseal(locked,phrase)
+    assert T.unseal(locked,phrase)['routes']['domainRouting']['ech'] is ech
     def run(op,**kw):
         req=dict(op=op,format='json',archive=plain,rev=N.settings()['rev'])
         return C.run(dict(req,**kw))
@@ -72,7 +78,7 @@ Endpoint = 1.0.0.1:5500
         return run('settings_restore',selection=sel,token=review['token'],confirm=True)
     def reset():return run('settings_reset',confirm='ОЧИСТИТЬ')
     out=run('settings_preview')
-    assert out['routing']['dns']==d['dns']
+    assert out['routing']['dns']==d['dns'] and out['routing']['ech'] is ech
     assert all(x not in json.dumps(out) for x in (private,secret,testid))
     assert all(o['action']=='same' for o in out['servers'])
     by_id={o['key']:o for o in out['servers']}
@@ -80,14 +86,17 @@ Endpoint = 1.0.0.1:5500
     # Missing DNS is automatic. It does not expand into fixed target IDs.
     old=copy.deepcopy(data)
     del old['routes']['domainRouting']['dns']
+    del old['routes']['domainRouting']['ech']
     del old['routes']['dnsOrder']
     legacy_doc=json.loads(T.plain_copy(old))
+    assert legacy_doc['overview'].pop(label).startswith('Включена')
     auto_label=legacy_doc['overview'].pop('Резерв DNS')
     assert 'Автоматически' in auto_label and '1 мин' in auto_label and 'VPN-5' not in auto_label
     del legacy_doc['sha256']
     legacy_doc['sha256']=T.snapshot_hash(legacy_doc)
     plain_old=json.dumps(legacy_doc)
-    assert run('settings_preview',archive=plain_old)['routing']['dns']==auto
+    before=run('settings_preview',archive=plain_old)['routing']
+    assert before['dns']==auto and before['ech'] is True
     assert T.unpack(plain_old)==old
     assert T.unseal(T.seal(old,phrase),phrase)==old
     old_review=run('settings_plan',archive=plain_old,selection=dict(choice(),domains=True))
@@ -95,8 +104,10 @@ Endpoint = 1.0.0.1:5500
     with patch.object(N,'apply'):
         run('settings_restore',archive=plain_old,selection=dict(choice(),domains=True),confirm=True,token=old_review['token'])
         assert N.settings()['domainRouting']==dict(old['routes']['domainRouting'],enabled=False)
+        assert T.routing_info(N.settings())['ech'] is True
         encrypted=dict(archive=locked,phrase=phrase,format='encrypted',selection=dict(choice(),domains=True,resumeRouting=True))
         review=run('settings_plan',**encrypted)
+        assert review['routes'][-2][0]==label and review['routes'][-2][-1]==('Включена' if ech else 'Выключена')
         assert review['routes'][-1]==['Резерв DNS',auto_label,overview['Резерв DNS']]
         run('settings_restore',**encrypted,confirm=True,token=review['token'])
         assert N.settings()['domainRouting']==d
@@ -108,11 +119,18 @@ Endpoint = 1.0.0.1:5500
     with patch.object(N,'apply'):
         run('settings_restore',archive=plain_old,selection=old_sel,token=token,confirm=True)
     assert N.settings()['domainRouting']['dns']==d['dns']
+    assert N.settings()['domainRouting']['ech'] is ech
     assert N.settings()['dnsOrder']==current['dnsOrder']
     for order in (None,'bad',[1,False],[6,6],[221],[-1],['4']):
         bad=copy.deepcopy(data)
         bad['routes']['dnsOrder']=order
         refused(T.route_plan,bad,current,C,local=True)
+    for malformed in [None,0,1,'false','true',[],{}]:
+        bad=copy.deepcopy(data)
+        bad['routes']['domainRouting']['ech']=malformed
+        try:T.route_plan(bad,current,C,local=True)
+        except (N.DomainError,P.PairError):pass
+        else:raise AssertionError('Invalid ECH setting accepted')
     # Slot 4 is only referenced as a DNS backup. A different server in the
     # same slot is not a match even if every ordinary destination is present.
     changed=copy.deepcopy(current)
@@ -205,6 +223,8 @@ Endpoint = 1.0.0.1:5500
     with patch.object(N,'apply'):restore(sel)
     restored=N.settings()
     assert restored['domainRouting']==dict(d,enabled=False)
+    assert T.routing_info(restored)['ech'] is ech
+    if ech:assert T.overview(T.serial(restored))[label].startswith('Включится вместе')
     assert restored['dnsOrder']==current['dnsOrder']
     assert vault.read_bytes()!=original and T.open_outbound(restored['nodes']['5'])==(xray,url)
     assert T.open_outbound(restored['nodes']['6'])==(awg,'')
@@ -221,11 +241,12 @@ Endpoint = 1.0.0.1:5500
     T.live_files=lambda:copy.deepcopy(first[0])
     T.write_files=lambda value:first.__setitem__(0,copy.deepcopy(value))
     P.candidates=lambda st:list(range(1,221))
-    preview=run('preview')
-    assert preview['routing']['dns']==d['dns']
+    move_request=dict(format='encrypted',archive=locked,phrase=phrase) if ech else {}
+    preview=run('preview',**move_request)
+    assert preview['routing']['dns']==d['dns'] and preview['routing']['ech'] is ech
     assert not vault.exists() and all(x not in json.dumps(preview) for x in (private,secret,testid))
     with patch.object(N,'apply'):
-        run('restore',confirm=P.gateway(),clients=[v['id'] for v in preview['profiles']],token=preview['token'])
+        run('restore',confirm=P.gateway(),clients=[v['id'] for v in preview['profiles']],token=preview['token'],**move_request)
     migrated=N.settings()
     assert migrated['domainRouting']==dict(d,enabled=False)
     assert migrated['dnsOrder']==current['dnsOrder']
@@ -253,6 +274,7 @@ Endpoint = 1.0.0.1:5500
     assert summary['routing']['dns']==restored['dns'] and summary['routing']['enabled'] and not restored['enabled']
     assert source['domainRouting']['dns']['servers']==[4,0,5]
     assert moved['dnsOrder']==[6,4,3,5,2]
+    assert summary['routing']['ech'] is restored['ech'] is ech
     for mode in (auto,only):
         source['domainRouting']['dns']=mode
         summary,_,_,_,moved=T.plan(legacy,empty,C)
@@ -260,13 +282,17 @@ Endpoint = 1.0.0.1:5500
         assert moved['dnsOrder']==[6,4,3,5,2]
     del source['dnsOrder']
     del source['domainRouting']['dns']
+    del source['domainRouting']['ech']
     summary,_,_,_,moved=T.plan(legacy,empty,C)
     assert summary['routing']['dns']==auto and N.dns_order(moved)==[2,3,4,5,6]
+    assert summary['routing']['ech'] is True and 'ech' not in moved['domainRouting']
+    print('PASS HTTPS protection, both archive formats, legacy default and migration',ech)
     print('PASS automatic DNS, old defaults, explicit primary only, partial append order, stale slots and remap')
     print('PASS DNS backup order and delay, old archives, missing/conflicting exits, full transfer and slot zero migration')
     print('PASS migration to a new ingress, fresh local key, no network fetch during preview or restore')
 
 if __name__=='__main__':
-    with tempfile.TemporaryDirectory() as d,patch('subprocess.run',side_effect=AssertionError('External command')), \
-            patch.object(N,'domain_binary'),patch('socket.getaddrinfo',side_effect=AssertionError('Network lookup')):
-        scenario(Path(d))
+    for enabled in (False,True):
+        with tempfile.TemporaryDirectory() as d,patch('subprocess.run',side_effect=AssertionError('External command')), \
+                patch.object(N,'domain_binary'),patch('socket.getaddrinfo',side_effect=AssertionError('Network lookup')):
+            scenario(Path(d),enabled)
