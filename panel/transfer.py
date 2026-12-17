@@ -46,6 +46,12 @@ def snapshot_hash(value):
     raw=json.dumps(value,sort_keys=True,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode()
     return hashlib.sha256(raw).hexdigest()
 
+def dns_label(st):
+    dns=st.get('domainRouting',{}).get('dns')
+    if not dns:return 'Только шлюз клиента'
+    sequence=['Шлюз клиента',*(st['nodes'][str(n)]['name'] for n in dns['servers'])]
+    return ' → '.join(sequence)+' · резерв через '+str(dns['delay']//60)+' мин'
+
 def overview(data):
     st=data['routes']
     def label(code):
@@ -74,6 +80,7 @@ def overview(data):
             return route
         return {'client':'Шлюз клиента','block':'Блокировка','direct':'Напрямую','paused':'Приостановлено'}[t]
     result['Маршрутизация по доменам и IP']='Включена' if d['enabled'] else 'Выключена'
+    if 'dns' in d:result['Резерв DNS']=dns_label(st)
     result['Правила']=[{'Список':names[r['list']],
         'Для кого':(clients.get(r['client']) or r['client']) if r['client'] else 'Все клиенты',
         'Выход':exit_name(r['target'])} for r in sorted(d['rules'],key=lambda r:not r['client'])]
@@ -312,6 +319,7 @@ def routing_info(st):
         personal=sum(bool(r['client']) for r in d['rules'])
         result.update(lists=len(d['lists']),personal=personal,shared=len(d['rules'])-personal,
                       enabled=d['enabled'],direct=N.domain_direct(d))
+        if 'dns' in d:result['dns']=copy.deepcopy(d['dns'])
     return result
 
 class RouterMissing(Exception):pass
@@ -559,7 +567,10 @@ def plan(data,st,c):
         except (I.Stop,OSError,RuntimeError,subprocess.TimeoutExpired):pass
     summary=dict(origin=global_ip(data['gateway'],4),target=P.gateway(),port=local,oldport=oldport,canKeep=canKeep,
                  oldDomain=oldname,clients=oldcount,replace=count,servers=[v['name'] for v in fresh['nodes'].values()],default=fresh['default'])
-    summary['routing']=routing_info(data['routes'])
+    summary['routing']=routing_info(fresh)
+    if 'domainRouting' in fresh:
+        # Show the remapped slots, but offer resume only when the archive was enabled.
+        summary['routing']['enabled']=N.domain_enabled(data['routes'])
     summary['sshCount']=len(data.get('ssh',{}))
     summary['xrayCount']=len(data.get('xray',{}))
     return summary,links,current,files,fresh
@@ -668,6 +679,9 @@ def route_plan(data,st,c,*,local):
             for key in ('default','confirmed','unknown'):
                 if key in routes:remap(routes,key)
             for key in routes.get('ipPolicy',{}):remap(routes['ipPolicy'],key)
+            if 'dns' in routes:
+                dns=routes['dns']
+                dns['servers']=[ids[n] for n in dns['servers']]
         fresh['domainRouting']=dict(routes,enabled=False)
     return fresh,links
 
@@ -830,14 +844,19 @@ def merge_selection(selection,st,source,options,links,c):
         # Reusing a slot number for another VPN must never redirect a restored rule.
         for number in N.referenced_nodes(source):
             key=str(number)
+            purpose='резерва DNS' if number in source['domainRouting'].get('dns',{}).get('servers',()) else 'правил'
             check(key in fresh['nodes'] and (key in servers or (key in keep and
                   options[key]['action'] in ('same','activate','access'))),
-                  'Для правил из копии выберите также сервер «'+source['nodes'][key]['name']+'».')
+                  'Для '+purpose+' из копии выберите также сервер «'+source['nodes'][key]['name']+'».')
         fresh['domainRouting']=copy.deepcopy(source['domainRouting'])
         state='включено' if N.domain_enabled(fresh) else 'выключено'
         if N.domain_enabled(fresh) and N.domain_direct(fresh['domainRouting']):state+=', разрешён прямой выход'
         routes.append(['Маршрутизация по доменам и IP','Текущие списки и правила','Списки и правила из копии, '+state])
+        if any('dns' in config.get('domainRouting',{}) for config in (st,fresh)):
+            routes.append(['Резерв DNS',dns_label(st),dns_label(fresh)])
     elif removed:
+        check(not any(str(n) in removed for n in st.get('domainRouting',{}).get('dns',{}).get('servers',())),
+              'Заменяемый сервер используется для резерва DNS. Измените список резерва или восстановите правила вместе с серверами.')
         check(not any(str(n) in removed for n in N.referenced_nodes(st)),
               'Заменяемый сервер используется в правилах. Сначала измените их или восстановите правила вместе с серверами.')
     for key in rules:

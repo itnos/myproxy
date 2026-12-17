@@ -27,6 +27,7 @@ Endpoint = 1.0.0.1:5500
         current['nodes'][str(i)]=node
     current['next']=7
     d=dict(enabled=True,default='chain:5,1,6',unknown='chain:1,5@300',confirmed='node:6',
+           dns=dict(servers=[4,5],delay=120),
            lists=[dict(id='a',name='Сайты',subdomains=True,domains=['example.org'])],
            rules=[dict(list='a',client='',target='chain:6,3,5@120')])
     current['domainRouting']=d
@@ -50,6 +51,7 @@ Endpoint = 1.0.0.1:5500
     assert overview['Если правило не подошло']['Домен виден'].endswith('через 1 мин')
     assert overview['Если правило не подошло']['HTTPS по IP и остальные случаи'].endswith('через 5 мин')
     assert overview['Если правило не подошло']['HTTP по IP']=='VPN-6'
+    assert overview['Резерв DNS']=='Шлюз клиента → IL-04 → VPN-5 · резерв через 2 мин'
     phrase=secrets.token_urlsafe(24)
     locked=T.seal(data,phrase)
     assert not any(x in locked for x in (private,secret,testid))
@@ -64,10 +66,58 @@ Endpoint = 1.0.0.1:5500
         return run('settings_restore',selection=sel,token=review['token'],confirm=True)
     def reset():return run('settings_reset',confirm='ОЧИСТИТЬ')
     out=run('settings_preview')
+    assert out['routing']['dns']==d['dns']
     assert all(x not in json.dumps(out) for x in (private,secret,testid))
     assert all(o['action']=='same' for o in out['servers'])
     by_id={o['key']:o for o in out['servers']}
     assert by_id['5']['imported']=='xray' and by_id['5']['subscription'] and not by_id['6']['subscription']
+    # A pre-DNS archive has no implicit backup. Show that difference before
+    # the operator replaces all lists, and keep existing DNS for other selections.
+    old=copy.deepcopy(data)
+    del old['routes']['domainRouting']['dns']
+    plain_old=T.plain_copy(old)
+    assert 'Резерв DNS' not in json.loads(plain_old)['overview']
+    assert 'dns' not in run('settings_preview',archive=plain_old)['routing']
+    assert T.unseal(T.seal(old,phrase),phrase)==old
+    old_review=run('settings_plan',archive=plain_old,selection=dict(choice(),domains=True))
+    assert ['Резерв DNS',overview['Резерв DNS'],'Только шлюз клиента'] in old_review['routes']
+    with patch.object(N,'apply'):
+        run('settings_restore',archive=plain_old,selection=dict(choice(),domains=True),confirm=True,token=old_review['token'])
+        assert N.settings()['domainRouting']==dict(old['routes']['domainRouting'],enabled=False)
+        encrypted=dict(archive=locked,phrase=phrase,format='encrypted',selection=dict(choice(),domains=True,resumeRouting=True))
+        review=run('settings_plan',**encrypted)
+        assert review['routes'][-1]==['Резерв DNS','Только шлюз клиента',overview['Резерв DNS']]
+        run('settings_restore',**encrypted,confirm=True,token=review['token'])
+        assert N.settings()['domainRouting']==d
+    changed=copy.deepcopy(current)
+    changed['rules'].pop('WORK')
+    N.save(changed)
+    old_sel=choice(rules=['WORK'])
+    token=run('settings_plan',archive=plain_old,selection=old_sel)['token']
+    with patch.object(N,'apply'):
+        run('settings_restore',archive=plain_old,selection=old_sel,token=token,confirm=True)
+    assert N.settings()['domainRouting']['dns']==d['dns']
+    # Slot 4 is only referenced as a DNS backup. A different server in the
+    # same slot is not a match even if every ordinary destination is present.
+    changed=copy.deepcopy(current)
+    changed['nodes']['4']['name']='Other'
+    N.save(changed)
+    assert 'резерва DNS' in refused(plan,dict(choice(),domains=True))
+    assert 'резерва DNS' in refused(plan,choice(['4']))
+    review=plan(dict(choice(['4']),domains=True))
+    assert review['routes'][-1]==['Резерв DNS','Шлюз клиента → Other → VPN-5 · резерв через 2 мин',overview['Резерв DNS']]
+    N.save(current)
+    for servers,seconds in [([4],60),([6,4,1],300)]:
+        saved=copy.deepcopy(data)
+        saved['routes']['domainRouting']['dns']=dict(servers=servers,delay=seconds)
+        checked,_=T.route_plan(T.unpack(T.plain_copy(saved)),current,C,local=True)
+        assert checked['domainRouting']['dns']==dict(servers=servers,delay=seconds)
+    for servers,seconds in [([],60),([4,4],60),([4,7],60),([True],60),(['5'],300),([1],90),([6],False)]:
+        bad=copy.deepcopy(data)
+        bad['routes']['domainRouting']['dns']=dict(servers=servers,delay=seconds)
+        try:T.route_plan(bad,current,C,local=True)
+        except (N.DomainError,P.PairError):pass
+        else:raise AssertionError('Invalid DNS backup accepted')
     for field,value in [('uid','e'*32),('subscription',False),('imported','awg'),
                         ('ip',P.gateway()),('ip','::ffff:127.0.0.1'),('ip','192.168.1.1')]:
         bad=copy.deepcopy(data)
@@ -101,12 +151,14 @@ Endpoint = 1.0.0.1:5500
     with patch.object(N,'apply'):
         restore(dict(choice(['5']),domains=True,resumeRouting=True))
     assert T.open_outbound(N.settings()['nodes']['5'])==(xray,url)
+    assert N.settings()['domainRouting']==d
     reset()
     assert N.settings()['nodes']=={} and not T.journal().exists()
     vault.unlink()
     assert 'сервер' in refused(plan,dict(choice(['1','3','5']),domains=True))
     assert not vault.exists()
-    sel=dict(choice(['1','3','5','6'],['CZ']),domains=True)
+    assert 'резерва DNS' in refused(plan,dict(choice(['1','3','5','6'],['CZ']),domains=True))
+    sel=dict(choice(['1','3','4','5','6'],['CZ']),domains=True)
     with patch.object(N,'apply'):restore(sel)
     restored=N.settings()
     assert restored['domainRouting']==dict(d,enabled=False)
@@ -121,10 +173,12 @@ Endpoint = 1.0.0.1:5500
     fresh=key()
     first=[dict(zip(T.FILES,[f'[Interface]\nAddress = 10.8.1.0/24\nListenPort = 50501\nPrivateKey = {fresh}\n',
                              '[]',fresh,public(fresh),key()]))]
+    blank=copy.deepcopy(first[0])
     T.live_files=lambda:copy.deepcopy(first[0])
     T.write_files=lambda value:first.__setitem__(0,copy.deepcopy(value))
     P.candidates=lambda st:list(range(1,221))
     preview=run('preview')
+    assert preview['routing']['dns']==d['dns']
     assert not vault.exists() and all(x not in json.dumps(preview) for x in (private,secret,testid))
     with patch.object(N,'apply'):
         run('restore',confirm=P.gateway(),clients=[v['id'] for v in preview['profiles']],token=preview['token'])
@@ -139,13 +193,20 @@ Endpoint = 1.0.0.1:5500
     legacy['peers']['0']=dict(legacy['peers'].pop('1'),oldport=51822)
     source['active']['IL']=0
     source['domainRouting'].update(default='chain:5,0,6@300',unknown='node:0')
+    source['domainRouting']['dns']=dict(servers=[4,0,5],delay=300)
     source['domainRouting']['rules'][0]['target']='chain:0,6,5@120'
     P.candidates=lambda st:list(range(2,221))
-    moved,links=T.route_plan(legacy,dict(rev=1),C,local=False)
+    T.live_files=lambda:copy.deepcopy(blank)
+    empty=dict(rev=1,nodes={},active={},rules={},default=None,next=1)
+    summary,links,_,_,moved=T.plan(legacy,empty,C)
     assert moved['active']['IL']==2 and not {'5','6'}&{str(pair[0]) for pair in links}
     restored=moved['domainRouting']
     assert restored['default']=='chain:5,2,6@300' and restored['unknown']=='node:2'
     assert restored['rules'][0]['target']=='chain:2,6,5@120'
+    assert restored['dns']==dict(servers=[4,2,5],delay=300)
+    assert summary['routing']['dns']==restored['dns'] and summary['routing']['enabled'] and not restored['enabled']
+    assert source['domainRouting']['dns']['servers']==[4,0,5]
+    print('PASS DNS backup order and delay, old archives, missing/conflicting exits, full transfer and slot zero migration')
     print('PASS migration to a new ingress, fresh local key, no network fetch during preview or restore')
 
 if __name__=='__main__':

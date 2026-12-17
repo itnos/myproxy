@@ -125,6 +125,7 @@ def attach(n,pid,ns,wan=None):
 def detach(n,ns):
     stop_import(n)
     health.forget(n)
+    dns_health.forget(n)
     if ns: ns_rules(n,ns,True)
     dev=cmd('ip','-j','link','show','dev',a(n),soft=True)
     if dev and json.loads(dev)[0].get('ifalias')=='myproxy-bridge-'+str(n):
@@ -490,7 +491,8 @@ def fixed_targets(st):
     return {t for t in values if target_nodes(t)}
 
 def referenced_nodes(st):
-    return {n for t in fixed_targets(st) for n in target_nodes(t)}
+    reserve=set(st.get('domainRouting',{}).get('dns',{}).get('servers',()))
+    return reserve | {n for t in fixed_targets(st) for n in target_nodes(t)}
 
 def check_targets(st):
     domain_check(all(str(n) in st['nodes'] for n in referenced_nodes(st)),
@@ -502,7 +504,7 @@ def _identity(n,row):
     return R.hashof(json.dumps(data).encode())
 
 def monitored(st):
-    expected=referenced_nodes(st) if domain_enabled(st) else set()
+    expected={n for t in fixed_targets(st) for n in target_nodes(t)} if domain_enabled(st) else set()
     return expected | {int(k) for k,v in st.get('nodes',{}).items() if v.get('imported')}
 
 CHECK_SECONDS=30
@@ -543,23 +545,88 @@ class ExitHealth:
         with self.lock:self.rows.pop(n,None)
 
 health=ExitHealth()
+dns_health=ExitHealth()
 _applied={}
+def dns_nodes(st):
+    d=st.get('domainRouting',{})
+    if not d.get('enabled') or 'dns' not in d:return set()
+    return set(d['dns']['servers']) | set(st['active'].values())
+
+def dns_probe(n):
+    # The socket is pinned before any packet is sent. Never call the host
+    # resolver and never retry over an unbound connection.
+    import socket,struct
+    if type(n) is not int or not 0<=n<=220:return False
+    try:
+        dev,source,flag=xray_binding(n)
+        token=os.urandom(2)
+        question=b'\x07example\x03org\x00\x00\x01\x00\x01'
+        packet=token+struct.pack('!5H',0x0100,1,0,0,0)+question
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:
+            s.settimeout(3)
+            s.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,dev.encode()+b'\0')
+            s.setsockopt(socket.SOL_SOCKET,socket.SO_MARK,flag)
+            s.bind((source,0))
+            s.connect(('1.1.1.1',53))
+            s.send(packet)
+            answer=s.recv(4096)
+        if len(answer)<=len(packet) or answer[:2]!=token:return False
+        flags,qd,an=struct.unpack_from('!3H',answer,2)
+        return (flags&0xfa0f)==0x8000 and qd==1 and an>0 and answer[12:len(packet)].lower()==question
+    except (OSError,ValueError,KeyError,AttributeError,RuntimeError):return False
+
+def dns_key(primary,policy):
+    return ('dns',primary,tuple(policy['servers']),policy['delay'])
+
+def applied_dns(st,primary):
+    if primary is None:return None
+    policy=st['domainRouting']['dns']
+    return _applied.get(dns_key(primary,policy))
+
+def dns_node(st,primary):
+    if type(primary) is not int or not 0<=primary<=220:return None
+    d=st.get('domainRouting',{})
+    if not d.get('enabled') or 'dns' not in d:return primary
+    policy=d['dns']
+    order=(primary,*(n for n in policy['servers'] if n!=primary))
+    if any(type(n) is not int or not 0<=n<=220 or str(n) not in st['nodes'] for n in order):return None
+    live=snapshot(st)['_healthy']['dns']
+    return select_available(live,dns_key(primary,policy),order,policy['delay'])
+
+def select_available(live,key,ids,delay):
+    previous=_applied.get(key,ids[0])
+    # Keep a previously selected path while its failure timer runs. A new
+    # selection always needs a successful probe, even if a different path
+    # is still within its own grace period.
+    return next((n for n in ids if n in live[delay] and (n==previous or n in live['responding'])),None)
+
+def observed(tracker,expected,st):
+    with tracker.lock:
+        live={delay:frozenset(n for n in expected if str(n) in st['nodes'] and
+              tracker.read(n,st['nodes'][str(n)],delay)[0] in ('up','checking')) for delay in DELAYS}
+        live['responding']=frozenset(n for n in expected if str(n) in st['nodes'] and
+            tracker.read(n,st['nodes'][str(n)],300)[0]=='up')
+    return live
+
 def snapshot(st):
     # Both listeners and all rules in this transaction use the same decision.
     if '_healthy' in st:return st
-    expected=monitored(st)
-    with health.lock:
-        live={delay:frozenset(n for n in expected if str(n) in st['nodes'] and
-              health.read(n,st['nodes'][str(n)],delay)[0] in ('up','checking')) for delay in DELAYS}
-        live['responding']=frozenset(n for n in expected if str(n) in st['nodes'] and
-            health.read(n,st['nodes'][str(n)],300)[0]=='up')
+    live=observed(health,monitored(st),st)
+    if domain_enabled(st) and 'dns' in st['domainRouting']:
+        live['dns']=observed(dns_health,dns_nodes(st),st)
     return dict(st,_healthy=live)
 
 def watch_exits():
+    _watch(health,monitored,lambda n,row:external_ip(n,None if row.get('imported') else row['ip']))
+
+def watch_dns():
+    _watch(dns_health,dns_nodes,lambda n,row:dns_probe(n))
+
+def _watch(tracker,select_nodes,probe):
     from concurrent.futures import ThreadPoolExecutor
     def check(item):
         n,row=item
-        try:return external_ip(n,None if row.get('imported') else row['ip'])
+        try:return probe(n,row)
         except Exception:return None
     due={}
     with ThreadPoolExecutor(max_workers=16) as pool:
@@ -567,22 +634,26 @@ def watch_exits():
             try:
                 st=settings()
                 now=time.monotonic()
-                nodes={n:st['nodes'][str(n)] for n in monitored(st) if str(n) in st['nodes']}
+                nodes={n:st['nodes'][str(n)] for n in select_nodes(st) if str(n) in st['nodes']}
                 for n in set(due)-set(nodes):
-                    due.pop(n);health.forget(n)
+                    due.pop(n);tracker.forget(n)
                 batch=[]
                 for n,row in nodes.items():
                     key=_identity(n,row)
                     if n in due and due[n][0]==key and now<due[n][1]:continue
-                    if n and not (Path('/sys/class/net')/a(n)).exists():continue
+                    if tracker is health and n and not (Path('/sys/class/net')/a(n)).exists():continue
+                    # An imported tunnel can still be starting. Do not start
+                    # the recovery timer before it even has an interface.
+                    # Once monitored, disappearance must count as a failure.
+                    if tracker is dns_health and (n not in due or due[n][0]!=key) and not (Path('/sys/class/net')/ifname(n)).exists():continue
                     due[n]=(key,now+CHECK_SECONDS)
                     batch.append((n,row))
                 if batch:
                     results=list(pool.map(check,batch))
-                    with health.lock:
-                        current=settings()['nodes']
+                    current=settings()['nodes']
+                    with tracker.lock:
                         for (n,row),result in zip(batch,results):
-                            if row==current.get(str(n)):health.record(n,row,result)
+                            if row==current.get(str(n)):tracker.record(n,row,result)
             except Exception:pass
             time.sleep(2)
 
@@ -606,11 +677,19 @@ def external_ip(n,want=None):
 
 
 def domain_settings(d):
-    domain_check(isinstance(d,dict) and set(d)-{'ipPolicy','confirmed'}=={'enabled','default','unknown','lists','rules'} and
+    domain_check(isinstance(d,dict) and set(d)-{'ipPolicy','confirmed','dns'}=={'enabled','default','unknown','lists','rules'} and
                  not ('ipPolicy' in d and 'confirmed' in d) and
                  type(d['enabled']) is bool and domain_target(d['default']) and
                  domain_target(d['unknown']) and isinstance(d['lists'],list) and
                  isinstance(d['rules'],list))
+    if 'dns' in d:
+        dns=d['dns']
+        domain_check(isinstance(dns,dict) and set(dns)=={'servers','delay'} and
+                     type(dns['delay']) is int and dns['delay'] in DELAYS and
+                     isinstance(dns['servers'],list) and 1<=len(dns['servers'])<=32 and
+                     all(type(n) is int and 0<=n<=220 for n in dns['servers']) and
+                     len(set(dns['servers']))==len(dns['servers']),
+                     'Для DNS выберите разные резервные серверы и задержку 1, 2 или 5 минут.')
     if 'confirmed' in d:
         domain_check(domain_target(d['confirmed']))
     if 'ipPolicy' in d:
@@ -715,12 +794,7 @@ def route_node(st,target,client):
     elif target_nodes(target):
         ids=target_nodes(target)
         if not all(str(i) in st['nodes'] for i in ids):return None
-        live=snapshot(st)['_healthy']
-        # Wait for the configured interval only on the current route.
-        # Never switch TO a backup whose last check failed.
-        previous=_applied.get(target,ids[0])
-        ready=live[target_delay(target)]
-        n=next((i for i in ids if i in ready and (i==previous or i in live['responding'])),None)
+        n=select_available(snapshot(st)['_healthy'],target,ids,target_delay(target))
     else:n=None
     if n is not None:
         need(type(n) is int and (0<=n<=220 or n==DIRECT and target=='direct'),'Node ID')
@@ -738,7 +812,7 @@ def domain_config(st,peers):
         sources={}
         for addr,client in permitted.items():
             if who and peers[addr][1]!=who:continue
-            n=route_node(st,target,client)
+            n=dns_node(st,client) if target=='dns' else route_node(st,target,client)
             sources.setdefault(n,[]).append(addr+'/32')
         for n,addresses in sources.items():
             action=reject
@@ -748,7 +822,7 @@ def domain_config(st,peers):
             rules.append(dict(match,source_ip_cidr=sorted(addresses),**action))
     # Do not require the user to switch DNS resolvers, or send ordinary DNS
     # out of the direct interface when the unknown-host action is direct.
-    routes('client',network=['tcp','udp'],port=53)
+    routes('dns',network=['tcp','udp'],port=53)
     rules.extend([dict(network='tcp',action='sniff',sniffer=['http','tls'],timeout='750ms'),
                   dict(network='udp',port=443,action='sniff',sniffer=['quic'],timeout='750ms')])
     for rule in domain_order(d):
@@ -862,6 +936,7 @@ table inet mp_direct {{
   iifname "{inlet}" meta nfproto != ipv4 drop
   iifname "{inlet}" ip saddr != {stub(DIRECT)} counter drop
   iifname "{inlet}" ip daddr {{ {PRIVATE_NETS} }} counter drop
+  iifname "{inlet}" meta l4proto {{ tcp, udp }} th dport 53 counter drop
   oifname "{inlet}" iifname != "{wan}" drop
   oifname "{inlet}" ct state != {{ established, related }} drop
  }}
@@ -1310,6 +1385,7 @@ def xray_guard(bindings):
     nets=', '.join(map(str,NON_PUBLIC_V4))
     for dev,addr,flag in bindings.values():
         check='  meta mark '+str(flag)+' '
+        if flag==int(mark(DIRECT)):head.append(check+'meta l4proto { tcp, udp } th dport 53 counter drop')
         head.extend([check+'meta nfproto != ipv4 drop',check+'ip daddr { '+nets+' } drop',
                      check+'fib daddr type local drop',check+'ip saddr != '+addr+' drop',
                      check+'oifname != "'+dev+'" counter drop'])
@@ -1340,6 +1416,7 @@ def xray_config(st,rows,clients=None):
         return sorted(tag for addr in addresses for tag in owners[peers[addr][1]])
     enabled=domain_enabled(st)
     config=st if enabled else dict(st,domainRouting=dict(enabled=True,default='client',unknown='client',lists=[],rules=[]))
+    config=snapshot(config)
     raw,permitted,_=domain_config(config,peers)
     users=[dict(name=k,uuid=rows[k]['uuid']) for k in sorted(allowed)]
     model=json.loads(raw)
@@ -1347,11 +1424,21 @@ def xray_config(st,rows,clients=None):
                             transport=dict(type='ws',path='/xray/v1/connect'))]
     bindings={}
     dns=[];resolve=[]
-    for n in sorted(set(permitted.values())):
-        who=tags(a for a,node in permitted.items() if node==n)
+    destinations={addr:dns_node(config,primary) for addr,primary in permitted.items()}
+    denied=tags(a for a,node in destinations.items() if node is None)
+    if denied:
+        # A VLESS destination may already be a domain before sniffing.
+        # Refuse it before any resolution or generic site rule can run.
+        resolve.append(dict(auth_user=denied,domain_regex=['.+'],action='reject',method='drop'))
+    for n in sorted(set(destinations.values())-{None}):
+        who=tags(a for a,node in destinations.items() if node==n)
         tag='resolver'+str(n)
         dns.append(dict(type='udp',tag=tag,server='1.1.1.1',detour='exit'+str(n)))
         resolve.append(dict(auth_user=who,action='resolve',strategy='ipv4_only',server=tag,disable_cache=True))
+    if 'dns' in config['domainRouting']:
+        # Never let sing-box pick another owner's resolver, the default
+        # interface or the OS resolver when all exits are down.
+        dns.insert(0,dict(type='hosts',tag='dns-closed',path=['/dev/null']))
     model['dns']=dict(servers=dns,strategy='ipv4_only',disable_cache=True)
     model['route']['default_domain_resolver']=dns[0]['tag']
     for out in model['outbounds']:
@@ -1610,7 +1697,7 @@ def apply(st,force=False):
     if not domain_enabled(st):
         data=classifier(assignments(st,peers))
         nft(data,ns,check=True)
-    for n in (set(st['active'].values())|monitored(st))-{0}:
+    for n in (set(st['active'].values())|monitored(st)|dns_nodes(st))-{0}:
         if cmd(*ns,'ip','link','show','dev',b(n),soft=True) is None or force:
             attach(n,pid,ns)
     if domain_enabled(st):
@@ -1624,6 +1711,9 @@ def apply(st,force=False):
         nft(data,ns)
     sync_xray(st,peers)
     chosen={t:route_node(st,t,None) for t in fixed_targets(st)} if domain_enabled(st) else {}
+    if domain_enabled(st) and 'dns' in st['domainRouting']:
+        for primary in set(st['active'].values()):
+            chosen[dns_key(primary,st['domainRouting']['dns'])]=dns_node(st,primary)
     _applied.clear()
     _applied.update(chosen)
     return peers

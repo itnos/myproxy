@@ -31,7 +31,7 @@ def link(ns,ex,dev,peer,src,dst):
         cmd(*prefix,'ip','link','set',name,'up')
         cmd(*prefix,'sysctl','-qw','net.ipv4.conf.'+name+'.rp_filter=2')
 def responder(ns,label):
-    s="""import socket,threading,http.server,sys,ssl
+    s="""import socket,socketserver,threading,http.server,sys,ssl
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -42,6 +42,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(result)
     def log_message(self,*args):pass
+def dns_answer(query):
+    # A test-only resolver for a single A question. Each exit has a distinct answer.
+    marker=socket.inet_aton('8.8.4.'+str(['entry','CZ','IL','DE'].index(sys.argv[1])))
+    return query[:2]+bytes.fromhex('81800001000100000000')+query[12:]+bytes.fromhex('c00c000100010000003c0004')+marker
+class TcpDNS(socketserver.StreamRequestHandler):
+    def handle(self):
+        size=int.from_bytes(self.rfile.read(2),'big')
+        if not 12<=size<=512:return
+        answer=dns_answer(self.rfile.read(size))
+        self.wfile.write(len(answer).to_bytes(2,'big')+answer)
 def udp(host,port):
     s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
     s.bind((host,port))
@@ -49,9 +59,12 @@ def udp(host,port):
         d,a=s.recvfrom(2000)
         if port==443:
             with open(sys.argv[4], 'a') as f:print(sys.argv[1],a[0],file=f)
+        elif port==53 and len(d)>=12:s.sendto(dns_answer(d),a)
         else:s.sendto(sys.argv[1].encode(),a)
 for host in ('8.8.8.8','1.1.1.1'):
     for port in (53,9889,443):threading.Thread(target=udp,args=(host,port),daemon=True).start()
+tcp=socketserver.ThreadingTCPServer(('0.0.0.0',53),TcpDNS)
+threading.Thread(target=tcp.serve_forever,daemon=True).start()
 web=http.server.ThreadingHTTPServer(('0.0.0.0',80),Handler)
 tls=http.server.ThreadingHTTPServer(('0.0.0.0',443),Handler)
 ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -103,6 +116,45 @@ try:print(s.recv(100).decode())
 except TimeoutError:print('blocked')""",address,port)
     print('UDP',address,port,result,flush=True)
     assert result==want
+
+def dns_count():
+    # Count even leaked packets which have no return path to the client.
+    table=json.loads(cmd(*wan,'nft','-j','list','chain','inet','witness','dns'))['nftables']
+    counts=[expr['counter']['packets'] for row in table for expr in row.get('rule',{}).get('expr',[]) if 'counter' in expr]
+    assert len(counts)==2
+    return counts
+
+def dns_checks(expected,*,calibrate=False):
+    # Both actual DNS transports in parallel, with unique transaction IDs.
+    sources=['9.9.9.1'] if calibrate else ['10.8.1.'+str(i) for i in expected]
+    raw=cmd(*([] if calibrate else cs),'python3','-c',"""import concurrent.futures,json,socket,sys,secrets
+def request(job):
+    source,proto=job
+    q=secrets.token_bytes(2)+bytes.fromhex('01000001000000000000')+bytes.fromhex('047465737407696e76616c69640000010001')
+    with socket.socket(socket.AF_INET,proto) as s:
+        s.settimeout(1.2)
+        s.bind((source,0))
+        try:
+            s.connect(('8.8.8.8',53))
+            if proto==socket.SOCK_STREAM:
+                s.sendall(len(q).to_bytes(2,'big')+q)
+                with s.makefile('rb') as stream:
+                    length=stream.read(2)
+                    if not length:return None
+                    answer=stream.read(int.from_bytes(length,'big'))
+            else:
+                s.sendall(q)
+                answer=s.recv(512)
+        except OSError:return None
+    assert answer[:-4]==q[:2]+bytes.fromhex('81800001000100000000')+q[12:]+bytes.fromhex('c00c000100010000003c0004')
+    return {0:'entry',1:'CZ',2:'IL',3:'DE'}[answer[-1]]
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    print(json.dumps(list(pool.map(request,[(ip,proto) for ip in sys.argv[1:] for proto in (socket.SOCK_DGRAM,socket.SOCK_STREAM)]))))
+""",*sources)
+    answers=json.loads(raw)
+    print('DNS UDP/TCP',dict(zip(sources,zip(answers[::2],answers[1::2]))),flush=True)
+    assert answers==[label for label in expected.values() for _ in range(2)],(answers,expected)
+    if not calibrate:assert dns_count()==dns_baseline,'Client DNS reached direct WAN'
 try:
     tmp=tempfile.TemporaryDirectory()
     quic_log=Path(tmp.name)/'quic'
@@ -118,8 +170,10 @@ try:
     link(ns,cs,'awg0','client','10.8.1.254/24','10.8.1.1/24')
     cmd(*cs,'ip','route','add','default','via','10.8.1.254')
     for n in range(2,5):cmd(*cs,'ip','addr','add','10.8.1.'+str(n)+'/32','dev','client')
+    exits={}
     for n,label in enumerate(('CZ','IL','DE'),1):
         ex=child()
+        exits[n]=ex
         link([],ex,N.ifname(n),'egress',N.src(n)+'/30',N.other(n)+'/30')
         cmd('ip','route','add','default','dev',N.ifname(n),'table',49000+n)
         c=dict(wan='ens3',wan6='ens3',v6='2001:db8::1',peer6='2001:db8::2',port=53200+n,peerport=51822,
@@ -184,6 +238,74 @@ try:
     flag(1,True);test(1,'example.com',il)
     assert st['active']=={'CZ':1,'IL':2}
     print('PASS priority IL > DE (standby) > CZ > blocked > DE > IL with live HTTPS probes')
+
+    # DNS-only priorities. There are no explicit node rules which could
+    # otherwise mask missing monitoring of a primary or standby server.
+    cmd(*wan,'nft','add','table','inet','witness')
+    cmd(*wan,'nft','add','chain','inet','witness','dns','{ type filter hook input priority -70; policy accept; }')
+    for proto in ('udp','tcp'):
+        cmd(*wan,'nft','add','rule','inet','witness','dns',proto,'dport',53,'counter')
+    assert dns_count()==[0,0]
+    dns_checks({0:'entry'},calibrate=True)
+    dns_baseline=dns_count()
+    assert min(dns_baseline)>0
+    original_peers=N.read_peers
+    N.read_peers=lambda:{**original_peers(),'10.8.1.2':('IL-Second','2'*24)}
+    design=dict(enabled=True,default='direct',unknown='direct',lists=[],rules=[],dns=dict(servers=[2,3],delay=60))
+    dns_state=dict(st,nodes=planned['nodes'],domainRouting=design)
+    assert N.dns_nodes(dns_state)=={1,2,3} and not N.dns_nodes(st)
+    dns_clock=[0]
+    N.dns_health=N.ExitHealth(lambda:dns_clock[0])
+    dns_samples={}
+    def dns_poll(n,up):
+        response=N.dns_probe(n)
+        assert bool(response)==up,(n,response)
+        dns_samples[n]=response
+        N.dns_health.record(n,dns_state['nodes'][str(n)],response)
+    N.apply(dns_state)
+    dns_checks({1:None,2:None})
+    for n in (1,2,3):dns_poll(n,True)
+    N.apply(dns_state)
+    dns_checks({1:'CZ',2:'IL',3:None,4:None})
+    def dns_link(n,up):
+        if n==1:
+            # A DNS-only outage must be detected even with a healthy HTTPS probe.
+            for proto in ('udp','tcp'):
+                cmd(*exits[1],'iptables','-D' if up else '-I','INPUT','-p',proto,'--dport','53','-j','DROP')
+            assert N.external_ip(n)=='8.8.4.1'
+        else:
+            cmd('ip','link','set',N.ifname(n),'up' if up else 'down')
+            if up:cmd('ip','route','replace','default','dev',N.ifname(n),'table',49000+n)
+        dns_poll(n,up)
+    def dns_after(seconds,expected):
+        assert seconds%N.CHECK_SECONDS==0
+        for _ in range(seconds//N.CHECK_SECONDS):
+            dns_clock[0]+=N.CHECK_SECONDS
+            for slot,result in dns_samples.items():N.dns_health.record(slot,dns_state['nodes'][str(slot)],result)
+        N.apply(dns_state)
+        dns_checks(expected)
+    dns_link(1,False)
+    dns_after(30,{1:None,2:'IL'})
+    dns_after(30,{1:'IL',2:'IL'})
+    # IL is now both the current fallback for CZ and the other client's
+    # primary. Repeating this primary in the list must not reset its timer.
+    dns_link(2,False)
+    dns_after(30,{1:None,2:None})
+    dns_after(30,{1:'DE',2:'DE',3:None,4:None})
+    dns_link(3,False)
+    dns_after(60,{1:None,2:None})
+    test(1,'unlisted.example',entry)
+    udp(9889,'entry')
+    dns_link(2,True)
+    dns_after(30,{1:None,2:None})
+    dns_after(N.RETURN_SECONDS-30,{1:'IL',2:'IL'})
+    dns_link(1,True)
+    dns_after(30,{1:'IL',2:'IL'})
+    dns_after(N.RETURN_SECONDS-30,{1:'CZ',2:'IL'})
+    dns_link(3,True)
+    dns_after(N.RETURN_SECONDS,{1:'CZ',2:'IL'})
+    N.read_peers=original_peers
+    print('PASS DNS UDP/TCP, client primaries, delay, standby, all down, recovery and zero direct packets')
 
     N.apply(st)
     proc=N._domain_proc

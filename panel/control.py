@@ -303,10 +303,13 @@ def public(st):
         if source.is_global and not source.scope_id:out['ingress6']=str(source)
     except (RuntimeError,ValueError,KeyError,IndexError):pass
     watching=N.monitored(st)
+    dns_watching=N.dns_nodes(st)
     for k,v in out['nodes'].items():
         v.pop('outboundBox',None)
         v['usage']=N.exit_usage.describe(int(k),v)
         v['health'],v['exitIp']=N.health.read(int(k),st['nodes'][k]) if int(k) in watching else (None,None)
+        if int(k) in dns_watching:
+            v['dnsHealth']=N.dns_health.read(int(k),st['nodes'][k],st['domainRouting']['dns']['delay'])[0]
         entry=v.pop('sshAccess',None)
         if entry:v['ssh']={f:entry[f] for f in ('host','port','user','fingerprint','kind','locked')}
         v['sshHosts']=[x for x in (v['ip'],v.pop('v6',None)) if x]
@@ -319,6 +322,10 @@ def public(st):
             v['move']=P.command('move',k,cfg['transport'],cfg.get('v6') or cfg['v4'],v['ownerKey'])
     try:
         clients=N.client_rows(st)
+        if dns_watching:
+            for c in clients:
+                primary=None if c.get('paused') else st['active'].get(c.get('code'))
+                c['dnsExit']=N.applied_dns(st,primary)
         pid,ns,paths,port=N.namespace()
         N.guard_legacy(st,paths,port)
         live=cmd(*ns,'nft','list','table','inet','mp_select',soft=True)
@@ -857,6 +864,7 @@ if __name__=='__main__':
         threading.Thread(target=N.watch_usage,daemon=True,name='client-statistics').start()
         threading.Thread(target=monitor,daemon=True).start()
         threading.Thread(target=N.watch_exits,daemon=True,name='exit-health').start()
+        threading.Thread(target=N.watch_dns,daemon=True,name='dns-health').start()
         threading.Thread(target=refresh_subscriptions,daemon=True,name='subscriptions').start()
         threading.Thread(target=WebWatchdog().watch,daemon=True,name='web-watchdog').start()
         try:server.serve_forever()
