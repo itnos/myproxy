@@ -33,10 +33,10 @@
   const orderedTarget=(ids,seconds)=>ids.length<2?(ids.length?'node:'+ids[0]:''):
     'chain:'+ids.join(',')+(seconds==='60'?'':'@'+seconds)
   const waitLabel=t=>t?.startsWith('chain:')?' · резерв через '+(Number(failureWait(t))/60)+' мин':''
-  const healthLabel={up:'Доступен',down:'Недоступен',pending:'Проверяется',checking:'Ждём ответа',recovering:'Связь восстанавливается'}
+  const healthLabel={up:'Доступен',down:'Недоступен',pending:'Проверяется',checking:'Ждём ответа',recovering:'Проверяем стабильность'}
   const healthHelp={
     checking:'Сервер перестал отвечать. Переключение зависит от времени ожидания в правиле.',
-    recovering:'Ответы снова приходят. Для возврата на этот сервер нужны 2 минуты устойчивой связи.'
+    recovering:'После обрыва сервер снова отвечает. Для возврата приоритета нужны 2 минуты устойчивой связи.'
   }
   const namedServer=id=>db.nodes[id]?.name||'Нет сервера'
   const viaServer=t=>serverIds(t).map(id=>namedServer(id)+(db.nodes[id]?.disabled?' (выключен)':'')).join(' → ')
@@ -177,8 +177,14 @@
   }
   const sampleName='Alex'
   // Poll only the visible server list. Never probe tunnels or renew an idle login.
-  let statusRequest=null
-  const serverRows=new Map()
+  let statusRequest=null,pendingTimer=0
+  function followStartup(){
+    clearTimeout(pendingTimer)
+    if(Object.values(db.nodes).some(s=>!s.disabled&&s.health==='pending')){
+      pendingTimer=setTimeout(pollServers,2000)
+    }
+  }
+  const serverRows=new Map(),lastTap=new Map()
   const dashboardOpen=()=>db&&!document.hidden&&!el('admin').hidden&&el('flow').hidden&&!loading
   function stopStatus(){
     statusRequest?.abort()
@@ -193,7 +199,8 @@
     const last=Number(el('server-sync').dataset.at)
     const label=last?'Данные на '+serverStamp(last):'Статусы серверов'
     el('server-sync').classList.toggle('mp-waiting',!at)
-    say('server-sync',label+(at?' · каждые 10 с':' · не удалось обновить, повторю автоматически'))
+    const cadence=Object.values(db.nodes).some(s=>!s.disabled&&s.health==='pending')?' · каждые 2 с':' · каждые 10 с'
+    say('server-sync',label+(at?cadence:' · не удалось обновить, повторю автоматически'))
   }
   async function pollServers(){
     if(!dashboardOpen()||statusRequest||Date.now()-signedIn>=1200000)return
@@ -220,6 +227,7 @@
       if(!data.observedAt||!data.nodes||[...serverRows.keys()].some(key=>!data.nodes[key]))throw Error()
       for(const [key,refresh] of serverRows)refresh(data.nodes[key])
       syncNote(data.observedAt)
+      followStartup()
       preview()
     }catch{
       if(current())syncNote(null)
@@ -323,6 +331,7 @@
     }
     const servers=el('servers');servers.replaceChildren()
     serverRows.clear()
+    followStartup()
     syncNote(db.observedAt||Math.floor(Date.now()/1000))
     const appendUsage=serverMeters(servers)
     if(db.pending){
@@ -340,26 +349,23 @@
       const last=make('span','mp-server-last'),connection=txt('','mp-mini'),checked=txt('','mp-mini')
       info.append(badge,last,addr,make('span','mp-server-proto',transport(s)))
       function drawStatus(){
-        const seen=Number.isFinite(s.age)&&s.age>=0
-        const ready=s.health?s.health==='up':!s.imported&&seen&&s.age<210
-        const status=off?'Выключен':healthLabel[s.health]||
-          (s.imported?'Выход не проверен':!seen?'Нет связи':ready?'Есть связь':'Давно нет связи')
-        const tone=off?'':ready?'mp-ready':healthHelp[s.health]?'mp-waiting':s.health==='pending'?'':'mp-block'
+        const ready=s.health==='up'
+        const status=off?'Выключен':!s.health||s.health==='pending'?'Проверяем выход':healthLabel[s.health]
+        const tone=off?'':ready?'mp-ready':healthHelp[s.health]?'mp-waiting':s.health==='down'?'mp-block':''
         badge.className='mp-server-state '+tone
         badge.textContent=status
-        badge.title=off?'':healthHelp[s.health]||''
+        badge.title=off?'':healthHelp[s.health]||(s.health==='down'?'Сервер включён. MyProxy продолжает проверять выход в интернет.':'')
         const ip=exitIp(s)
         addr.hidden=!ip&&!s.ip
         addr.textContent=ip||('Узел '+s.ip)
         addr.title=ip?(ready?'IP выхода':'Последний известный IP выхода'):'Адрес сервера. IP выхода пока не подтверждён.'
-        const verified=!!(s.health||s.imported)
-        const at=verified?s.lastOk:s.lastHandshake
+        const at=s.lastOk
         last.hidden=off||!at
-        last.textContent=at?((ready||s.health==='recovering'?'':verified?'Был доступен · ':'Последняя связь · ')+serverStamp(at)):''
-        last.title=verified?'Последняя успешная проверка выхода в интернет':'Последний обмен с туннелем'
+        last.textContent=at?((ready||s.health==='recovering'?'':'Был доступен · ')+serverStamp(at)):''
+        last.title='Последняя успешная проверка выхода в интернет'
         connection.textContent=transport(s)+(s.subscription?' · подписка':'')+(s.imported&&!ip?' · IP выхода не проверен':'')
         checked.textContent=s.lastOk?'Последняя успешная проверка IP · '+serverStamp(s.lastOk):
-          verified?'Время успешной проверки пока неизвестно.':'Время связи показывает последний обмен с туннелем.'
+          'Выход в интернет пока не подтверждён.'
       }
       drawStatus()
       const feedback=txt('','mp-mini')
@@ -376,16 +382,44 @@
           }
         },message)
       }
-      const power=bt('',()=>perform(off?'Проверяю выход…':'Переключаю маршруты…',async()=>{
-        await api({op:'server_switch',id:n,enabled:off})
-        await load('',true)
+      const power=bt('',event=>{
+        // Защита от второго касания даже при очень быстром ответе панели.
+        const now=performance.now()
+        if(event.detail&&now-lastTap.get(key)<300)return
+        if(event.detail)lastTap.set(key,now)
+        return task(saveSwitch,'Сохраняю выбор…')
+      },'mp-toggle')
+      async function saveSwitch(){
+        // Reflect the click immediately. Only the save needs an acknowledgement.
+        power.setAttribute('aria-checked',String(off))
+        power.setAttribute('aria-busy','true')
+        badge.className='mp-server-state'
+        badge.textContent=off?'Включаем…':'Выключаем…'
+        last.hidden=true
+        feedback.hidden=true
+        let result
+        try{
+          result=await api({op:'server_switch',id:n,enabled:off})
+        }catch(error){
+          power.setAttribute('aria-checked',String(!off))
+          power.removeAttribute('aria-busy')
+          drawStatus()
+          feedback.classList.add('mp-block')
+          feedback.textContent=error.message||'Не удалось подтвердить сохранение. Проверю состояние сервера.'
+          feedback.hidden=false
+          setTimeout(pollServers,0)
+          return
+        }
+        db.rev=result.rev
+        Object.assign(s,{disabled:!off,health:off?'pending':null,exitIp:null,age:null,dnsHealth:null,lastHandshake:null})
+        render('',true)
         el('servers').querySelector('[data-server="'+key+'"] .mp-toggle')?.focus({preventScroll:true})
-      }),'mp-toggle')
+      }
       power.append(make('span','mp-knob'))
       power.setAttribute('role','switch')
       power.setAttribute('aria-checked',String(!off))
       power.setAttribute('aria-label',s.name)
-      power.title=off?'Включить '+s.name+' после проверки выхода':'Выключить '+s.name+' и сразу перейти к следующему доступному серверу в каждом правиле'
+      power.title=off?'Включить '+s.name+' и проверить выход в интернет':'Выключить '+s.name+' и сразу перейти к следующему доступному серверу в каждом правиле'
       const drawer=make('div','mp-server-drawer')
       drawer.id='mpl-server-actions-'+key
       drawer.hidden=true
@@ -406,7 +440,13 @@
       buttons.append(power,menu)
       line.append(row(title,buttons),info)
       const meta=make('div','mp-server-meta')
-      meta.append(connection,checked)
+      const handshake=txt('','mp-mini')
+      const showHandshake=()=>{
+        handshake.hidden=!s.lastHandshake||s.imported||off
+        if(!handshake.hidden)handshake.textContent='Обмен ключами · '+serverStamp(s.lastHandshake)
+      }
+      showHandshake()
+      meta.append(connection,checked,handshake)
       if(s.externalPort)meta.append(txt('UDP на входе '+(53200+n)+' · на выходе '+s.externalPort,'mp-mini'))
       const links=assigned?tags(s.code).concat(db.default===s.code?['без префикса']:[]):[]
       const routes=db.domainRouting
@@ -420,6 +460,7 @@
       const redrawUsage=appendUsage(line,s)
       serverRows.set(key,data=>{
         Object.assign(s,data)
+        showHandshake()
         drawStatus()
         redrawUsage()
       })
@@ -1479,7 +1520,7 @@
         const help=make('details','mp-failover-help')
         help.append(make('summary','','Как работает резерв?'),
           txt('MyProxy проверяет связь примерно каждые 30 секунд. Если сервер не отвечает всё выбранное время, новые соединения пойдут через следующий доступный сервер в списке.'),
-          txt('MyProxy вернётся на более приоритетный сервер после 2 минут устойчивой связи.'))
+          txt('После запуска или ручного включения достаточно первой успешной проверки. После подтверждённого обрыва MyProxy вернётся на более приоритетный сервер через 2 минуты устойчивой связи.'))
         timing.append(help)
       }
       function update(focus){
@@ -1613,7 +1654,7 @@
           ' Вручную вы выбираете резервные серверы и их порядок. Можно добавить и сторонний VPN. Если оставить список пустым, будет работать только основной сервер.')
         behavior.hidden=!auto&&!spare
         behavior.textContent='Примерно каждые 30 секунд MyProxy проверяет, отвечает ли DNS на 1.1.1.1 через каждый выбранный сервер.'+
-          ' От первой неудачной проверки ждём '+delay+' мин. Если ответа по-прежнему нет, переключаемся на доступный резерв. В это время возможен перерыв. Возвращаемся на прежний сервер после 2 минут устойчивой связи.'
+          ' При запуске достаточно первого ответа DNS. Если работавшее соединение перестало отвечать, ждём '+delay+' мин. Если ответа по-прежнему нет, переключаемся на доступный резерв. В это время возможен перерыв. Возвращаемся на прежний сервер после 2 минут устойчивой связи.'
       }
     }
     function exitPicker(selected,changed){

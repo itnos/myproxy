@@ -197,59 +197,79 @@ def probe(n,st):
         except Exception:
             raise Reject('Не удалось подготовить туннель. Проверьте сервер и подключение Amnezia.'+suffix) from None
     try:
-        if row.get('imported') or n in N.monitored(st):
-            value=N.external_ip(n,None if row.get('imported') else row['ip'])
-            N.health.record(n,row,value)
-            return value
-        N.tunnel_probe(n,row['ip'])
-        N.health.history(n,row,verified=True)
+        value=N.external_ip(n,None if row.get('imported') else row['ip'])
+        N.health.record(n,row,value)
+        N.recheck.set()
+        return value
     except Exception:
         raise Reject(probe_issue(n,row)+suffix) from None
-    return row['ip']
 
+
+def managed_unit(n):
+    return f'mp-tunnel@{n}.service' if n else 'awg-link.service'
+
+# The saved switch is the desired state. A fresh controller also retries
+# a managed start interrupted between saving that state and starting the unit.
+_start_due={}
+def start_missing(st):
+    now=time.monotonic()
+    for k,row in st['nodes'].items():
+        n=int(k)
+        if row.get('imported') or N.exit_off(st,n):continue
+        if not n:
+            try:
+                if not (row.get('builtIn') and LEG.is_file() and (LEG.parent/'.owner').read_text()==R.OWNER):continue
+            except (OSError,UnicodeError):continue
+        if (Path('/sys/class/net')/N.ifname(n)).exists():
+            _start_due.pop(n,None)
+            continue
+        if now<_start_due.get(n,0):continue
+        _start_due[n]=now+N.CHECK_SECONDS
+        try:cmd('systemctl','enable','--now','--no-block',managed_unit(n),timeout=10)
+        except (OSError,RuntimeError,sp.TimeoutExpired):
+            N.health.record(n,row,None)
 
 def switch_server(st,n,enabled):
-    """Change only the availability of this exit. Never rewrite routing references."""
+    """The administrator controls the switch. Tests only control eligibility."""
     require(type(enabled) is bool,'Укажите, включить сервер или выключить.')
     require(enabled==N.exit_off(st,n),'Состояние сервера уже изменилось. Обновите данные.')
     row=dict(st['nodes'][str(n)])
     if enabled:row.pop('disabled',None)
     else:row['disabled']=True
     new=dict(st,nodes={**st['nodes'],str(n):row},rev=st['rev']+1)
-    managed=not row.get('imported')
     if not n:
         require(row.get('builtIn') and LEG.is_file() and (LEG.parent/'.owner').read_text()==R.OWNER,
                 'Не удалось проверить исходный туннель.')
-    def service(start):
-        # Never stop the independent guard or remove routes, keys or local files.
-        unit=f'mp-tunnel@{n}.service' if n else 'awg-link.service'
-        cmd('systemctl','enable' if start else 'disable','--now',unit,timeout=55)
-    touched=False
-    try:
-        if enabled:
-            if managed:
-                touched=True
-                service(True)
-            probe(n,new)
-            if n in N.dns_nodes(new):
-                N.dns_health.record(n,row,N.dns_probe(n))
-        N.apply(new)
-        if not enabled and managed:
-            touched=True
-            service(False)
-        N.save(new)
-    except Exception as exc:
+    if enabled:
+        # Do not wait for systemd, HTTPS or DNS here. The monitor starts the
+        # tunnel, and the watchers independently admit successful exits.
+        with N.health.lock,N.dns_health.lock:
+            N.save(new)
+            N.health.forget(n)
+            N.dns_health.forget(n)
+        _start_due.pop(n,None)
+        N.recheck.set()
+    else:
+        # Withdraw every assignment before stopping a managed tunnel.
+        touched=False
         try:
-            if touched:service(not enabled)
-            N.apply(st,force=True)
-        except Exception:
-            raise Reject('Не удалось вернуть прежнее состояние. Проверьте туннель и маршруты.') from None
-        if isinstance(exc,(Reject,N.DomainError)):raise
-        raise Reject('Не удалось переключить сервер. Прежние настройки сохранены.') from None
-    if not enabled:
+            N.apply(new)
+            if not row.get('imported'):
+                touched=True
+                cmd('systemctl','disable','--now',managed_unit(n),timeout=55)
+            N.save(new)
+        except Exception as exc:
+            try:
+                if touched:cmd('systemctl','enable','--now',managed_unit(n),timeout=55)
+                N.apply(st,force=True)
+            except Exception:
+                raise Reject('Не удалось вернуть прежнее состояние. Проверьте туннель и маршруты.') from None
+            if isinstance(exc,(Reject,N.DomainError)):raise
+            raise Reject('Не удалось выключить сервер. Прежние настройки сохранены.') from None
         N.health.forget(n)
         N.dns_health.forget(n)
-    return dict(ok=True,enabled=enabled)
+        _start_due.pop(n,None)
+    return dict(ok=True,enabled=enabled,rev=new['rev'])
 
 
 def xray_public(st):
@@ -366,14 +386,14 @@ def client_policy(d,links):
 
 def server_status(st,only=None):
     """Read the existing measurements. Polling must never start an exit test."""
-    watching=N.monitored(st)
+    watching=N.checked_exits(st)
     dns_watching=N.dns_nodes(st)
     nodes={}
     for k,row in st['nodes'].items():
         n=int(k)
         if only is not None and only!=n:continue
         age=handshake=None
-        if n not in watching and not row.get('imported') and not row.get('disabled'):
+        if not row.get('imported') and not row.get('disabled'):
             try:age=N.status(n)
             except (OSError,ValueError,IndexError,sp.TimeoutExpired):pass
             if age is not None:handshake=int(time.time())-max(0,age)
@@ -918,10 +938,12 @@ class WebWatchdog:
 def monitor():
     stamp=None; ticks=0; renewal=0
     while True:
+        N.recheck.clear()
         try:
             with lock:
                 st=N.settings()
                 if T.journal().exists():T.recover(st)
+                start_missing(st)
                 if st.get('endpoint',{}).get('useSite') and time.monotonic()>=renewal and not busy.locked():
                     renewal=time.monotonic()+ (3600 if (ROOT/'.site-error').exists() else 43200)
                     threading.Thread(target=I.renew_site,args=(sys.modules[__name__],),daemon=True).start()
@@ -948,7 +970,7 @@ def monitor():
             with lock:N.stop_xray()
             if stamp is not None or ticks==0: print('Waiting for Amnezia ingress or route guard',flush=True)
             ticks=1; stamp=None
-        time.sleep(5)
+        N.recheck.wait(5)
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         self.connection.settimeout(450)

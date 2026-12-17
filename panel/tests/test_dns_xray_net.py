@@ -175,7 +175,11 @@ def test(base):
         assert request(1,'8.8.4.2')=='1/2'
         stop(server)
         print('PASS VLESS, HTTP/DNS exits',expected,flush=True)
+    record([])
+    stage([None,None])
+    clock[0]=6
     record([1,2]);stage(['1/1','2/2'])
+    print('PASS первый ответ DNS после запуска сразу разрешает трафик Xray',flush=True)
     # Both credentials stay bound to their own clients. A suspended client
     # gateway has no influence on an explicitly ordered site rule.
     for n in (1,2):N.health.record(n,st['nodes'][str(n)],True)

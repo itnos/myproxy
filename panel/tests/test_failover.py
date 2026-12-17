@@ -84,6 +84,118 @@ def priority():
     expect(None,None,None)
     print('PASS 60/120/300s delays, short failure, 120s stable return, stale probes, same AWG/Xray owner, no fallback')
 
+def startup(root):
+    # A successful test from a previous process is only history. A failed
+    # startup probe cannot cause a recovery delay for the first real reply.
+    config=copy.deepcopy(st)
+    row=config['nodes']['2']
+    row.update(imported='awg',uid='first')
+    now=[0]
+    tracker=N.ExitHealth(lambda:now[0])
+    with patch.object(N,'ROOT',root),patch.object(N,'settings',return_value=config),\
+            patch.object(N,'health',tracker),patch.object(N,'_applied',{}):
+        old=N.ExitHealth()
+        old.record(2,row,row['ip'])
+        old.flush_history()
+        tracker.load_history()
+        assert tracker.history(2,row)['lastOk'] and not tracker.rows
+        def sample(t,ok):
+            now[0]=t
+            tracker.record(2,row,row['ip'] if ok else None)
+            other=config['nodes']['3']
+            tracker.record(3,other,other['ip'])
+        def expect(status,want):
+            assert tracker.read(2,row)[0]==status,(now[0],tracker.read(2,row))
+            snap=N.snapshot(config)
+            for target,dest in zip(('chain:2,3,1','chain:2,3,1@120','chain:2,3,1@300'),want):
+                assert N.route_node(snap,target,1)==dest,(now[0],target)
+                N._applied[target]=dest
+            assert N.route_node(snap,'node:2',1)==(2 if want[0]==2 else None)
+        expect('pending',[None]*3)
+        sample(0,False)
+        expect('pending',[3]*3)
+        sample(6,True)
+        expect('up',[2]*3)
+        # A real failure of a working route still observes the per-rule
+        # thresholds. A surviving rule must not wait for the other two.
+        sample(30,False)
+        expect('checking',[2]*3)
+        sample(90,False)
+        expect('down',[3,2,2])
+        sample(120,True)
+        expect('recovering',[3,2,2])
+        sample(180,True)
+        sample(239,True)
+        expect('recovering',[3,2,2])
+        sample(240,True)
+        expect('up',[2]*3)
+        # New profile on the same slot, multiple failed checks at startup.
+        row.update(imported='xray',uid='second')
+        sample(250,False)
+        expect('pending',[3]*3)
+        sample(281,False)
+        expect('down',[3]*3)
+        sample(300,True)
+        expect('up',[2]*3)
+        tracker.forget(2)
+        sample(305,False)
+        sample(310,True)
+        expect('up',[2]*3)
+    print('PASS первый ответ после запуска, сохранённая история, резерв, замена, повторное включение и реальный обрыв')
+
+def background():
+    row=dict(ip='8.8.4.1')
+    state=dict(nodes={'0':row})
+    class Done(Exception):pass
+    def run(tracker,probe,tick):
+        with patch.object(N,'health',tracker),patch.object(N,'settings',return_value=state),\
+             patch.object(N.time,'sleep',side_effect=tick),patch.object(N.time,'monotonic',tracker.clock):
+            try:N._watch(tracker,N.checked_exits,probe)
+            except Done:pass
+    now=[0]
+    tracker=N.ExitHealth(lambda:now[0])
+    attempts=[]
+    def probe(n,server):
+        attempts.append(now[0])
+        return server['ip'] if len(attempts)>1 else None
+    def tick(seconds):
+        now[0]+=seconds
+        if now[0]>6:raise Done
+    run(tracker,probe,tick)
+    assert attempts==[0,6] and tracker.read(0,row)==('up',row['ip'])
+    def once(seconds):raise Done
+    # Ответ прошлой попытки приходит после выключения и повторного включения.
+    tracker.forget(0)
+    def late_success(n,server):
+        tracker.forget(n)
+        return server['ip']
+    run(tracker,late_success,once)
+    assert tracker.read(0,row)==('pending',None)
+    # Ручная проверка уже успела подтвердить выход.
+    def late_failure(n,server):
+        tracker.record(n,server,server['ip'])
+        return None
+    run(tracker,late_failure,once)
+    assert tracker.read(0,row)==('up',row['ip'])
+    # Успешный ответ не ждёт завершения проверки медленного соседа.
+    fast=N.threading.Event()
+    state['nodes']['1']=dict(ip='8.8.4.2')
+    tracker.forget(0)
+    results=[]
+    def delayed(n,server):
+        if n==0:return server['ip']
+        results.append(fast.wait(3))
+        return None
+    def notified():
+        if tracker.read(0,row)[0]=='up' and tracker.read(1,state['nodes']['1'])[0]=='pending':
+            fast.set()
+    with patch.object(Path,'exists',return_value=True),patch.object(N.recheck,'set',side_effect=notified):
+        run(tracker,delayed,once)
+    assert results==[True]
+    assert tracker.read(0,row)==('up',row['ip'])
+    print('PASS повтор через 6 секунд, защита от запоздалых проверок и независимость быстрых выходов')
+
+
 def counters():
     node=st['nodes']['1']
     meter=N.ExitUsage()
@@ -116,7 +228,8 @@ def server_status(root):
         tracker.record(1,node,node['ip'])
         previous=copy.deepcopy(tracker.rows)
         reply=read()
-        link.assert_called_once_with(4)
+        assert [c.args[0] for c in link.call_args_list]==[3,4]
+        assert reply['nodes']['4']['health']=='pending'
         assert reply['rev']==5 and reply['observedAt']==now
         assert set(reply)=={'nodes','observedAt','rev'} and 'private-' not in json.dumps(reply)
         first=reply['nodes']['1']
@@ -174,7 +287,7 @@ def switches(root):
     log=[]
     def service(*args,**kw):
         assert args[0]=='systemctl' and args[2]=='--now'
-        log.append((args[1],args[3]))
+        log.append((args[1],args[-1]))
     def apply(config,**kwargs):
         snap=N.snapshot(config)
         log.append((N.route_node(snap,'chain:1,2,3@300',1),N.dns_node(snap,1)))
@@ -182,7 +295,7 @@ def switches(root):
         saved=N.settings()
         result=C.run(dict(op='server_switch',id=n,rev=saved['rev'],enabled=enabled))
         after=N.settings()
-        assert result['enabled']==enabled and after['rev']==saved['rev']+1
+        assert result['enabled']==enabled and result['rev']==after['rev']==saved['rev']+1
         assert N.exit_off(after,n)==(not enabled)
         assert all(after[k]==state[k] for k in ('rules','active','default','domainRouting'))
         return after
@@ -220,15 +333,45 @@ def switches(root):
         config,bindings=N.xray_config(dict(all_off,domainRouting=dict(d,enabled=False)),
             {'a':dict(client=one,uuid=str(uuid.uuid4()),paused=False)},client)
         assert bindings=={} and json.loads(config)['dns']['servers'][0]['tag']=='dns-closed'
-        with patch.object(N,'external_ip',side_effect=N.DomainError('test')),patch.object(C,'probe_issue',return_value='test'):
-            reject(switch,1,True)
-        assert N.settings()==all_off and log[-2]==('disable','mp-tunnel@1.service')
-        switch(3,True)
+        # A transport failure must never reject, revert, or delay a switch.
+        def admit(n):
+            cfg=N.settings()
+            row=cfg['nodes'][str(n)]
+            N.health.record(n,row,row['ip'])
+            N.dns_health.record(n,row,True)
+            apply(cfg)
+        old_log=list(log)
+        with patch.object(N,'external_ip',side_effect=AssertionError) as probe,patch.object(N,'dns_probe') as dns:
+            N.recheck.clear()
+            pending=switch(3,True)
+            assert N.recheck.is_set()
+            assert log==old_log and not probe.called and not dns.called and not start.called
+            check(pending,'block')
+        with patch.object(N,'start_import',side_effect=RuntimeError):
+            N.sync_imports(pending)
+        assert not N.exit_off(N.settings(),3)
+        check(pending,'block')
+        N.sync_imports(pending)
         start.assert_called_once()
+        admit(3)
         assert log[-1]==(3,3)
-        switch(1,True)
-        assert log[-2:]==[('enable','mp-tunnel@1.service'),(1,1)]
+        N.recheck.clear()
+        pending=switch(1,True)
+        assert N.recheck.is_set() and log[-1]==(3,3)
+        with patch.object(C,'cmd',side_effect=RuntimeError) as broken,patch.object(Path,'exists',return_value=False):
+            C.start_missing(pending)
+            C.start_missing(pending)
+            assert broken.call_count==1
+        assert not N.exit_off(N.settings(),1)
+        apply(N.settings())
+        assert log[-1]==(3,3)
+        C._start_due.clear()
+        with patch.object(Path,'exists',return_value=False):C.start_missing(pending)
+        assert log[-1]==('enable','mp-tunnel@1.service')
+        admit(1)
+        assert log[-1]==(1,1)
         switch(2,True)
+        admit(2)
         assert dict(N.settings(),rev=state['rev'])==state
         before=N.settings()
         with patch.object(N,'save',side_effect=OSError):
@@ -242,8 +385,10 @@ def switches(root):
             N.save(other)
             switch(0,False)
             assert log[-1]==('disable','awg-link.service')
-            with patch.object(N,'tunnel_probe'):switch(0,True)
-            assert log[-2]==('enable','awg-link.service')
+            cfg=switch(0,True)
+            with patch.object(Path,'exists',return_value=False):C.start_missing(cfg)
+            assert ('enable','awg-link.service') in log
+        print('PASS включение сохраняется без ожидания сети, ошибка запуска, повтор и возврат после первой проверки')
     print('PASS independent switches, no delay or direct fallback, Amnezia, Xray, DNS, rollback, stale requests, original exit')
 
 
@@ -296,7 +441,8 @@ def import_api(tmp):
 def request_id(request):request('refresh',id=1)
 def request_token(request,info,items):request('add',token=info['token'],items=items)
 if __name__=='__main__':
-    priority();counters()
+    priority();counters();background()
+    with tempfile.TemporaryDirectory() as tmp:startup(Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:server_status(Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:switches(Path(tmp))
     with tempfile.TemporaryDirectory() as directory:import_api(directory)

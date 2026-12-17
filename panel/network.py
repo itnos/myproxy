@@ -517,7 +517,14 @@ def monitored(st):
     expected.update(int(k) for k,v in st.get('nodes',{}).items() if v.get('imported'))
     return {n for n in expected if not exit_off(st,n)}
 
+# The dashboard probes all enabled exits. Only explicit routing targets
+# participate in the rule health snapshot. Probing never assigns traffic.
+def checked_exits(st):
+    return {int(k) for k in st['nodes'] if not exit_off(st,k)}
+
+recheck=threading.Event()
 CHECK_SECONDS=30
+START_RETRY=5
 RETURN_SECONDS=120
 DELAYS=(60,120,300)
 def target_delay(t):
@@ -528,6 +535,7 @@ class ExitHealth:
     def __init__(self,clock=time.monotonic):
         self.rows={}
         self.times={}
+        self.generation=collections.Counter()
         self.clock=clock
         self.lock=threading.RLock()
     def record(self,n,row,external):
@@ -536,29 +544,31 @@ class ExitHealth:
         with self.lock:
             old=self.rows.get(n)
             if not old or old['key']!=key or now-old['at']>95:old=None
-            # A first successful measurement can be used immediately. After
-            # confirmed loss a single lucky reply cannot steal priority back.
+            # No recovery delay until this instance has actually worked.
+            # Historical timestamps are for display only.
+            confirmed=bool(old and old['confirmed'])
             good=bool(external)
             if good and isinstance(external,str):self.times.setdefault(key,{})['lastOk']=int(time.time())
             since=old['since'] if old and good==old['good'] else now
             stable=now-since
             eligible=set(old['eligible'] if old else ())
-            if good and (not old or stable>=RETURN_SECONDS):eligible.update(DELAYS)
+            if good and (not confirmed or stable>=RETURN_SECONDS):eligible.update(DELAYS)
             if not good:eligible={t for t in eligible if stable<t}
-            self.rows[n]=dict(key=key,at=now,good=good,since=since,eligible=frozenset(eligible),
+            self.rows[n]=dict(key=key,at=now,good=good,confirmed=confirmed or good,since=since,eligible=frozenset(eligible),
                               ip=external or (old and old['ip']))
     def read(self,n,row,delay=60):
         with self.lock:res=self.rows.get(n)
         if not res or res['key']!=_identity(n,row):return 'pending',None
-        if self.clock()-res['at']>95:return 'down',None
+        now=self.clock()
+        if now-res['at']>95:return 'down',None
+        if not res['confirmed'] and now-res['since']<CHECK_SECONDS:return 'pending',None
         if res['good']:return ('up' if delay in res['eligible'] else 'recovering'),res['ip']
         return ('checking' if delay in res['eligible'] else 'down'),res['ip']
     # Display history only. Restoring it must never make an exit eligible.
-    def history(self,n,row,*,verified=False,handshake=None):
+    def history(self,n,row,*,handshake=None):
         key=_identity(n,row)
         with self.lock:
             seen=self.times.get(key,{})
-            if verified:seen['lastOk']=int(time.time())
             if handshake:seen['lastHandshake']=handshake
             if seen:self.times[key]=seen
             return dict(lastOk=seen.get('lastOk'),lastHandshake=seen.get('lastHandshake'))
@@ -582,7 +592,9 @@ class ExitHealth:
             put(ROOT/'exit-history.json',data)
         except (OSError,ValueError,KeyError):pass
     def forget(self,n):
-        with self.lock:self.rows.pop(n,None)
+        with self.lock:
+            self.rows.pop(n,None)
+            self.generation[n]+=1
 
 health=ExitHealth()
 dns_health=ExitHealth()
@@ -688,16 +700,18 @@ def snapshot(st):
     return dict(st,_healthy=live)
 
 def watch_exits():
-    _watch(health,monitored,lambda n,row:external_ip(n,None if row.get('imported') else row['ip']))
+    _watch(health,checked_exits,lambda n,row:external_ip(n,None if row.get('imported') else row['ip']))
 
 def watch_dns():
     _watch(dns_health,dns_nodes,lambda n,row:dns_probe(n))
 
 def _watch(tracker,select_nodes,probe):
-    from concurrent.futures import ThreadPoolExecutor
-    def check(item):
-        n,row=item
-        try:return probe(n,row)
+    from concurrent.futures import ThreadPoolExecutor,as_completed
+    def check(n,row):
+        try:
+            if tracker is health and n and not (Path('/sys/class/net')/a(n)).exists():return None
+            if (tracker is dns_health or row.get('imported')) and not (Path('/sys/class/net')/ifname(n)).exists():return None
+            return probe(n,row)
         except Exception:return None
     due={}
     with ThreadPoolExecutor(max_workers=16) as pool:
@@ -707,26 +721,38 @@ def _watch(tracker,select_nodes,probe):
                 now=time.monotonic()
                 nodes={n:st['nodes'][str(n)] for n in select_nodes(st) if str(n) in st['nodes']}
                 for n in set(due)-set(nodes):
-                    due.pop(n);tracker.forget(n)
-                batch=[]
+                    prior=due.pop(n)
+                    with tracker.lock:
+                        if tracker.generation[n]==prior[2]:tracker.forget(n)
+                batch={}
                 for n,row in nodes.items():
                     key=_identity(n,row)
-                    if n in due and due[n][0]==key and now<due[n][1]:continue
-                    if tracker is health and n and not (Path('/sys/class/net')/a(n)).exists():continue
-                    # An imported tunnel can still be starting. Do not start
-                    # the recovery timer before it even has an interface.
-                    # Once monitored, disappearance must count as a failure.
-                    if tracker is dns_health and (n not in due or due[n][0]!=key) and not (Path('/sys/class/net')/ifname(n)).exists():continue
-                    due[n]=(key,now+CHECK_SECONDS)
-                    batch.append((n,row))
-                if batch:
-                    results=list(pool.map(check,batch))
-                    current=settings()['nodes']
                     with tracker.lock:
-                        for (n,row),result in zip(batch,results):
-                            if row==current.get(str(n)):tracker.record(n,row,result)
+                        generation=tracker.generation[n]
+                        previous=tracker.rows.get(n)
+                    fresh=n not in due or due[n][0]!=key or due[n][2]!=generation
+                    if not fresh and now<due[n][1]:continue
+                    due[n]=(key,now+CHECK_SECONDS,generation)
+                    batch[pool.submit(check,n,row)]=(n,row,previous)
+                # Один медленный выход не задерживает готовые ответы других серверов.
+                for future in as_completed(batch):
+                    n,row,previous=batch[future]
+                    result=future.result()
+                    key,next_at,generation=due[n]
+                    if row!=settings()['nodes'].get(str(n)):continue
+                    with tracker.lock:
+                        # За время проверки сервер могли выключить и включить
+                        # снова или уже получить более свежий ответ вручную.
+                        if generation!=tracker.generation[n] or tracker.rows.get(n) is not previous:continue
+                        tracker.record(n,row,result)
+                        current=tracker.rows[n]
+                        if not result and tracker.read(n,row)[0]=='pending':
+                            due[n]=(key,min(next_at,time.monotonic()+START_RETRY),generation)
+                        if not previous or previous['good']!=current['good'] or previous['eligible']!=current['eligible']:
+                            recheck.set()
             except Exception:pass
             time.sleep(2)
+
 
 
 def external_ip(n,want=None):
@@ -2026,10 +2052,15 @@ def apply(st,force=False):
     if not domain_enabled(st):
         data=classifier(assignments(st,peers))
         nft(data,ns,check=True)
-    for n in (set(st['active'].values())|monitored(st)|dns_nodes(st))-{0}:
-        if exit_off(st,n):continue
-        if cmd(*ns,'ip','link','show','dev',b(n),soft=True) is None or force:
-            attach(n,pid,ns)
+    required=set(st['active'].values())|monitored(st)|dns_nodes(st)
+    for n in checked_exits(st)-{0}:
+        try:
+            if force or cmd(*ns,'ip','link','show','dev',b(n),soft=True) is None:
+                attach(n,pid,ns)
+        except Exception:
+            if n in required:raise
+            # Сбой проверки неназначенного сервера не отключает рабочие маршруты.
+            health.record(n,st['nodes'][str(n)],None)
     if domain_enabled(st):
         apply_domains(st,pid,ns,peers)
     else:
@@ -2048,13 +2079,6 @@ def apply(st,force=False):
     _applied.clear()
     _applied.update(chosen)
     return peers
-def tunnel_probe(n,want):
-    ns=[] if n==0 else namespace()[1]
-    source='awg-link' if n==0 else stub(n)
-    value=cmd(*ns,'curl','-q','--noproxy','*','--interface',source,'--max-time','8','-4fsS','https://1.1.1.1/cdn-cgi/trace',soft=True)
-    got=re.search(r'^ip=(\S+)',value or '',re.M)
-    need(got and got[1]==want,'IPv4 probe')
-    return want
 def status(n):
     raw=cmd(B/'musl',B/'awg','show',ifname(n),'latest-handshakes',soft=True,timeout=2)
     if not raw: return None

@@ -63,6 +63,22 @@ def check(snapshot,want):
         assert rows[1]['port']==53
     if sys.platform=='linux' and os.environ.get('MYPROXY_TEST_SING_BOX'):
         subprocess.run([os.environ['MYPROXY_TEST_SING_BOX'],'check','-c','stdin'],input=raw,text=True,check=True)
+def startup():
+    for policy in ({'mode':'auto'},dict(servers=[2,3],delay=300)):
+        config=dict(st,domainRouting=dict(d,dns=policy))
+        now=[0]
+        N._applied.clear()
+        N.dns_health=N.ExitHealth(lambda:now[0])
+        for n in (1,2,3):N.dns_health.record(n,st['nodes'][str(n)],False)
+        assert N.dns_node(config,1) is None
+        N.dns_health.record(2,st['nodes']['2'],True)
+        assert N.dns_node(config,1)==2
+        N._applied[N.dns_key(1,N.dns_policy(config))]=2
+        now[0]+=6
+        N.dns_health.record(1,st['nodes']['1'],True)
+        assert N.dns_node(config,1)==1
+    print('PASS первый успешный ответ DNS после запуска сразу разрешает приоритетный сервер')
+
 def timing(delay):
     now=[0]
     N.dns_health=N.ExitHealth(lambda:now[0])
@@ -156,6 +172,7 @@ def automatic():
 
 
 validation()
+startup()
 automatic()
 for wait in N.DELAYS:timing(wait)
 print('PASS DNS validation, references, owner priority, fail-closed, Xray, delays and recovery')

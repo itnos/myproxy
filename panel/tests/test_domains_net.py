@@ -388,9 +388,20 @@ try:
         N.apply(planned)
     N.apply(planned)
     test(1,'example.com',None)
-    for n in (1,2,3):poll(n,True)
+    # First attempt races tunnel startup. A priority rule must use the
+    # verified reserve, then switch on the very first real HTTPS reply.
+    cmd('ip','link','set',N.ifname(2),'down')
+    poll(2,False)
+    for n in (1,3):poll(n,True)
+    N.apply(planned)
+    test(1,'example.com',de,True)
+    cmd('ip','link','set',N.ifname(2),'up')
+    cmd('ip','route','replace','default','dev',N.ifname(2),'table',49002)
+    clock[0]=6
+    poll(2,True)
     N.apply(planned)
     test(1,'example.com',il,True)
+    print('PASS запуск с недоступным выходом, резерв и первый успешный HTTPS без ожидания',flush=True)
     test(1,'local.example',de)
     test(2,'example.com',entry,True)
     test(4,'example.com',None)
