@@ -68,7 +68,7 @@
   async function task(fn,wait='Проверяю…'){
     if(loading)return
     loading=true
-    const lock=[...root.querySelectorAll('button,input,select')].filter(n=>!n.disabled)
+    const lock=[...root.querySelectorAll('button,input,select,textarea')].filter(n=>!n.disabled)
     lock.forEach(n=>n.disabled=true)
     notice('error','');notice('message','')
     say('wait',wait)
@@ -135,7 +135,7 @@
       const entry=clientCell('mp-peer-entry','Вход',c.entry||'—')
       entry.title=c.entry?'Адрес в последнем конфиге MyProxy':'Нет данных о выданном конфиге'
       if(!c.entry)entry.classList.add('mp-muted')
-      const dest=clientCell('mp-dest','Выход',c.paused?'На паузе':target(c.code))
+      const dest=clientCell('mp-dest',db.domainRouting?.enabled?'Обычный выход':'Выход',c.paused?'На паузе':target(c.code))
       if(c.paused||!c.code||!active(c.code))dest.classList.add('mp-muted')
       tr.append(name,make('td','mp-mono',c.address),entry,dest)
       for(const [caption,value] of [['Скачано',traffic(c.downloadBytes)],['Отправлено',traffic(c.uploadBytes)],['Последняя связь',lastContact(c.lastHandshake)]]){
@@ -151,6 +151,12 @@
     el('admin').hidden=false;el('flow').hidden=true;fields.replaceChildren()
     say('version',db.version||'')
     showRelease()
+    const domains=db.domainRouting
+    const exitHeading=el('peer-table').querySelector('thead th:nth-child(4)')
+    if(exitHeading)exitHeading.textContent=domains?.enabled?'Обычный выход':'Выход'
+    el('domains').hidden=!domains?.enabled
+    el('domains').onclick=domainEditor
+    if(domains?.enabled)say('domains','Маршрутизация по доменам · правил — '+domains.rules.length+'. На схеме показан обычный выход.')
     say('gateway',db.endpoint?.ip||location.hostname)
     notice('sync',db.sync?'':'Не удалось подтвердить маршруты клиентов. Проверьте подключение Amnezia и обновите данные.')
     say('default',target(db.default)+' · клиентов без префикса — '+db.clients.filter(c=>!/^[^\s-]*-/.test(c.name.trim())).length)
@@ -187,6 +193,7 @@
       line.append(row(detail,txt(status,s.age!==null&&s.age<210?'mp-ready mp-mini':'mp-block mp-mini')))
       if(s.externalPort)line.append(txt('UDP на входе '+(53200+n)+' · на выходе '+s.externalPort,'mp-mini'))
       const links=tags(s.code).concat(db.default===s.code?['без префикса']:[])
+      if(on&&db.domainRouting?.enabled&&db.domainRouting.rules.some(r=>r.target==='country:'+s.code))links.push('домены')
       line.append(txt(on?'Основной · '+(links.join(', ')||'нет правил'):'Резерв · трафик не назначен'))
       const acts=make('div','mp-rack')
       acts.append(bt('Проверить',()=>task(async()=>{const test=await api({op:'probe',id:n});notice('message',s.name+' · подтверждён выход '+test.ip);window.scrollTo(0,0)}),'mp-switch'))
@@ -270,7 +277,7 @@
     const sel=select('Направление',[['','Блокировка'],...locations()],db.default||'')
     const count=db.clients.filter(c=>!/^[^\s-]*-/.test(c.name.trim())).length
     summary('Сейчас — '+target(db.default)+'. Затронуто клиентов — '+count+'.')
-    detail('Неизвестный префикс блокируется. Если выбранный сервер выхода недоступен, прямой выход в интернет остаётся закрытым.')
+    detail('Неизвестный префикс блокируется. При обрыве трафик выбранного шлюза блокируется.')
     main('Применить',()=>change({op:'default',code:sel.value||null},'Обновлён маршрут без префикса.'))
   }
   function editRule(old){
@@ -293,6 +300,8 @@
     if(on){
       const refs=tags(s.code)
       if(db.default===s.code)refs.push('без префикса')
+      const count=db.domainRouting?.rules.filter(r=>r.target==='country:'+s.code).length
+      if(count)refs.push('правил по доменам — '+count)
       summary('Клиентов по этому маршруту — '+db.clients.filter(v=>v.code===s.code).length+'. Назначения — '+(refs.join(', ')||'нет')+'.')
       dest=select('После удаления',[['','Заблокировать выход и снять назначения'],...Object.entries(db.nodes).filter(([k,v])=>+k!==id&&v.code===s.code).map(([k,v])=>[k,'Переключить на '+v.name])])
       check=make('input');check.type='checkbox'
@@ -304,7 +313,7 @@
         hint.hidden=check.parentElement.hidden=!fp
       }
       dest.onchange()
-      detail('Без замены этот выход и его правила будут отключены. Прямой выход останется закрытым.')
+      detail('Без замены префиксы этого выхода удалятся. Правила доменов для этой страны будут блокировать совпадения до появления основного сервера.')
     }
     detail('Будут удалены локальный туннель и его ключи. Зарубежный VPS и подключения других входов сохранятся.')
     if(s.cleanup){
@@ -799,18 +808,169 @@
     }else fields.append(bt('Готово',close))
   }
   window.addEventListener('pagehide',()=>fields.replaceChildren())
+  function domainEditor(){
+    const d=JSON.parse(JSON.stringify(db.domainRouting||{enabled:false,default:'client',unknown:'client',lists:[],rules:[]}))
+    const initial=JSON.stringify(d)
+    const modes=[['client','Обычный шлюз клиента'],['direct','Напрямую с вашего сервера'],['block','Блокировать']]
+    const targets=[...modes,...locations().map(([code,name])=>['country:'+code,name])]
+    const clients=db.clients.map(c=>[c.ref,c.name+' · '+c.address+(c.paused||!active(c.code)?' · заблокирован':'')])
+    const routeLabel=t=>targets.find(([k])=>t===k)?.[1]||country(t.slice(8))+' · нет выхода, блокировка'
+    const group=id=>d.lists.find(g=>g.id===id)
+    const clientLabel=ref=>!ref?'Все клиенты':clients.find(([id])=>id===ref)?.[1]||'Нет клиента · правило не действует'
+    const hasDirect=()=>d.enabled&&([d.default,d.unknown].includes('direct')||d.rules.some(r=>r.target==='direct'))
+    function back(title){
+      screen(title,'Маршрутизация по доменам',true)
+      say('back','← К спискам и правилам')
+      el('back').onclick=home
+    }
+    function editList(g){
+      back(g?'Изменить список':'Новый список')
+      const name=input('Название списка',g?.name||'','text',50)
+      name.placeholder='Microsoft'
+      const raw=control('Домены',make('textarea','mp-domains'))
+      raw.value=g?.domains.join('\n')||''
+      raw.placeholder='microsoft.com\noffice.com\nlive.com'
+      raw.rows=7;raw.maxLength=120000;raw.spellcheck=false;raw.autocapitalize='none';raw.autocomplete='off'
+      const count=txt('')
+      fields.append(count)
+      const tokens=()=>[...new Set(raw.value.trim().toLowerCase().split(/[\s,;]+/).filter(Boolean).map(v=>v.replace(/\.$/,'')))]
+      raw.oninput=()=>{count.textContent='Доменов — '+tokens().length+'. Разделяйте переносом строки, пробелом, запятой или точкой с запятой. Повторы уберём.'}
+      raw.oninput()
+      const sub=toggle('Включать поддомены','Для microsoft.com подойдут и login.microsoft.com, и a.b.microsoft.com.',g?.subdomains??true)
+      const used=d.rules.filter(r=>r.list===g?.id).length
+      if(used)detail('Изменения затронут все правила с этим списком. Их сейчас '+used+'.')
+      main(g?'Готово':'Добавить список',()=>{
+        const label=name.value.trim(),domains=tokens()
+        if(!label||!domains.length)return notice('error','Укажите название и хотя бы один домен.')
+        if(d.lists.some(v=>v!==g&&v.name.toLowerCase()===label.toLowerCase()))return notice('error','Такой список уже есть.')
+        const bad=domains.find(v=>!v.includes('.')||/[:\/?#@\\]/.test(v)||(!sub.checked&&v.startsWith('*.')))
+        if(bad)return notice('error','Проверьте «'+bad.slice(0,60)+'». Введите домен без адреса страницы.')
+        const id=g?.id||crypto.randomUUID().replaceAll('-','')
+        const entry={id,name:label,domains,subdomains:sub.checked}
+        if(g)Object.assign(g,entry)
+        else d.lists.push(entry)
+        home()
+      })
+      if(g&&!used)fields.append(bt('Удалить список',()=>{d.lists=d.lists.filter(x=>x!==g);home()},'mp-danger'))
+      if(used)detail('Для удаления списка сначала удалите или переназначьте связанные правила.')
+    }
+    function editRule(r){
+      back(r?'Изменить правило':'Новое правило')
+      const list=select('Список доменов',d.lists.map(v=>[v.id,v.name]),r?.list)
+      const who=[['','Все клиенты'],...clients]
+      if(r?.client&&!clients.some(([v])=>v===r.client))who.push([r.client,clientLabel(r.client)])
+      const client=select('Для кого',who,r?.client)
+      const outputs=targets.slice()
+      if(r&&!outputs.some(([v])=>v===r.target))outputs.push([r.target,routeLabel(r.target)])
+      const dest=select('Выход',outputs,r?.target)
+      const hint=txt('')
+      fields.append(hint)
+      dest.onchange=()=>{
+        hint.textContent=dest.value==='client'?'Останется выход, назначенный по имени клиента.':dest.value==='direct'?'Сайт увидит IP вашего входного сервера. На пути от него до сайта может быть видно имя домена.':dest.value==='block'?'Соединения с этими доменами будут заблокированы.':'Используется основной сервер выбранной страны. При обрыве соединение блокируется.'
+      }
+      dest.onchange()
+      main(r?'Готово':'Добавить правило',()=>{
+        const entry={list:list.value,client:client.value,target:dest.value}
+        if(d.rules.some(v=>v!==r&&v.list===entry.list&&v.client===entry.client))return notice('error','Такое правило уже есть. Измените его выход.')
+        if(r)Object.assign(r,entry)
+        else d.rules.push(entry)
+        home()
+      })
+      if(r)fields.append(bt('Удалить правило',()=>{d.rules=d.rules.filter(v=>v!==r);home()},'mp-danger'))
+    }
+    function checkRule(){
+      back('Проверить правило')
+      detail('Проверка по текущему черновику. Сайт не открывается. Если приложение скроет имя, результат может отличаться.')
+      const who=select('Клиент',clients)
+      const host=input('Домен','','text',253)
+      host.placeholder='login.microsoft.com'
+      detail('Оставьте поле пустым, чтобы проверить соединение без имени.')
+      const answer=txt('','mp-readout')
+      answer.hidden=true
+      host.oninput=who.onchange=()=>{answer.hidden=true}
+      main('Показать выход',()=>task(async()=>{
+        const result=await api({op:'domain_preview',config:d,host:host.value,ref:who.value},'/api/transfer')
+        answer.textContent=result.blocked?'Клиент заблокирован. Правила не применяются.':
+          (result.name?'Список «'+result.name+'»':host.value.trim()?'Вне списков':'Имя не видно')+' → '+routeLabel(result.target)
+        answer.hidden=false
+      }))
+      fields.append(answer)
+    }
+    function home(){
+      screen('Маршрутизация по доменам','MyProxy',true)
+      el('back').onclick=()=>{if(initial===JSON.stringify(d)||confirm('Выйти без сохранения изменений?'))transfer()}
+      const enable=toggle('Включить маршрутизацию','Выбирайте выход для сайтов сразу всем клиентам или отдельным устройствам.',d.enabled)
+      const state=txt('','mp-readout')
+      fields.append(state)
+      fields.append(row(make('h2','','Списки доменов'),bt('+ Список',()=>editList())))
+      if(!d.lists.length)detail('Создайте список, например «Microsoft», и вставьте все его домены за один раз.')
+      for(const g of d.lists){
+        const uses=d.rules.filter(r=>r.list===g.id).length
+        option(g.name,'Доменов — '+g.domains.length+' · '+(g.subdomains?'с поддоменами':'только точные имена')+' · правил — '+uses,()=>editList(g))
+      }
+      const actions=row(make('h2','','Правила'))
+      if(d.lists.length)actions.append(bt('+ Правило',()=>editRule()))
+      fields.append(actions)
+      if(!d.rules.length)detail('Выберите список, клиента и выход. Один и тот же список можно использовать для разных клиентов.')
+      else detail('Сначала личные правила, затем общие. В каждой группе действует первое совпадение сверху.')
+      for(const personal of [true,false]){
+        const part=d.rules.filter(r=>!!r.client===personal)
+        part.forEach((r,i)=>{
+          const item=make('div','mp-domain-rule')
+          const edit=bt('',()=>editRule(r),'mp-setting')
+          edit.setAttribute('aria-label','Изменить правило '+group(r.list).name+' · '+clientLabel(r.client))
+          edit.append(make('b','',group(r.list).name+' → '+routeLabel(r.target)),make('small','',clientLabel(r.client)))
+          item.append(edit)
+          if(i){
+            const up=bt('↑',()=>{
+              const j=d.rules.indexOf(r),k=d.rules.indexOf(part[i-1])
+              d.rules[j]=part[i-1];d.rules[k]=r;home()
+            },'mp-switch')
+            up.setAttribute('aria-label','Поднять правило '+group(r.list).name)
+            item.append(up)
+          }
+          fields.append(item)
+        })
+      }
+      fields.append(make('h2','mp-divider','Остальные соединения'))
+      const fallback=select('Домен виден, но правило не подошло',modes,d.default)
+      const unknown=select('Имя домена не видно',modes,d.unknown)
+      detail('MyProxy читает доступное имя в начале соединения. При скрытом имени (ECH) может быть видно другое имя. Обычные запросы DNS на порт 53 идут через шлюз клиента.')
+      if(clients.length)fields.append(bt('Проверить правило',checkRule,'mp-switch'))
+      const warning=toggle('Я разрешаю прямой выход','Сайты увидят IP вашего сервера. Провайдер может увидеть домен. Это касается и скрытых имён, если выбрано соответствующее правило.',false)
+      const note=txt('')
+      fields.append(note)
+      const save=bt('Сохранить',()=>task(async()=>{
+        if(hasDirect()&&!warning.checked)throw Error('Подтвердите прямой выход или выберите другой маршрут.')
+        await api({op:'domains',config:d,allowDirect:hasDirect()&&warning.checked},'/api/transfer')
+        await load(d.enabled?'Маршрутизация по доменам включена.':'Списки и правила сохранены. Маршрутизация по доменам выключена.')
+      },'Проверяю и сохраняю настройки. При первом включении загрузка с GitHub может занять до трёх минут…'),'mp-mainbtn')
+      fields.append(save)
+      function refresh(){
+        d.enabled=enable.checked;d.default=fallback.value;d.unknown=unknown.value
+        warning.checked=false;warning.parentElement.hidden=!hasDirect()
+        state.textContent=initial!==JSON.stringify(d)?'Есть несохранённые изменения. Нажмите «'+(d.enabled?'Сохранить и применить':'Сохранить')+'» внизу.':d.enabled?'Включено. Применяются сохранённые правила.':'Выключено. Можно подготовить списки и правила заранее.'
+        note.textContent=d.enabled?'При первом включении сервер загрузит и проверит sing-box с GitHub. При изменении правил соединения клиентов могут переподключиться.':'Выключение сохранит списки и правила.'
+        save.textContent=d.enabled?'Сохранить и применить':'Сохранить'
+      }
+      enable.onchange=fallback.onchange=unknown.onchange=refresh
+      refresh()
+    }
+    home()
+  }
   function transfer(){
     screen('Настройки',location.hostname)
     const n=Object.keys(db.nodes).length
     fields.append(make('h2','','На этом сервере'))
+    option('Маршрутизация по доменам',(db.domainRouting?.enabled?'Включена':'Выключена')+' · списков — '+(db.domainRouting?.lists.length||0)+' · правил — '+(db.domainRouting?.rules.length||0),domainEditor)
     option('Домен и порт',db.endpoint?'VPN · '+db.endpoint.host+':'+db.endpoint.port+' · панель по '+(db.endpoint.site||'IP'):'Адреса панели и VPN.',addresses)
     option('Скачать резервную копию','Зашифрованный файл с настройками MyProxy, ключами и клиентами Amnezia.',()=>migration('export'))
     option('Восстановить клиентов Amnezia','Вернуть выбранные профили из копии. Уже подключённые устройства сохранятся.',()=>migration('clients'))
     if(db.nodes['0'])detail('У вас старый туннель awg-link. Для этой установки доступен перенос на новый сервер.')
     else{
-      option('Восстановить настройки','Проверить копию и выбрать серверы и префиксы. Клиенты Amnezia сохранятся.',()=>migration('settings'))
-      if(n||db.pending||Object.keys(db.rules).length)
-        option('Очистить настройки MyProxy','Отключить все выходы и удалить префиксы. Интернет через VPN перестанет работать.',resetSettings,true)
+      option('Восстановить настройки','Выбрать серверы, префиксы и списки доменов из копии. Клиенты Amnezia сохранятся.',()=>migration('settings'))
+      if(n||db.pending||Object.keys(db.rules).length||db.domainRouting)
+        option('Очистить настройки MyProxy','Отключить выходы, удалить префиксы и списки доменов. Интернет через VPN перестанет работать.',resetSettings,true)
       else detail('Серверов и префиксов пока нет. Для возврата маршрутов выберите «Восстановить настройки».')
     }
     fields.append(make('h2','mp-divider','Переезд на другой сервер'))
@@ -821,7 +981,7 @@
     screen('Очистить настройки MyProxy','Подтверждение',true)
     const names=Object.values(db.nodes).map(x=>x.name)
     summary((names.length?'Отключатся '+names.join(', ')+'. ':'')+'Будет удалено префиксов — '+Object.keys(db.rules).length+'.')
-    detail('Панель удалит местные ключи туннелей и сбросит выход без префикса.'+(db.pending?' Открытое приглашение будет отменено.':'')+' Клиенты Amnezia, пароль администратора и настройки на выходных серверах сохранятся.')
+    detail('Панель удалит местные ключи туннелей и удалит правила и списки доменов, сбросит выход без префикса.'+(db.pending?' Открытое приглашение будет отменено.':'')+' Клиенты Amnezia, пароль администратора и настройки на выходных серверах сохранятся.')
     fields.append(txt('Интернет через VPN будет заблокирован до настройки маршрутов. Если вы открыли панель через этот VPN, заранее проверьте доступ к ней по IP вне VPN.','mp-readout mp-block'))
     detail('Для возврата настроек понадобится своя копия .mpbackup и пароль архива.')
     fields.append(bt('Сначала проверить копию',()=>migration('settings')))
@@ -859,7 +1019,7 @@
       label.append(box,body,make('em','',restoreActions[action]))
       label.dataset.action=action
       box.disabled=action==='same'
-      box.checked=!box.disabled&&(group==='default'?selected.default:selected[group].includes(id))
+      box.checked=!box.disabled&&(group==='default'||group==='domains'?!!selected[group]:selected[group].includes(id))
       box.onchange=refresh
       if(!box.disabled)controls.push({box,group,id,canSelect})
       fields.append(label)
@@ -882,6 +1042,10 @@
       const item=choice('rules',p,p+'-','',old===code?'same':old?'replace':'add',!old)
       routes.push({...item,code,old})
     }
+    if(Number.isInteger(info.domains)){
+      fields.append(make('h2','mp-divider','Списки доменов'))
+      choice('domains',null,'Восстановить списки и правила · списков — '+info.domains,'Заменит текущие списки и правила. Маршрутизация по доменам будет выключена.',db.domainRouting?'replace':'add',!db.domainRouting)
+    }
     fields.append(make('h2','mp-divider','Выход без префикса'))
     const item=choice('default',null,'Без префикса','',db.default===info.default?'same':'replace',empty)
     routes.push({...item,code:info.default,old:db.default})
@@ -889,7 +1053,7 @@
     const submit=bt('Проверить выбор',()=>task(async()=>{
       const selection={servers:[],rules:[],default:false}
       for(const {box,group,id} of controls)if(box.checked){
-        if(group==='default')selection.default=true
+        if(group==='default'||group==='domains')selection[group]=true
         else selection[group].push(id)
       }
       const plan=await send('settings_plan',{selection})
@@ -912,7 +1076,7 @@
       submit.disabled=!count||missing
     }
     if(controls.length){
-      const pick=b=>{for(const x of controls)x.box.checked=b&&(empty||x.canSelect);refresh()}
+      const pick=b=>{for(const x of controls)x.box.checked=b&&((empty&&x.group!=='domains')||x.canSelect);refresh()}
       if(empty||controls.some(c=>c.canSelect))tools.append(bt(empty?'Выбрать всё':'Выбрать недостающие',()=>pick(true)))
       tools.append(bt('Снять выбор',()=>pick(false)))
     }else tools.remove()

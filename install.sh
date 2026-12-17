@@ -1,5 +1,5 @@
 #!/bin/bash
-# MyProxy v1.3.5. Only verified regular files are materialized.
+# MyProxy v1.4.0. Only verified regular files are materialized.
 set -euo pipefail
 umask 077
 if [[ ${1:-} != --check ]]; then export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; fi
@@ -70,7 +70,7 @@ fi
 trap 'mp_stop_timer; rm -rf -- "$dir"' EXIT
 cd "$dir"
 mp_stage 'Загружаю файлы MyProxy с GitHub и проверяю их целостность'
-archive='https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.3.5'
+archive='https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.4.0'
 if command -v curl >/dev/null; then
   curl -q --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 --max-filesize 4194304 -fsSL "$archive" -o source.tar.gz
 else
@@ -80,7 +80,7 @@ fi
 python3 -IB - <<'PY'
 import hashlib, pathlib, tarfile
 files={
-  "control.py": "c472bbbd3b80af5abb749d47993fc8cebab4497dd5c6f36bf60de2f86d90482f",
+  "control.py": "07872bb811e9bb73893bbe415ec53d87d2d634c6845dddd4f10681eaffc08747",
   "deps.sh": "0cdb015ee946641c303f1151c2a9c3f79f71124a52e13c8e4cf16cd14d4301a7",
   "exit_install.py": "16f62a17feeaea62bae6eedeef14d933a783bc3f9aa8b26c5b36aeb828495dd3",
   "exit_profile.py": "a4896826fe84242a8390623eb1c8fc99a857154a089ee06dc2cec5484decfaca",
@@ -92,21 +92,23 @@ files={
   "myproxy-fresh.service": "5bd2b3fe24d483b856925fc7e68d4b3d33d21351999aee0cd59440b0c98f9376",
   "myproxy-update.service": "a9bfeedc7ac93c2bff6622840680f66a798eb640f4ffd82e47d36658c74cb44f",
   "myproxy-web.service": "98e0d42e3f91ca0a2d9d01555bc019b3cc3fd7f742ea849312e0a63e53775cc8",
-  "network.py": "f35556c46bab2a208adb2c0bc8e98d924c5ae63f11247ad458b721b91d5441c9",
+  "network.py": "de0b906f975007a158f85a77f87a581cf6b38947bbc520ece287276dfc610b29",
   "nginx-ip.in": "46b9219e2d5969bf41357d2c3e4777600f94c13d2ea3f12f4be5a21eebc5049d",
   "progress.sh": "56986bdf59fe1620cc3944fd3db9b814810017005fc6bc58153a0eef7c64488d",
   "relay.py": "6f969eaf890b097c634b0ff60001a2d7c91e77ed6e4961d727816890b47a5e10",
-  "repository.json": "f4405ff7dd0cc9ef707fb0743b7a53fb712ae99e04caac1e3f64043b564f7448",
+  "repository.json": "9a26ae004f0ebc141c335f545a89a5b248e980a7eae9e4c6be1a31db1209ab45",
   "reverse.py": "dbeeeaa69c6341464ea94fbbebbe776300d6db36e04be41bed85ceea8a3db165",
   "reverse_exit.py": "b8890d6e8529363819be0666d6875c23b5dac24893273c0325d64ba9ccf0b8c1",
   "sshops.py": "ee3a913ea77b97f1b1f5ce0c9c81af446b174d478686bcc8cf45a126fa2ea0f7",
-  "static/admin.html": "442e8b80064c6dc1f2de005efcb2fa0bde264d1323adf6aecd5a4ea03550110c",
-  "static/admin.js": "1152d86d3354a8006a3ba3a54cc9204b42c37b54e8da826d92c9c24119def7a0",
-  "static/studio.css": "c283a81312211adaed579b863fb84bc8541bb38c6b2befbdc2fdcdd3a2e35719",
+  "static/admin.html": "d36f8b8c98aa61c88c2e43a6e21892338b6f39c36cbd6fc841f230b2238b82cc",
+  "static/admin.js": "0210caa0a11d9baf1cbdd26f39a600fa7b87a03804f0d78696c31c0963815631",
+  "static/studio.css": "692ddc5fec7751d099f545a624fa43cfeebb3c4fe2d106fcd87e3873c85746c3",
   "static/studio.html": "5a50fa854efee26a36c5de4137e9d990b5e3a5538465753e34f3768de2276975",
   "static/studio.js": "0524d79a9da6123bad8a94ec81e1c76cde9b46329c5dac774283d1d12db1e7c2",
   "tests/test_client_link.py": "b1a397fac54452bd512b6f5854f9ff93cee5193f460c89aa3b7b7c54a650d5fd",
-  "tests/test_clients.py": "da33eca96de3e2ab0f59d6ed4ab657badce55cc3d9381a0644caaac85a1ecc8b",
+  "tests/test_clients.py": "4d6e6fec48e7a86a1f79cbfa3a635dfdda6e3f854e7ef37e237b9de002ceb810",
+  "tests/test_domains.py": "958c817bd7cbc2772fb6ad90590efd8e5a26326c28f113211c1ebfa481144e62",
+  "tests/test_domains_net.py": "c2bd6f6fb1a935d21af75a54abf2ab1d53509fc9d4011d7f805474fa7fab25ed",
   "tests/test_features.py": "fc2644d633f7b76e972958769e76f7f074ee017c68b25c1c0e830f0f74c4024b",
   "tests/test_ingress.py": "6cd8119f6663679a1e40bf5da3a964999b016d368ff091f11ccbffb0fbbd7a3f",
   "tests/test_net.py": "9e12af8b85f9a366246182d1c6c6f3984726b7f1dc0025f8a1e7fed1ee7d3069",
@@ -119,9 +121,9 @@ files={
   "tests/test_update.py": "cb3a82ff77b5c166dc5a50217d5585e6ebcfb1e0dc6e0f3e951e2b96a6c0cd18",
   "tests/test_watchdog.py": "63c70628ebf09b393adb30022984a8b947a5c847b9ffb7ec766f89811fe6f69f",
   "tls.sh": "72e6b0c62c41116c9992c5e3ab7172b9b5cde09a7f1370dc5913c649213d1edc",
-  "transfer.py": "b16789bbeb3b600d5c0135ea68750f68414331c2c3c22237aac515bd9f5f5e78",
+  "transfer.py": "0a228424f951323992abfea32b26813bd42cd3c0fcf350da4c4a030e511694ee",
   "updater.py": "31f5bb349bc67932e78802d428b073f7e42fa278241b0ab35b545de4a74cdd8a",
-  "web.py": "2e6fce3a3bac120764f2ff715aba08af71aa1794c57c2931b1b02eaf57fc848e"
+  "web.py": "9dd7fa05f54f8d212508657ba6195b4b7a5a84bb30fd9f430463622b2792939f"
 }
 with tarfile.open('source.tar.gz','r:gz') as arc:
     for member in arc:
@@ -135,7 +137,7 @@ with tarfile.open('source.tar.gz','r:gz') as arc:
         path.parent.mkdir(parents=True,exist_ok=True)
         path.write_bytes(data)
 if files:raise SystemExit('Missing files: '+str(list(files)))
-print('PASS MyProxy v1.3.5 SHA-256')
+print('PASS MyProxy v1.4.0 SHA-256')
 PY
 mp_stop_timer
 if [[ ${1:-} = --check ]]; then exit 0; fi

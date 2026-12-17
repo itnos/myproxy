@@ -166,6 +166,12 @@ def enroll():
 def transfer():
     if not authorized():return err('Нужен вход в панель.',401)
     q=request.get_json(silent=True)
+    if isinstance(q,dict) and q.get('op') in ('domains','domain_preview'):
+        # Bulk lists exceed the 12 KiB /api/manage limit. This path has the
+        # same session, origin and CSRF checks. Never forward arbitrary ops.
+        keys={'op','rev','config'}|({'allowDirect'} if q['op']=='domains' else {'host','ref'})
+        if set(q)!=keys or (request.content_length or 0)>512000:return err('Проверьте размер списков.',400)
+        return send_control(q)
     if not isinstance(q,dict) or q.get('op') not in ('export','preview','restore','clients_preview','clients_restore',
                                                     'settings_preview','settings_plan','settings_restore','settings_reset',
                                                     'addresses','client_delete','client_prepare'):return err()

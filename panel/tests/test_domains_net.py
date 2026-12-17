@@ -1,0 +1,173 @@
+"""Optional root integration test in an isolated Linux lab only.
+
+Run under unshare -n, with the pinned sing-box in /usr/local/bin.
+Creates three private test exits for the same IP. No external network needed.
+"""
+import json,os,sys,subprocess,time,tempfile
+from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import network as N
+from network import cmd
+if not __debug__ or os.readlink('/proc/self/ns/net')==os.readlink('/proc/1/ns/net'):
+    raise SystemExit('Run this test with unshare -n in an isolated test container.')
+assert all(v['ifname']=='lo' or v['operstate']=='DOWN' for v in json.loads(cmd('ip','-j','link')))
+assert not cmd('ip','route','show','default')
+N.B=Path('/usr/local/bin')
+children=[]
+def child():
+    p=subprocess.Popen(['unshare','-n','sleep','130'])
+    children.append(p)
+    for _ in range(60):
+        if os.readlink('/proc/'+str(p.pid)+'/ns/net')!=os.readlink('/proc/self/ns/net'):break
+        time.sleep(.02)
+    ns=['nsenter','-t',str(p.pid),'-n']
+    cmd(*ns,'ip','link','set','lo','up')
+    return ns
+def link(ns,ex,dev,peer,src,dst):
+    cmd(*ns,'ip','link','add',dev,'type','veth','peer','name',peer)
+    cmd(*ns,'ip','link','set',peer,'netns',ex[2])
+    for prefix,name,addr in [(ns,dev,src),(ex,peer,dst)]:
+        cmd(*prefix,'ip','addr','add',addr,'dev',name)
+        cmd(*prefix,'ip','link','set',name,'up')
+        cmd(*prefix,'sysctl','-qw','net.ipv4.conf.'+name+'.rp_filter=2')
+def responder(ns,label):
+    s="""import socket,threading,http.server,sys,ssl
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        result=(sys.argv[1]+' '+self.client_address[0]).encode()
+        self.send_header('Content-Length',str(len(result)))
+        self.end_headers()
+        self.wfile.write(result)
+    def log_message(self,*args):pass
+def udp(port):
+    s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+    s.bind(('8.8.8.8',port))
+    while True:
+        d,a=s.recvfrom(2000)
+        if port==443:
+            with open(sys.argv[4], 'a') as f:print(sys.argv[1],a[0],file=f)
+        else:s.sendto(sys.argv[1].encode(),a)
+for port in (53,9889,443):threading.Thread(target=udp,args=(port,),daemon=True).start()
+web=http.server.ThreadingHTTPServer(('8.8.8.8',80),Handler)
+tls=http.server.ThreadingHTTPServer(('8.8.8.8',443),Handler)
+ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(sys.argv[2],sys.argv[3])
+tls.socket=ctx.wrap_socket(tls.socket,server_side=True)
+threading.Thread(target=tls.serve_forever,daemon=True).start()
+print('ready',flush=True)
+web.serve_forever()"""
+    cmd(*ns,'ip','addr','add','8.8.8.8/32','dev','lo')
+    p=subprocess.Popen(ns+['python3','-u','-c',s,label,crt,key,str(quic_log)],stdout=subprocess.PIPE,text=True)
+    children.append(p)
+    assert p.stdout.readline().strip()=='ready'
+def test(i,host,want,tls=False):
+    proto,port=('https','443') if tls else ('http','80')
+    # Self-signed TLS endpoint exists only in this isolated test namespace.
+    probe=subprocess.run([*cs,'curl','-q','--noproxy','*','-4kfsS','--max-time','2','--interface','10.8.1.'+str(i),
+               '--resolve',host+':'+port+':8.8.8.8',proto+'://'+host+'/'],text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    result=probe.stdout if not probe.returncode else None
+    if want and not result:print(probe.stderr)
+    print(proto,i,host,result or 'blocked',flush=True)
+    assert result==want,(host,want,result)
+def quic():
+    # A real QUIC Initial with a visible name. Capture the arrival of the
+    # first packet, without completing an HTTP/3 handshake or using DNS.
+    p=subprocess.Popen(cs+['openssl','s_client','-quic','-alpn','h3','-servername','a.example.com',
+                            '-connect','8.8.8.8:443'],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+    try:
+        for _ in range(40):
+            time.sleep(.05)
+            if quic_log.exists() or p.poll() is not None:break
+        if p.poll() is not None:print(p.stderr.read().decode()[:220])
+        assert quic_log.exists() and set(quic_log.read_text().splitlines())=={'IL 10.221.2.1'}
+        print('PASS QUIC Initial, visible name routed to IL',flush=True)
+    finally:p.terminate();p.wait()
+def udp(port,want):
+    result=cmd(*cs,'python3','-c',"""import socket
+s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+s.bind(('10.8.1.1',0));s.settimeout(1);s.sendto(b'probe',('8.8.8.8',"""+str(port)+"""))
+try:print(s.recv(100).decode())
+except TimeoutError:print('blocked')""")
+    print('UDP',port,result,flush=True)
+    assert result==want
+try:
+    tmp=tempfile.TemporaryDirectory()
+    quic_log=Path(tmp.name)/'quic'
+    N.ROOT=Path(tmp.name)
+    crt=tmp.name+'/test.crt';key=tmp.name+'/test.key'
+    cmd('openssl','req','-x509','-newkey','rsa:2048','-nodes','-subj','/CN=example.com','-keyout',key,'-out',crt,'-days','1')
+    cmd('ip','link','set','lo','up')
+    ns=child();cs=child()
+    for prefix in ([],ns):
+        cmd(*prefix,'sysctl','-qw','net.ipv4.ip_forward=1')
+        cmd(*prefix,'sysctl','-qw','net.ipv4.conf.all.rp_filter=0')
+    link(ns,cs,'awg0','client','10.8.1.254/24','10.8.1.1/24')
+    cmd(*cs,'ip','route','add','default','via','10.8.1.254')
+    for n in range(2,5):cmd(*cs,'ip','addr','add','10.8.1.'+str(n)+'/32','dev','client')
+    for n,label in enumerate(('CZ','IL'),1):
+        ex=child()
+        link([],ex,N.ifname(n),'egress',N.src(n)+'/30',N.other(n)+'/30')
+        cmd('ip','route','add','default','dev',N.ifname(n),'table',49000+n)
+        c=dict(wan='ens3',wan6='ens3',v6='2001:db8::1',peer6='2001:db8::2',port=53200+n,peerport=51822,
+               role='ru',armed=False,local=N.src(n),other=N.other(n))
+        N.nft(N.outbound_guard(n,c));N.host_policy(n)
+        responder(ex,label)
+    wan=child()
+    link([],wan,'wan0','server','9.9.9.1/30','9.9.9.2/30')
+    cmd('ip','route','add','default','via','9.9.9.2')
+    responder(wan,'entry')
+    link(ns,wan,'eth0','docker','172.29.172.2/24','172.29.172.1/24')
+    cmd(*ns,'ip','route','add','default','via','172.29.172.1')
+    # The usual Docker VPN path remains guarded. This test network has no external uplink.
+    cmd(*ns,'iptables','-t','nat','-A','POSTROUTING','-s','10.8.1.0/24','-j','MASQUERADE')
+    N.namespace=lambda:(int(ns[2]),ns,[],30300)
+    N.read_peers=lambda:{'10.8.1.'+str(i):(name,str(i)*24) for i,name in enumerate(('CZ-First','CZ-Second','ZZ-Test','CZ-Paused'),1)}
+    def group(k,name,sub=True):return dict(id=k,name=k,domains=[name],subdomains=sub)
+    def rule(k,to,who=''):return dict(list=k,target=to,client=who)
+    d=dict(enabled=True,default='client',unknown='block',
+           lists=[group('service','example.com'),group('home','local.example',False),group('lost','gone.example')],
+           rules=[rule('service','client'),rule('service','country:IL','1'*24),rule('home','direct'),rule('lost','country:DE')])
+    st=dict(rules=dict(CZ='CZ',IL='IL'),nodes={'1':{},'2':{}},default=None,active=dict(CZ=1,IL=2),domainRouting=d,paused=['4'*24])
+    cz='CZ 10.221.1.1';il='IL 10.221.2.1';entry='entry 9.9.9.1'
+    N.apply(st)
+    proc=N._domain_proc
+    N.apply(st,force=True)
+    assert proc is N._domain_proc
+    test(1,'example.com',il)
+    test(1,'part.of.example.com',il,True)
+    test(1,'notexample.com',cz)
+    test(2,'example.com',cz)
+    test(1,'local.example',entry,True)
+    test(1,'sub.local.example',cz)
+    test(1,'gone.example',None)
+    test(3,'local.example',None)
+    test(4,'local.example',None)
+    udp(53,'CZ');udp(9889,'blocked')
+    quic()
+    d['default']='direct'
+    N.apply(st)
+    test(1,'unlisted.example',entry)
+    test(1,'example.com',il)
+    test(1,'gone.example',None)
+    d['default']='client'
+    N.apply(st)
+    cmd('ip','link','del','mpawg2')
+    test(1,'example.com',None);test(2,'example.com',cz);test(1,'local.example',entry)
+    N._domain_proc.kill();N._domain_proc.wait()
+    test(1,'local.example',None);test(1,'other.example',None)
+    N.apply(st);test(1,'other.example',cz)
+    d['rules']=[rule('service','country:IL','1'*24)]
+    N.apply(st)
+    test(1,'local.example',cz)
+    assert not N.domain_wan().exists() and cmd('ip','link','show',N.a(N.DIRECT),soft=True) is None
+    d['enabled']=False
+    N.apply(st)
+    test(1,'local.example',cz)
+    assert not N.domain_running() and cmd('ip','link','show',N.a(N.DIRECT),soft=True) is None
+    assert cmd('nft','list','table','inet','mp_direct',soft=True) is None
+    print('PASS real TUN, HTTP, TLS, client isolation, direct, DNS, no fallback, recovery, opt-out')
+finally:
+    N.stop_domains()
+    for p in children:
+        p.terminate();p.wait()

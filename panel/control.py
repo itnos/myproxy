@@ -128,7 +128,7 @@ def public(st):
         live=cmd(*ns,'nft','list','table','inet','mp_select',soft=True)
         out['clients']=clients
         out['observedAt']=int(time.time())
-        out['sync']=bool(live and (ROOT/'sync').exists() and time.time()-(ROOT/'sync').stat().st_mtime<35)
+        out['sync']=bool(live and (not N.domain_enabled(st) or N.domain_ready(ns)) and (ROOT/'sync').exists() and time.time()-(ROOT/'sync').stat().st_mtime<35)
     except Exception:
         out.update(sync=False,clients=[])
     return out
@@ -137,9 +137,10 @@ def update(st):
     try:
         N.apply(st)
         st['rev']+=1; N.save(st)
-    except Exception:
+    except Exception as error:
         try: N.apply(old)
         except Exception: pass
+        if isinstance(error,N.DomainError):raise
         raise Reject('Изменения не применены. Проверьте Amnezia, сеть и состояние туннелей.')
 def retire(st,n,alternative):
     row=st['nodes'][str(n)]
@@ -185,14 +186,41 @@ def remove_node(q,st,n):
     st['rev']+=1
     N.save(st)
     return {'ok':True}
+def domains(q):
+    with lock:
+        st=N.settings()
+        require(q.get('rev')==st['rev'],'Настройки изменились. Обновите страницу.')
+        d=N.domain_settings(q.get('config'))
+        if q['op']=='domain_preview':
+            ref=q.get('ref')
+            item=next((v for v in N.read_peers().values() if v[1]==ref),None)
+            require(item and isinstance(q.get('host'),str),'Выберите клиента и укажите домен.')
+            code=N.classify(item[0],st)
+            choice,name=N.domain_decision(d,ref,q['host'])
+            if code not in st['active'] or ref in st.get('paused',[]):return dict(target='block',blocked=True)
+            if choice=='client':choice='country:'+code
+            return dict(target=choice,name=name)
+        if d['enabled'] and N.domain_direct(d):
+            require(q.get('allowDirect') is True,'Подтвердите прямой выход с вашего сервера.')
+        st['domainRouting']=d
+        if d['enabled']:N.domain_config(st,N.read_peers())
+    # Keep the monitoring loop running during the optional download.
+    if d['enabled']:N.domain_binary(download=True)
+    with lock:
+        require(not T.journal().exists() and not U.running() and N.settings()['rev']==st['rev'],
+                'Настройки изменились. Обновите страницу.')
+        update(st)
+        return dict(saved=True)
+
 def run(q):
     op=q['op']
     if op=='update_status':return dict(version=U.current(),update=U.status())
     require(not T.journal().exists(),'Служба завершает изменение настроек. Обновите данные чуть позже.')
-    if op in ('add','fingerprint','update_check','update_install','addresses'):
+    if op in ('add','fingerprint','update_check','update_install','addresses','domains','domain_preview'):
         if not busy.acquire(False): raise Reject('Уже выполняется другая операция. Повторите чуть позже.')
         try:
             require(not U.running(),'Идёт обновление панели. Дождитесь завершения.')
+            if op in ('domains','domain_preview'):return domains(q)
             if op=='addresses':return I.save_endpoint(q,sys.modules[__name__])
             if op=='update_check':return U.check()
             if op=='update_install':
@@ -372,7 +400,8 @@ def monitor():
                     contents=N.host_block(paths,port)
                     if put(ROOT/'fresh.nft',contents) or not cmd('nft','list','table','inet','mp_fresh',soft=True): N.nft(contents)
                 peers=N.read_peers()
-                value=(pid,st['rev'],N.assignments(st,peers))
+                value=(pid,st['rev'],N.assignments(st,peers),peers if N.domain_enabled(st) else None)
+                if N.domain_enabled(st) and not N.domain_ready(ns):stamp=None
                 if stamp!=value or not cmd(*ns,'nft','list','table','inet','mp_select',soft=True) or ticks%24==0:
                     N.apply(st,force=(stamp!=value or ticks%24==0))
                     stamp=value
@@ -386,7 +415,7 @@ class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         self.connection.settimeout(450)
         try: res=run(json.loads(self.rfile.readline(13*1024*1024)))
-        except (Reject,P.PairError,U.UpdateError,I.Stop) as e: res={'error':str(e)}
+        except (Reject,P.PairError,U.UpdateError,I.Stop,N.DomainError) as e: res={'error':str(e)}
         except Exception as e:
             print('Request failed:',type(e).__name__,getattr(e.__traceback__,'tb_lineno',0),flush=True)
             res={'error':'Операция не завершена. Обновите список и проверьте доступность VPS и туннелей.'}

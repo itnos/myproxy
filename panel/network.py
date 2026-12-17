@@ -78,8 +78,9 @@ def outbound_guard(n,c):
 }}
 """
     return rules
-def forwarding(n,remove=False):
-    for dev1,dev2,extra in [(a(n),ifname(n),['-s',stub(n)+'/32']),(ifname(n),a(n),['-d',stub(n)+'/32','-m','conntrack','--ctstate','RELATED,ESTABLISHED'])]:
+def forwarding(n,remove=False,wan=None):
+    dev=wan or ifname(n)
+    for dev1,dev2,extra in [(a(n),dev,['-s',stub(n)+'/32']),(dev,a(n),['-d',stub(n)+'/32','-m','conntrack','--ctstate','RELATED,ESTABLISHED'])]:
         args=['-i',dev1,'-o',dev2]+extra+['-m','comment','--comment','mp-egress-'+str(n),'-j','ACCEPT']
         exists=cmd('iptables','-w','3','-C','FORWARD',*args,soft=True) is not None
         if remove and exists: cmd('iptables','-w','3','-D','FORWARD',*args)
@@ -99,7 +100,8 @@ def ns_rules(n,ns,remove=False):
         policy(pos,sel+' lookup '+str(table),ns,remove)
     if not remove:
         cmd(*ns,'ip','-4','route','replace','default','via',gate(n),'dev',b(n),'table',table)
-def attach(n,pid,ns):
+def attach(n,pid,ns,wan=None):
+    need((n==DIRECT)==bool(wan),"Direct interface")
     alias='myproxy-bridge-'+str(n)
     dev=cmd('ip','-j','link','show','dev',a(n),soft=True)
     if dev:
@@ -110,12 +112,12 @@ def attach(n,pid,ns):
         cmd('ip','link','add',a(n),'type','veth','peer','name',b(n))
         cmd('ip','link','set',a(n),'alias',alias)
         cmd('ip','link','set',b(n),'netns',pid)
-    host_policy(n)
+    if not wan:host_policy(n)
     for prefix,iface,addr in [([],a(n),gate(n)),(ns,b(n),stub(n))]:
         cmd(*prefix,'ip','addr','replace',addr+'/30','dev',iface)
         cmd(*prefix,'ip','link','set',iface,'mtu','1376','up')
         cmd(*prefix,'sysctl','-qw','net.ipv4.conf.'+iface+'.rp_filter=2')
-    forwarding(n)
+    forwarding(n,wan=wan)
     ns_rules(n,ns)
 def detach(n,ns):
     if ns: ns_rules(n,ns,True)
@@ -228,17 +230,337 @@ def host_block(paths,port):
             lines+=[cond+' ct direction reply ct status dnat udp sport '+str(int(port))+' return',cond+' counter drop']
         lines+=[' }']
     return '\n'.join(lines+['}',''])
+# Domain lists are shared. Rules refer to a stable list ID and a hash of the
+# peer key, never to a display name or to a recyclable tunnel IP.
+DIRECT=221  # Node IDs end at 220.
+DOMAIN_DEVICE='mpdomain'
+DOMAIN_MARK='0x4d50ff00'
+DOMAIN_VERSION='1.14.9'
+DOMAIN_HASH={
+    'x86_64':('amd64','24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33',
+              '82b7f19e7e5b381d317d4396c1e5d7849ac123ba2719ca4feb9cf1a627befc0f'),
+    'aarch64':('arm64','4b5430e10694163a03abe0781213a4e1d9120394c21b65edcd6337d1b3a0d505',
+               '6c197cce43fd8c7aeeb409576d5a507a1a943b17ef586abac07ba321237e4dec')}
+def domain_enabled(st):
+    return st.get('domainRouting',{}).get('enabled',False)
+
+class DomainError(Exception):pass
+def domain_check(ok,message='Проверьте настройки маршрутизации по доменам.'):
+    if not ok:raise DomainError(message)
+
+def domain_name(value):
+    name=value.strip().removesuffix('.').lower()
+    try:
+        name=name.encode('idna').decode('ascii')
+    except UnicodeError:
+        name=''
+    parts=name.split('.')
+    domain_check(len(parts)>1 and len(name)<=253 and not parts[-1].isdigit() and
+                 all(re.fullmatch('[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',s) for s in parts),
+                 'Проверьте «'+value[:70]+'». Нужен домен без https://, пути, порта или IP.')
+    return name
+
+def domain_settings(d):
+    domain_check(isinstance(d,dict) and set(d)=={'enabled','default','unknown','lists','rules'} and
+                 type(d['enabled']) is bool and d['default'] in ('client','direct','block') and
+                 d['unknown'] in ('client','direct','block') and isinstance(d['lists'],list) and
+                 isinstance(d['rules'],list))
+    domain_check(len(d['lists'])<=64 and len(d['rules'])<=256,'Доступно до 64 списков и 256 правил.')
+    lists={};names=set();used=set()
+    for group in d['lists']:
+        domain_check(isinstance(group,dict) and set(group)=={'id','name','subdomains','domains'} and
+                     isinstance(group['name'],str) and isinstance(group['id'],str) and
+                     re.fullmatch('[0-9a-z]{1,32}',group['id']) and group['id'] not in lists and
+                     type(group['subdomains']) is bool)
+        name=group['name'].strip()
+        domain_check(0<len(name)<=50 and name.isprintable() and name.casefold() not in names,
+                     'Названия списков должны отличаться и занимать от 1 до 50 символов.')
+        names.add(name.casefold())
+        values=group['domains']
+        if isinstance(values,str):values=[x for x in re.split(r'[\s,;]+',values) if x]
+        domain_check(isinstance(values,list) and all(isinstance(x,str) for x in values))
+        items={}
+        for raw in values:
+            if raw.startswith('*.'):
+                domain_check(group['subdomains'],'Для *. включите поддомены или укажите точное имя.')
+                raw=raw[2:]
+            items[domain_name(raw)]=None
+        domain_check(items,'В списке «'+name+'» нет доменов.')
+        lists[group['id']]=dict(group,name=name,domains=list(items))
+    domain_check(sum(len(g['domains']) for g in lists.values())<=3000,'Во всех списках вместе доступно до 3000 доменов.')
+    for rule in d['rules']:
+        domain_check(isinstance(rule,dict) and set(rule)=={'list','client','target'} and
+                     all(isinstance(v,str) for v in rule.values()) and rule['list'] in lists and
+                     (not rule['client'] or re.fullmatch('[a-f0-9]{24}',rule['client'])) and
+                     (rule['target'] in ('client','direct','block') or re.fullmatch('country:[A-Z]{2}',rule['target'])))
+        key=(rule['list'],rule['client'])
+        domain_check(key not in used,'Для этого клиента и списка уже есть правило. Измените его выход.')
+        used.add(key)
+    result=dict(d,lists=list(lists.values()))
+    domain_check(len(json.dumps(result,ensure_ascii=False).encode())<=120000,'Сократите списки до 120 КБ.')
+    return result
+
+def domain_direct(d):
+    return 'direct' in (d['default'],d['unknown']) or any(r['target']=='direct' for r in d['rules'])
+
+def domain_decision(d,client,hostname):
+    # The preview and the generated routing table use the same ordered rules.
+    name=domain_name(hostname) if hostname.strip() else ''
+    groups={g['id']:g for g in d['lists']}
+    if not name:return d['unknown'],None
+    for rule in domain_order(d):
+        g=groups[rule['list']]
+        if rule['client'] and rule['client']!=client:continue
+        if any(name==v or (g['subdomains'] and name.endswith('.'+v)) for v in g['domains']):
+            return rule['target'],g['name']
+    return d['default'],None
+
+def domain_order(d):
+    return sorted(d['rules'],key=lambda r:not r['client'])
+
+def domain_config(st,peers):
+    d=domain_settings(st['domainRouting'])
+    choices=assignments(st,peers)
+    groups={g['id']:g for g in d['lists']}
+    permitted={str(ip.IPv4Address(a)):n for a,n in choices.items() if n is not None}
+    exits=set();rules=[]
+    reject=dict(action='reject',method='drop')
+    def routes(target,who='',**match):
+        sources={}
+        for addr,client in permitted.items():
+            if who and peers[addr][1]!=who:continue
+            if target=='client':n=client
+            elif target=='direct':n=DIRECT
+            elif target.startswith('country:'):n=st['active'].get(target[8:])
+            else:n=None
+            sources.setdefault(n,[]).append(addr+'/32')
+        for n,addresses in sources.items():
+            action=reject
+            if n is not None:
+                need(type(n) is int and (0<=n<=220 or n==DIRECT and target=='direct'),'Node ID')
+                exits.add(n)
+                action=dict(action='route',outbound='exit'+str(n))
+            rules.append(dict(match,source_ip_cidr=sorted(addresses),**action))
+    # Do not require the user to switch DNS resolvers, or send ordinary DNS
+    # out of the direct interface when the unknown-host action is direct.
+    routes('client',network=['tcp','udp'],port=53)
+    rules.extend([dict(network='tcp',action='sniff',sniffer=['http','tls'],timeout='750ms'),
+                  dict(network='udp',port=443,action='sniff',sniffer=['quic'],timeout='750ms')])
+    for rule in domain_order(d):
+        group=groups[rule['list']]
+        field='domain_suffix' if group['subdomains'] else 'domain'
+        routes(rule['target'],rule['client'],**{field:group['domains']})
+    routes(d['default'],domain_regex=['.+'])
+    routes(d['unknown'])
+    rules.append(reject)
+    outs=[]
+    for n in sorted(exits):
+        out=dict(type='direct',tag='exit'+str(n))
+        # Node zero uses the separately guarded legacy Docker path.
+        if n:out.update(bind_interface=b(n),inet4_bind_address=stub(n),routing_mark=int(mark(n)))
+        outs.append(out)
+    tun=dict(type='tun',tag='clients',interface_name=DOMAIN_DEVICE,address=['10.223.0.1/30'],
+             mtu=1376,stack='gvisor',auto_route=False)
+    conf=dict(log=dict(disabled=True),inbounds=[tun],outbounds=outs,route=dict(rules=rules))
+    raw=json.dumps(conf,sort_keys=True,separators=(',',':'))
+    domain_check(len(raw)<=4_000_000,'Эти списки повторяются в слишком многих правилах. Сократите их или задайте общее правило.')
+    return raw,permitted,DIRECT in exits
+
+def domain_binary(download=False):
+    import tarfile,tempfile
+    specs=DOMAIN_HASH.get(os.uname().machine)
+    domain_check(specs,'Для этого процессора нет проверенной сборки sing-box.')
+    arch,archive_hash,exe_hash=specs
+    exe=B/'sing-box'
+    if exe.is_file() and not exe.is_symlink() and R.hashof(exe.read_bytes())==exe_hash:return exe
+    domain_check(download,'Сохраните настройки доменов ещё раз для загрузки sing-box.')
+    base='sing-box-'+DOMAIN_VERSION+'-linux-'+arch
+    url='https://github.com/SagerNet/sing-box/releases/download/v'+DOMAIN_VERSION+'/'+base+'.tar.gz'
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            archive=Path(folder)/'binary.tar.gz'
+            cmd('/usr/bin/curl','-q','--noproxy','*','--proto','=https','--proto-redir','=https',
+                '-fsSL','--max-time','180','--connect-timeout','12','--max-filesize','50000000',
+                '-o',archive,url,timeout=190)
+            need(R.hashof(archive.read_bytes())==archive_hash,'Archive checksum')
+            with tarfile.open(archive,'r:gz') as f:
+                member=f.getmember(base+'/sing-box')
+                need(member.isfile() and member.size<150000000,'Executable')
+                body=f.extractfile(member).read()
+            need(R.hashof(body)==exe_hash,'Executable checksum')
+            put(exe,body,0o755)
+        return exe
+    except (OSError,RuntimeError,KeyError,subprocess.TimeoutExpired,tarfile.TarError):
+        raise DomainError('Не удалось скачать или проверить sing-box с GitHub. Проверьте доступ с сервера. Настройки не изменены.') from None
+
+PRIVATE_NETS='0.0.0.0/8,10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.168.0.0/16,198.18.0.0/15,224.0.0.0/4,240.0.0.0/4'
+def domain_classifier(permitted):
+    if not permitted:return classifier({})
+    addresses=', '.join(str(ip.IPv4Address(addr)) for addr in sorted(permitted))
+    return f"""add table inet mp_select
+delete table inet mp_select
+table inet mp_select {{
+ chain choose {{
+  type filter hook prerouting priority -151; policy accept;
+  iifname != "{AWGIF}" return
+  meta nfproto != ipv4 drop
+  ip daddr {{ {PRIVATE_NETS} }} drop
+  fib daddr type local drop
+  ip saddr {{ {addresses} }} counter meta mark set {DOMAIN_MARK} return
+  counter drop
+ }}
+ chain verify {{
+  type filter hook forward priority -31; policy accept;
+  iifname "{AWGIF}" oifname != "{DOMAIN_DEVICE}" counter drop
+  iifname "{AWGIF}" meta mark != {DOMAIN_MARK} counter drop
+  iifname "{DOMAIN_DEVICE}" oifname != "{AWGIF}" counter drop
+ }}
+ chain keep_source {{
+  type nat hook postrouting priority 89; policy accept;
+  oifname "{DOMAIN_DEVICE}" meta nfproto ipv4 snat ip to ip saddr
+ }}
+ chain local_only {{
+  type filter hook output priority -31; policy accept;
+  oifname "{b(DIRECT)}" meta mark != {mark(DIRECT)} counter drop
+  meta mark {mark(DIRECT)} oifname != "{b(DIRECT)}" drop
+ }}
+}}
+"""
+
+def direct_guard(wan,addr):
+    need(re.fullmatch('[A-Za-z0-9_.-]{1,15}',wan) and ip.IPv4Address(addr).is_global,'Invalid public route')
+    inlet=a(DIRECT)
+    return f"""add table inet mp_direct
+delete table inet mp_direct
+table inet mp_direct {{
+ chain protect {{
+  type filter hook input priority -25; policy accept;
+  iifname "{inlet}" counter drop
+ }}
+ chain verify {{
+  type filter hook forward priority -23; policy accept;
+  iifname "{inlet}" oifname != "{wan}" counter drop
+  iifname "{inlet}" meta nfproto != ipv4 drop
+  iifname "{inlet}" ip saddr != {stub(DIRECT)} counter drop
+  iifname "{inlet}" ip daddr {{ {PRIVATE_NETS} }} counter drop
+  oifname "{inlet}" iifname != "{wan}" drop
+  oifname "{inlet}" ct state != {{ established, related }} drop
+ }}
+ chain translate {{
+  type nat hook postrouting priority 89; policy accept;
+  iifname "{inlet}" oifname "{wan}" snat ip to {addr}
+ }}
+}}
+"""
+
+_domain_proc=None
+_domain_key=None
+def domain_wan():return ROOT/'domain-wan'
+def domain_running():
+    return _domain_proc is not None and _domain_proc.poll() is None
+
+def domain_ready(ns):
+    return domain_running() and cmd(*ns,'ip','link','show','dev',DOMAIN_DEVICE,soft=True) is not None
+
+def stop_domains():
+    global _domain_proc,_domain_key
+    if domain_running():
+        _domain_proc.terminate()
+        try:_domain_proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            _domain_proc.kill();_domain_proc.wait(timeout=2)
+    _domain_key=None
+    _domain_proc=None
+
+def remove_direct(ns):
+    if not domain_wan().exists():return
+    wan=domain_wan().read_text().strip()
+    need(re.fullmatch('[A-Za-z0-9_.-]{1,15}',wan),'Unknown WAN')
+    ns_rules(DIRECT,ns,True)
+    dev=cmd('ip','-j','link','show','dev',a(DIRECT),soft=True)
+    if dev and json.loads(dev)[0].get('ifalias')=='myproxy-bridge-'+str(DIRECT):
+        cmd('ip','link','del',a(DIRECT))
+    forwarding(DIRECT,True,wan)
+    cmd('nft','delete','table','inet','mp_direct',soft=True)
+    domain_wan().unlink()
+
+def domain_policy(ns,remove=False):
+    policy(9951,'fwmark '+DOMAIN_MARK+' unreachable',ns,remove)
+    policy(9950,'fwmark '+DOMAIN_MARK+' lookup 50500',ns,remove)
+    if not remove:
+        cmd(*ns,'sysctl','-qw','net.ipv4.conf.'+DOMAIN_DEVICE+'.rp_filter=2')
+        cmd(*ns,'ip','-4','route','replace','default','dev',DOMAIN_DEVICE,'table','50500')
+
+def domain_start(exe,ns,raw):
+    import tempfile
+    global _domain_proc
+    # The config is passed without an on-disk pathname, environment variable,
+    # API or listener. The process joins only the ingress network namespace.
+    with tempfile.TemporaryFile() as f:
+        f.write(raw.encode());f.seek(0)
+        _domain_proc=subprocess.Popen([*ns,'setpriv','--reuid=nobody','--regid=nogroup','--clear-groups',
+            '--bounding-set=-all,+net_admin,+net_raw','--inh-caps=+net_admin,+net_raw',
+            '--ambient-caps=+net_admin,+net_raw','--no-new-privs',str(exe),'run','-c','stdin'],
+            cwd='/',stdin=f,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    for _ in range(60):
+        time.sleep(.05)
+        if not domain_running():break
+        if domain_ready(ns):
+            time.sleep(.12)
+            if domain_running():return
+            break
+    stop_domains()
+    raise DomainError('Не запустился sing-box. Проверьте доступ к TUN и утилиту setpriv на сервере.')
+
+def apply_domains(st,pid,ns,peers):
+    global _domain_key
+    raw,permitted,direct=domain_config(st,peers)
+    data=domain_classifier(permitted)
+    nft(data,ns,check=True)
+    key=(pid,R.hashof(raw.encode()),tuple(sorted((addr,peers[addr][1]) for addr in permitted)))
+    restart=key!=_domain_key or not domain_ready(ns)
+    if restart:
+        # Initial activation, a changed peer or a dead proxy must never leave
+        # a usable forwarding rule from the previous policy.
+        nft(classifier({}),ns)
+        stop_domains()
+        exe=domain_binary()
+        if cmd(exe,'check','-c','stdin',data=raw,masked=True,timeout=12,soft=True) is None:
+            raise DomainError('sing-box отклонил правила. Проверьте списки доменов и параметры выхода.')
+    if direct:
+        wan,addr=R.route('-4','1.1.1.1')
+        guard=direct_guard(wan,addr)
+        if domain_wan().exists() and domain_wan().read_text()!=wan:remove_direct(ns)
+        put(domain_wan(),wan)
+        nft(guard)
+        attach(DIRECT,pid,ns,wan)
+    else:remove_direct(ns)
+    if restart:domain_start(exe,ns,raw)
+    domain_policy(ns)
+    need(domain_ready(ns),'Domain router')
+    nft(data,ns)
+    _domain_key=key
+
 def apply(st,force=False):
     pid,ns,paths,port=namespace()
     if '0' not in st['nodes']: nft(host_block(paths,port))
     guard_legacy(st,paths,port)
     peers=read_peers()
-    data=classifier(assignments(st,peers))
-    nft(data,ns,check=True)
+    if not domain_enabled(st):
+        data=classifier(assignments(st,peers))
+        nft(data,ns,check=True)
     for n in set(st['active'].values())-{0}:
         if cmd(*ns,'ip','link','show','dev',b(n),soft=True) is None or force:
             attach(n,pid,ns)
-    nft(data,ns)
+    if domain_enabled(st):
+        apply_domains(st,pid,ns,peers)
+    else:
+        if _domain_proc is not None or domain_wan().exists():
+            nft(classifier({}),ns)
+            stop_domains()
+            remove_direct(ns)
+            domain_policy(ns,True)
+        nft(data,ns)
     return peers
 def tunnel_probe(n,want):
     ns=[] if n==0 else namespace()[1]

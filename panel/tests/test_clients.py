@@ -93,6 +93,10 @@ def clients(root):
     print('PASS shared table, new /32, key pair, guest-only vpn URL, QR sequence, router configuration and AWG fields')
     # Simulate a change made in the official app while the browser was open.
     q=dict(ref=item['ref'],previous=item['name'],address=item['address'])
+    domains=dict(enabled=False,default='client',unknown='client',
+                 lists=[dict(id='test',name='Test',domains=['example.org'],subdomains=True)],
+                 rules=[dict(client=q['ref'],list='test',target='country:IL')])
+    N.save(dict(N.settings(),domainRouting=domains))
     rows=json.loads(files[0]['clientsTable'])
     rows[-1]['userData'].update(clientName='IL-Changed',extra='keep')
     files[0]['clientsTable']=json.dumps(rows)
@@ -103,6 +107,7 @@ def clients(root):
     conf=files[0][T.FILES[0]]
     request('client_rename',name='CZ-New',**q)
     q['previous']='CZ-New'
+    assert N.settings()['domainRouting']==domains
     assert json.loads(files[0]['clientsTable'])[-1]['userData']['extra']=='keep'
     assert N.assignments(N.settings(),N.read_peers())[q['address']]==3
     request('client_pause',**q)
@@ -139,6 +144,7 @@ def clients(root):
     key=token['public']
     assert runtime[key]==q['address'] and N.client_rows(N.settings())[-1]['paused']
     q['ref']=N._ref(key)
+    assert N.settings()['domainRouting']['rules'][0]['client']==q['ref']
     assert N.settings()['clientEntries']=={q['ref']:preview['endpoint']}
     request('client_resume',**q)
     assert N.assignments(N.settings(),N.read_peers())[q['address']]==3
@@ -149,6 +155,7 @@ def clients(root):
         rejected(request,'client_delete',confirm='CZ-New',**q)
     assert T.live_files()==old and key in runtime
     request('client_delete',confirm='CZ-New',**q)
+    assert N.settings()['domainRouting']==dict(domains,rules=[])
     assert not N.settings().get('clientEntries')
     assert key not in runtime and len(runtime)==4 and key not in json.dumps(T.live_files())
     assert T.profile_parts(T.live_files())[1].keys()==T.profile_parts(before)[1].keys()

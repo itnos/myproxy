@@ -337,6 +337,9 @@ def route_plan(data,st,c,*,local):
     for key,val in old['rules'].items():
         check(val in fresh['active'],'Не найдено направление префикса.')
         fresh['rules'][c.prefix(key)]=val
+    if 'domainRouting' in old:
+        # An archive cannot silently enable direct traffic.
+        fresh['domainRouting']=dict(N.domain_settings(old['domainRouting']),enabled=False)
     return fresh,links
 
 # Route settings never call write_files, syncconf or full migration.
@@ -348,7 +351,7 @@ def block_clients(st,affected):
     _,ns,paths,port=N.namespace()
     N.nft(N.host_block(paths,port))
     choices={}
-    if set(st['nodes'])-set(affected):
+    if not N.domain_enabled(st) and set(st['nodes'])-set(affected):
         choices={a:n for a,n in N.assignments(st,N.read_peers()).items() if str(n) not in affected}
     N.nft(N.classifier(choices),ns)
     return ns
@@ -433,7 +436,8 @@ def compare_nodes(st,source,peers):
                          switches=server_label(other) if primary and other and previous!=int(key) else None)
     return result
 def merge_selection(selection,st,source,options,links,c):
-    check(isinstance(selection,dict) and set(selection)=={'servers','rules','default'} and
+    check(isinstance(selection,dict) and set(selection) in ({'servers','rules','default'},{'servers','rules','default','domains'}) and
+          type(selection.get('domains',False)) is bool and
           type(selection['default']) is bool,'Выберите настройки из копии.')
     def chosen(field,available):
         keys=selection[field]
@@ -442,7 +446,7 @@ def merge_selection(selection,st,source,options,links,c):
         return keys
     servers=chosen('servers',options)
     rules=chosen('rules',source['rules'])
-    check(servers or rules or selection['default'],'Выберите хотя бы один пункт.')
+    check(servers or rules or selection['default'] or selection.get('domains'),'Выберите хотя бы один пункт.')
     fresh=copy.deepcopy(st)
     removed=set()
     for key in servers:
@@ -472,6 +476,10 @@ def merge_selection(selection,st,source,options,links,c):
             raise P.PairError('Для '+code+' нужен основной сервер. Отметьте «'+name+'» или снимите выбор этого направления.')
         return state['nodes'][str(state['active'][code])]['name']+' · '+code
     routes=[]
+    if selection.get('domains'):
+        check('domainRouting' in source,'В этой копии нет списков доменов.')
+        fresh['domainRouting']=dict(source['domainRouting'],enabled=False)
+        routes.append(['Маршрутизация по доменам','Текущие списки и правила','Списки и правила из копии, выключено'])
     for key in rules:
         code=source['rules'][key]
         check(st['rules'].get(key)!=code,'Этот префикс уже настроен.')
@@ -537,7 +545,8 @@ def settings(q,st,c):
         # Count saved server-side peers without returning names, addresses or keys.
         count=sum(line.strip()=='[Peer]' for line in data['amnezia'][FILES[0]].splitlines())
         return dict(origin=P.gateway(),time=data['time'],clients=count,servers=list(options.values()),
-                    rules=fresh['rules'],default=fresh['default'])
+                    rules=fresh['rules'],default=fresh['default'],
+                    domains=len(fresh['domainRouting']['lists']) if 'domainRouting' in fresh else None)
     selected=q.get('selection')
     merged,prepared,keep,review=merge_selection(selected,st,fresh,options,links,c)
     # Sign what was actually reviewed. A different selection, file or revision
@@ -755,6 +764,11 @@ def edit_profile(st,current,items,head,ref,new_name,replacement=None):
             for row in rows:
                 if row['clientId']==key:row['clientId']=replacement['key']
         else:rows=[row for row in rows if row['clientId']!=key]
+        if 'domainRouting' in st:
+            rules=st['domainRouting']['rules']
+            fresh['domainRouting']=dict(st['domainRouting'],rules=[
+                dict(r,client=N._ref(replacement['key'])) if r['client']==ref else r
+                for r in rules if replacement or r['client']!=ref])
         result[FILES[0]]=ordered(head,peers)
         if ref in st.get('paused',[]):
             fresh['paused']=[k for k in st['paused'] if k!=ref]

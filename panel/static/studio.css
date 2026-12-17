@@ -334,3 +334,11 @@ body.private{background:light-dark(#f5f7fb,#101724)}
 #mp-route-lab .mp-codes>div{max-width:100%;min-width:0}
 #mp-route-lab .mp-qr{width:100%;max-width:380px;display:block;image-rendering:pixelated;border-radius:6px}
 #mp-route-lab #mpl-title{overflow-wrap:anywhere}
+
+#mp-route-lab .mp-form .mp-domains{width:100%;min-width:0;min-height:136px;resize:vertical;box-sizing:border-box;padding:12px;color:var(--ink);background:var(--sheet);border:1px solid var(--edge);border-radius:9px;font:15px/1.55 ui-monospace,monospace}
+#mp-route-lab .mp-domains:focus-visible{outline:3px solid var(--ac);outline-offset:2px}
+#mp-route-lab .mp-domain-rule{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:center}
+#mp-route-lab .mp-domain-rule b,#mp-route-lab .mp-setting b{overflow-wrap:anywhere;min-width:0}
+#mp-route-lab .mp-form .mp-choice[hidden],#mp-route-lab #mpl-domains[hidden]{display:none}
+#mp-route-lab #mpl-domains{white-space:normal;justify-self:start;text-align:left}
+#mp-route-lab .mp-form .mp-label select{min-width:0;max-width:100%}
