@@ -655,6 +655,12 @@ if __name__=='__main__':
     with Server(SOCK,Handler) as server:
         os.chown(SOCK,0,pwd.getpwnam('myproxy').pw_gid)
         os.chmod(SOCK,0o660)
+        import signal
+        N.usage=N.ClientUsage(ROOT/'usage.json')
+        def terminate(*args):raise SystemExit(0)
+        signal.signal(signal.SIGTERM,terminate)
+        threading.Thread(target=N.watch_usage,daemon=True,name='client-statistics').start()
         threading.Thread(target=monitor,daemon=True).start()
         threading.Thread(target=WebWatchdog().watch,daemon=True,name='web-watchdog').start()
-        server.serve_forever()
+        try:server.serve_forever()
+        finally:N.usage.flush()

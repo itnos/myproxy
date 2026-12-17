@@ -208,9 +208,13 @@ def api(root):
     refused(run,'xray_sub',token=rows[a]['token'])
     assert all(a not in r['auth_user'] for r in routed())
     assert run('domain_preview',config=d,ref=cz,host='example.org')['blocked']
+    N.usage.xray(cz,31,47,100)
+    N.usage.amnezia(cz,(11,19),105)
     replacement=run('client_prepare',**who)['replacement']
     run('client_rotate',confirm=who['previous'],**replacement,**who)
     who['ref']=N._ref(replacement['public'])
+    assert cz not in N.usage.records
+    assert N.usage.row(who['ref'])==dict(a=[11,19,105],raw=[0,0],x=[31,47,100])
     assert who['ref']!=cz and T.open_xray(N.settings())[a]['client']==who['ref']
     assert N.settings()['domainRouting']['rules'][1]['client']==who['ref']
     assert set(active())=={b}
@@ -218,6 +222,7 @@ def api(root):
     assert link(a)==saved and active()[a][1]==who['ref']
     assert routed()[0]['auth_user']==[a]
     run('client_delete',confirm=who['previous'],**who)
+    assert who['ref'] not in N.usage.records
     assert set(active())=={b}
     refused(run,'xray_sub',token=rows[a]['token'])
     run('client_add',name='IL-Tablet')
@@ -226,7 +231,86 @@ def api(root):
     assert 'provider-secret' not in str(N.settings())
 
 
+def statistics(root):
+    # Synthetic sing-box frames use the same field numbers as the pinned
+    # StartedService. Only authenticated users with an owner may contribute.
+    def number(v):
+        return bytes([v]) if v<128 else bytes([v%128+128])+number(v>>7)
+    def message(fields):
+        def field(k,v):
+            if isinstance(v,int):return number(k<<3)+number(v)
+            return number(k<<3|2)+number(len(v))+v
+        return b''.join(field(k,v) for k,v in fields.items())
+    def event(cid,link,at,up,down,kind=0):
+        c=message({2:b'xray',7:b'192.0.2.99',8:b'test.example.org',10:link,12:at*1000,16:up,17:down})
+        return message({1:message({1:kind,2:cid,3:c})})
+    store=root/'usage.json'
+    key='amnezia-key';other='second-key'
+    ref=N._ref(key);second=N._ref(other)
+    first,shared,foreign='a'*24,'b'*24,'c'*24
+    with patch.object(socket,'socket') as mock:
+        mock.return_value.__enter__.return_value.getsockname.return_value=('127.0.0.1',12345)
+        meter=N.XrayMeter({first:ref,shared:ref,foreign:second})
+    opts=json.loads(meter.configure('{}'))['services'][0]
+    assert opts['listen']=='127.0.0.1' and opts['secret'] and not opts['dashboard']
+    peers={'10.8.1.2':('CZ-Alex',key),'10.8.1.3':('CZ-Alex',other)}
+    traffic={key:(30,200),other:(0,0)}
+    handshake={key:(100,),other:(0,)}
+    def stats(field,n):return traffic if field=='transfer' else handshake
+    def clients():return N.client_rows(dict(rules={'CZ':'CZ'},default=None))
+    with patch.object(N,'usage',N.ClientUsage(store)),patch.object(N,'_named_peers',return_value=peers),patch.object(N,'_peer_stats',stats):
+        meter.events(event(b'1',first.encode(),90,3,7)+event(b'2',shared.encode(),112,5,10))
+        meter.events(event(b'3',foreign.encode(),81,2,4)+event(b'4',b'unknown',999,999,999))
+        meter.events(message({1:message({1:1,2:b'2',4:12,5:23})}))
+        a,b=clients()
+        assert (a['uploadBytes'],a['downloadBytes'],a['lastSeen'])==(50,240,112)
+        assert (b['uploadBytes'],b['downloadBytes'],b['lastSeen'])==(2,4,81)
+        assert a['amnezia']==dict(uploadBytes=30,downloadBytes=200,lastSeen=100)
+        assert a['xray']==dict(uploadBytes=20,downloadBytes=40,lastSeen=112,available=True)
+        assert clients()==[a,b]
+        # Close reports lifetime totals, also replayed in the next snapshot.
+        final=event(b'2',shared.encode(),112,18,35,2)
+        meter.events(final)
+        meter.events(final)
+        handshake[key]=(130,)
+        traffic[key]=(31,220)
+        a=clients()[0]
+        assert (a['uploadBytes'],a['downloadBytes'],a['lastSeen'])==(52,262,130)
+        assert a['xray']['lastSeen']==112
+        N.usage.flush()
+        assert store.stat().st_mode&0o777==0o600
+        assert all(v not in store.read_text() for v in (key,'test.example.org','192.0.2.99',first,meter.secret))
+        N.usage=N.ClientUsage(store)
+        assert clients()[0]==a
+        # AWG restart, short outage, reassignment, then a different owner's
+        # session with the same subscription. No history changes owners.
+        traffic[key]=(4,6);handshake[key]=(0,)
+        a=clients()[0]
+        assert (a['uploadBytes'],a['downloadBytes'],a['lastSeen'])==(56,268,130)
+        del traffic[key]
+        assert clients()[0]['incomplete'] and clients()[0]['downloadBytes']==268
+        traffic[key]=(4,6)
+        assert clients()[0]==a
+        meter.owners[first]=second
+        meter.events(event(b'5',first.encode(),140,13,14))
+        assert clients()[0]==a and clients()[1]['downloadBytes']==18
+        with patch.object(N,'_xray_owners',{ref}):
+            assert clients()[0]['incomplete'] and not clients()[1]['incomplete']
+        with patch.object(N,'put',side_effect=OSError()):
+            N.usage.flush()
+            assert clients()[0]['incomplete']
+        N.usage.flush()
+        assert not clients()[0]['incomplete']
+        store.write_text('broken')
+        broken=N.ClientUsage(store)
+        broken.xray(second,1,1,1)
+        broken.flush()
+        assert broken.error and store.read_text()=='broken'
+    print('PASS combined and per-transport statistics, short/long connections, replays, resets, restart, isolation, storage failures')
+
+
 if __name__=='__main__':
+    with tempfile.TemporaryDirectory() as d:statistics(Path(d))
     transform()
     with tempfile.TemporaryDirectory() as d:site(Path(d))
     with tempfile.TemporaryDirectory() as d,patch('subprocess.run',side_effect=AssertionError('Unexpected command')):

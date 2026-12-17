@@ -137,8 +137,14 @@
       if(!c.entry)entry.classList.add('mp-muted')
       const dest=clientCell('mp-dest',db.domainRouting?.enabled?'Обычный выход':'Выход',c.paused?'На паузе':target(c.code))
       if(c.paused||!c.code||!active(c.code))dest.classList.add('mp-muted')
+      if(db.xray?.some(item=>item.client===c.ref)){
+        const methods=make('small','mp-mini','Amnezia + Xray')
+        methods.title='У клиента есть подписка Xray'
+        name.append(methods)
+      }
+      if(c.incomplete)name.append(make('small','mp-mini','Неполные данные'))
       tr.append(name,make('td','mp-mono',c.address),entry,dest)
-      for(const [caption,value] of [['Скачано',traffic(c.downloadBytes)],['Отправлено',traffic(c.uploadBytes)],['Последняя связь',lastContact(c.lastHandshake)]]){
+      for(const [caption,value] of [['Скачано',traffic(c.downloadBytes)],['Отправлено',traffic(c.uploadBytes)],['Последняя связь',lastContact(c.lastSeen)]]){
         tr.append(clientCell('mp-figure',caption,value))
       }
       rows.append(tr)
@@ -806,10 +812,45 @@
     }
     return info
   }
+  function clientUsage(c){
+    const table=make('table','mp-usage')
+    table.setAttribute('aria-label','Статистика клиента')
+    const head=table.createTHead().insertRow()
+    for(const text of ['Подключение','Amnezia','Xray']){
+      const cell=make('th','',text)
+      cell.scope='col'
+      head.append(cell)
+    }
+    const body=table.createTBody()
+    for(const [label,key] of [['Скачано','downloadBytes'],['Отправлено','uploadBytes'],['Последняя связь','lastSeen']]){
+      const tr=body.insertRow()
+      const caption=make('th','',label)
+      caption.scope='row'
+      tr.append(caption)
+      for(const stats of [c.amnezia,c.xray]){
+        const td=tr.insertCell()
+        if(key==='lastSeen')td.append(lastContact(stats?.[key]))
+        else td.textContent=traffic(stats?.[key])
+      }
+    }
+    const section=make('section','mp-usage-section')
+    const refresh=bt('Обновить статистику',()=>task(async()=>{
+      const fresh=await api({op:'state'})
+      const current=fresh.clients.find(row=>row.ref===c.ref)
+      if(!current)throw Error('Не удалось найти клиента. Вернитесь к списку и обновите данные.')
+      db=fresh
+      clientCard(current)
+    },'Обновляю статистику…'))
+    section.append(table,row(txt(db.observedAt?'На '+clock(db.observedAt):''),refresh))
+    fields.append(section)
+    if(c.incomplete)detail('Часть данных недоступна. Итог может быть неполным. Попробуйте обновить статистику.')
+  }
+
   function clientCard(c){
-    screen(c.name,'Клиент Amnezia')
+    screen(c.name,'Клиент')
     summary('IP в VPN · '+c.address+'\nВход · '+(c.entry||'—')+'\nВыход · '+(c.paused?'На паузе':target(c.code)))
     fields.lastElementChild.style.whiteSpace='pre-line'
+    clientUsage(c)
     option('Скачать конфиг','Для AmneziaVPN или роутера. Адрес и порт берутся из настроек.',()=>clientConfig(c))
     const links=(db.xray||[]).filter(item=>item.client===c.ref)
     option('Подписки Xray',links.length?'Открыть подписки этого клиента.':'Подключить Xray с теми же правилами.',()=>xrayList(c.ref))

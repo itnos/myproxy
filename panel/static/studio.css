@@ -476,3 +476,17 @@ body.private{background:light-dark(#f5f7fb,#101724)}
 #mp-route-lab .mp-provider .mp-copy{margin:0;color:var(--ink);background:transparent;resize:none;line-height:21px;border:none;padding:2px 0}
 #mp-route-lab .mp-provider .mp-copy::placeholder{color:var(--soft);letter-spacing:2px}
 #mp-route-lab .mp-provider .mp-byline{gap:2px;margin:4px -5px 0;border-top:1px solid var(--edge)}
+#mp-route-lab .mp-usage-section{min-width:0;padding:4px 14px 0;background:var(--mat);border-radius:13px;border:1px solid var(--edge)}
+#mp-route-lab .mp-usage{width:100%;table-layout:fixed;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}
+#mp-route-lab .mp-usage :is(th,td){text-align:right;vertical-align:middle;padding:10px 0;border-bottom:1px solid var(--edge);overflow-wrap:anywhere}
+#mp-route-lab .mp-usage th{color:var(--soft);font-size:13px;font-weight:550;text-align:left}
+#mp-route-lab .mp-usage thead th:not(:first-child){color:var(--ac);font-size:14px;text-align:right}
+#mp-route-lab .mp-usage .mp-mini{display:block;font-size:12px;color:var(--soft)}
+#mp-route-lab .mp-usage-section .mp-byline{margin-inline:0 -6px;gap:2px}
+#mp-route-lab .mp-usage-section .mp-info{font-size:12px}
+@container mp (max-width:390px){
+  #mp-route-lab .mp-usage-section{padding-inline:9px}
+  #mp-route-lab .mp-usage{font-size:12px}
+  #mp-route-lab .mp-usage thead th:not(:first-child),#mp-route-lab .mp-usage th{font-size:12px}
+  #mp-route-lab .mp-usage-section .mp-byline :is(.mp-info,.mp-action){font-size:11px}
+}

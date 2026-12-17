@@ -1068,6 +1068,8 @@ def edit_profile(st,current,items,head,ref,new_name,replacement=None):
             if runtime_profiles()!=expected or live_files()!=current:raise RuntimeError()
         except Exception:raise P.PairError('Список изменился во время операции. Проверьте клиента в Amnezia.') from None
         raise P.PairError('Изменения отменены. Прежний список клиентов сохранён.') from None
+    if new_name is None:
+        N.usage.rekey(ref,new_ref if replacement else None)
     return dict(ok=True)
 
 def manage_client(q,st,c):

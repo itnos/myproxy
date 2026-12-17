@@ -1,6 +1,7 @@
 """Independent, fail-closed per-exit routing. No edits to Docker or Amnezia files."""
 import ipaddress as ip, json, os, re, sys, time, hashlib, subprocess
 from pathlib import Path
+import collections,threading
 _http_worker=__name__=='__main__' and sys.argv[1:]==['http-ip']
 if not _http_worker:
     import relay as R
@@ -170,24 +171,138 @@ def _peer_stats(field,count):
             continue
         result[parts[0]]=tuple(map(int,parts[1:]))
     return result
+# Stored per Amnezia public-key reference. Only byte counts, timestamps and
+# the last raw AWG counters survive restart. No addresses or flow history.
+class ClientUsage:
+    def __init__(self,path=None):
+        self.path=path
+        self.lock=threading.RLock()
+        self.writer=threading.Lock()
+        self.sample=threading.Lock()
+        self.records={}
+        self.dirty=False
+        self.error=False
+        if not path:return
+        try:
+            data=json.loads(path.read_bytes())
+            if data['version']!=1:raise ValueError()
+            for ref,r in data['clients'].items():
+                if not re.fullmatch('[a-f0-9]{24}',ref):raise ValueError()
+                for k,n in [('a',3),('x',3),('raw',2)]:
+                    v=r[k]
+                    if not isinstance(v,list) or len(v)!=n or any(type(i)!=int or i<0 for i in v):raise ValueError()
+                self.records[ref]={k:r[k] for k in ('a','x','raw')}
+            if data['boot']!=self.boot():
+                for r in self.records.values():r['raw']=[0,0]
+        except FileNotFoundError:pass
+        except Exception:
+            # Never overwrite an unreadable snapshot or break routing for stats.
+            self.records={};self.error=True;self.path=None
+    @staticmethod
+    def boot():
+        try:return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        except OSError:return ''
+    def flush(self):
+        if not self.path:return
+        with self.writer:
+            with self.lock:
+                if not self.dirty:return
+                payload=json.dumps(dict(version=1,boot=self.boot(),clients=self.records),separators=(',',':'))
+                self.dirty=False
+            try:
+                put(self.path,payload,0o600)
+                self.error=False
+            except OSError:
+                with self.lock:self.error=True;self.dirty=True
+    def row(self,ref):
+        if ref not in self.records:
+            self.records[ref]=dict(a=[0,0,0],x=[0,0,0],raw=[0,0])
+        return self.records[ref]
+    def rekey(self,ref,new_ref):
+        with self.sample,self.lock:
+            old=self.records.pop(ref,None)
+            if not old:return
+            if new_ref:
+                dest=self.row(new_ref)
+                for key in ('a','x'):
+                    dest[key][0]+=old[key][0]
+                    dest[key][1]+=old[key][1]
+                    dest[key][2]=max(dest[key][2],old[key][2])
+            self.dirty=True
+        self.flush()
+    def xray(self,ref,up,down,started):
+        with self.lock:
+            values=self.row(ref)['x']
+            if up or down or started>values[2]:
+                values[0]+=up;values[1]+=down
+                values[2]=max(values[2],started)
+                self.dirty=True
+    def amnezia(self,ref,pair,last):
+        with self.lock:
+            r=self.row(ref)
+            if pair is not None and list(pair)!=r['raw']:
+                # When a peer is recreated both native counters start at zero.
+                base=r['raw'] if all(i>=p for i,p in zip(pair,r['raw'])) else (0,0)
+                for i in (0,1):r['a'][i]+=pair[i]-base[i]
+                r['raw']=list(pair)
+                self.dirty=True
+            if last is not None and last>r['a'][2]:
+                r['a'][2]=last;self.dirty=True
+    def poll(self):
+        # Serialize periodic and user-requested reads so older counters cannot
+        # arrive out of order and be mistaken for a reset.
+        with self.sample:
+            traffic=_peer_stats('transfer',2)
+            times=_peer_stats('latest-handshakes',1)
+            for key in traffic.keys()|times.keys():
+                self.amnezia(_ref(key),traffic.get(key),times.get(key,(None,))[0])
+            return traffic,times
+    def describe(self,ref,known,handshake,connected):
+        with self.lock:
+            r=self.row(ref)
+            au,ad,at=r['a']
+            xu,xd,xt=r['x']
+        # Keep an unavailable measurement distinct from a measured zero.
+        a=dict(uploadBytes=au if known else None,downloadBytes=ad if known else None,
+               lastSeen=at if handshake is not None else None)
+        x=dict(uploadBytes=xu if connected or xt else None,downloadBytes=xd if connected or xt else None,
+               lastSeen=xt if connected or xt else None,available=connected)
+        # When just one live source is unavailable preserve the known combined
+        # amount and label it incomplete. Never substitute zero for missing data.
+        total=known or bool(xt)
+        return dict(amnezia=a,xray=x,uploadBytes=au+xu if total else None,
+                    downloadBytes=ad+xd if total else None,lastHandshake=handshake,
+                    lastSeen=max(at,xt) or (0 if connected and handshake is not None else None),
+                    incomplete=not known or handshake is None or not connected or self.error)
+
+usage=ClientUsage()
+def watch_usage():
+    while True:
+        try:
+            usage.poll()
+            usage.flush()
+        except Exception:
+            print('MyProxy: client counters unavailable',flush=True)
+        time.sleep(10)
+
+
 def client_rows(st):
     peers=_named_peers()
     if not peers:return []
     # Statistics are only collected for the admin view. Routing does not
     # depend on the counters, their availability, or the order of the peers.
-    traffic=_peer_stats('transfer',2)
-    handshakes=_peer_stats('latest-handshakes',1)
+    traffic,handshakes=usage.poll()
+    missing=_xray_owners if not (_xray_meter and _xray_meter.ready) else ()
     rows=[]
     for addr in sorted(peers,key=ip.IPv4Address):
         name,key=peers[addr]
         # Server RX is the client's upload. Keep missing values distinct from zero.
-        up,down=traffic.get(key,(None,None))
         last=handshakes.get(key,(None,))[0]
         ref=_ref(key)
         paused=ref in st.get('paused',())
         rows.append(dict(address=addr,name=name,ref=ref,paused=paused,code=classify(name,st),
                          entry=st.get('clientEntries',{}).get(ref),
-                         downloadBytes=down,uploadBytes=up,lastHandshake=last))
+                         **usage.describe(ref,key in traffic,last,ref not in missing)))
     return rows
 def namespace():
     pid,paths,port=R.netinfo(CT,INSIDE)
@@ -838,6 +953,137 @@ def apply_domains(st,pid,ns,peers):
 
 # The authenticated Xray listener is on the host loopback, never in Docker.
 # Its socket credentials and config are not exposed through the web process.
+# sing-box 1.14.9, daemon/started_service.proto. Its authenticated local
+# SubscribeConnections stream includes short-lived TCP and UDP connections.
+# Decode only the counters, opaque connection / user identifiers and start time.
+def _wire_fields(body):
+    offset=0
+    def number():
+        nonlocal offset
+        value=0
+        for shift in range(0,70,7):
+            if offset>=len(body):raise ValueError()
+            b=body[offset];offset+=1
+            value|=(b&127)<<shift
+            if not b&128:return value
+        raise ValueError()
+    while offset<len(body):
+        key=number()
+        tag,wire=key>>3,key&7
+        if not tag:raise ValueError()
+        if wire==0:yield tag,number()
+        elif wire in (1,2,5):
+            size=number() if wire==2 else (8 if wire==1 else 4)
+            end=offset+size
+            if end>len(body):raise ValueError()
+            if wire==2:yield tag,body[offset:end]
+            offset=end
+        else:raise ValueError()
+
+class XrayMeter:
+    def __init__(self,owners):
+        import secrets,socket
+        self.owners=owners
+        self.secret=secrets.token_hex(32)
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1',0))
+            self.port=sock.getsockname()[1]
+        self.seen={}
+        self.closed=collections.deque()
+        self.ready=False
+        self.stop=threading.Event()
+        self.gate=threading.Lock()
+        self.connection=None
+    def configure(self,raw):
+        model=json.loads(raw)
+        model['services']=[dict(type='api',listen='127.0.0.1',listen_port=self.port,
+                                secret=self.secret,dashboard=False)]
+        return json.dumps(model,separators=(',',':'))
+    def events(self,body,initial=False):
+        current=set() if initial else None
+        reset=False
+        for tag,value in _wire_fields(body):
+            if tag==2:reset=value==1
+            if tag!=1:continue
+            event=dict(_wire_fields(value))
+            cid=event.get(2)
+            if not isinstance(cid,bytes) or not 1<=len(cid)<=64:continue
+            if initial:current.add(cid)
+            kind=event.get(1,0)
+            old=self.seen.get(cid)
+            if kind==1:
+                if not old or old[3]:continue
+                up,down=event.get(4,0),event.get(5,0)
+                if up or down:
+                    usage.xray(old[0],up,down,0)
+                    old[1]+=up;old[2]+=down
+                continue
+            if kind not in (0,2) or 3 not in event:continue
+            c={k:v for k,v in _wire_fields(event[3]) if k in (2,10,12,13,16,17)}
+            if c.get(2)!=b'xray':continue
+            ref=self.owners.get(c.get(10,b'').decode('ascii'))
+            if not ref or (old and old[0]!=ref):continue
+            # Start, close and reconnect snapshots use lifetime totals. Count
+            # only the difference from already received updates for this ID.
+            a,b=c.get(16,0),c.get(17,0)
+            if not old:old=self.seen[cid]=[ref,0,0,False]
+            a=max(a,old[1]);b=max(b,old[2])
+            usage.xray(ref,a-old[1],b-old[2],c.get(12,0)//1000)
+            old[1:3]=a,b
+            if not old[3] and (kind==2 or c.get(13)):
+                old[3]=True
+                self.closed.append(cid)
+                # The server replays its last 1000 closed flows on reconnect.
+                if len(self.closed)>2048:self.seen.pop(self.closed.popleft(),None)
+        if initial and reset:
+            # Forget open IDs whose close events were missed during a disconnect.
+            self.seen={k:v for k,v in self.seen.items() if k in current}
+            self.closed=collections.deque(k for k in self.closed if k in current)
+    def stream(self,final=False):
+        import http.client
+        conn=http.client.HTTPConnection('127.0.0.1',self.port,timeout=.5 if final else 60)
+        if not final:self.connection=conn
+        try:
+            conn.request('POST','/daemon.StartedService/SubscribeConnections',bytes(5),{
+                'Content-Type':'application/grpc-web+proto','Authorization':'Bearer '+self.secret})
+            with conn.getresponse() as res:
+                if res.status!=200:raise ValueError()
+                initial=True
+                while final or not self.stop.is_set():
+                    header=res.read(5)
+                    if len(header)!=5 or header[0]!=0:raise ValueError()
+                    size=int.from_bytes(header[1:],'big')
+                    if size>16*1024*1024:raise ValueError()
+                    data=res.read(size)
+                    if len(data)!=size:raise ValueError()
+                    with self.gate:
+                        if not final and self.stop.is_set():return
+                        self.events(data,initial)
+                        initial=False
+                        self.ready=True
+                    if final:return
+                    # Do not keep transient connection metadata between frames.
+                    del data
+        finally:conn.close()
+    def follow(self):
+        while not self.stop.is_set():
+            try:self.stream()
+            except Exception:self.ready=False
+            self.stop.wait(.4)
+    def finish(self):
+        import socket
+        self.stop.set()
+        try:self.connection.sock.shutdown(socket.SHUT_RDWR)
+        except (AttributeError,OSError):pass
+        try:
+            # A final snapshot accounts for bytes since the last 1s update.
+            self.stream(final=True)
+        except Exception:pass
+        usage.flush()
+
+
+_xray_meter=None
+_xray_owners=set()
 _xray_proc=None
 _xray_http=None
 _xray_key=None
@@ -928,7 +1174,11 @@ def xray_ready(st):
             (_xray_http is None or _xray_http.poll() is None))
 
 def stop_xray():
-    global _xray_proc,_xray_key,_xray_http,_xray_idle
+    global _xray_proc,_xray_key,_xray_http,_xray_idle,_xray_meter,_xray_owners
+    if _xray_meter:
+        _xray_meter.finish()
+        _xray_meter=None
+    _xray_owners=set()
     for proc in (_xray_proc,_xray_http):
         if proc is None or proc.poll() is not None:continue
         proc.terminate()
@@ -949,19 +1199,21 @@ def check_xray_port():
         raise DomainError('Локальный порт 18789 занят. Проверьте, какая программа его использует.') from None
 
 def sync_xray(st,peers=None):
-    global _xray_proc,_xray_key,_xray_idle
+    global _xray_proc,_xray_key,_xray_idle,_xray_meter,_xray_owners
     if not st.get('xray') and _xray_proc is None:
         _xray_idle=False
         return
-    import socket,tempfile,transfer
+    import transfer
     try:
-        raw,bindings=xray_config(st,transfer.open_xray(st),peers)
+        links=transfer.open_xray(st)
+        raw,bindings=xray_config(st,links,peers)
         if raw is None:
             stop_xray()
             _xray_idle=bool(st.get('xray'))
             cmd('nft','delete','table','inet','mp_xray',soft=True)
             return
-        key=R.hashof(raw.encode())
+        owners={u['name']:links[u['name']]['client'] for u in json.loads(raw)['inbounds'][0]['users']}
+        key=R.hashof((raw+json.dumps(owners,sort_keys=True)).encode())
         if key==_xray_key and xray_ready(st) and cmd('nft','list','table','inet','mp_xray',soft=True):return
         exe=domain_binary()
         domain_check(cmd(exe,'check','-c','stdin',data=raw,masked=True,timeout=12,soft=True) is not None,
@@ -971,26 +1223,46 @@ def sync_xray(st,peers=None):
         nft(xray_guard(bindings))
         raw=http_start([],raw,direct_unknown=domain_enabled(st) and
                        separate_routes(st['domainRouting'])['unknown']=='direct',bindings=bindings)
-        with tempfile.TemporaryFile() as file:
-            file.write(raw.encode());file.seek(0)
-            _xray_proc=subprocess.Popen(['setpriv','--reuid=nobody','--regid=nogroup','--clear-groups',
-                '--bounding-set=-all,+net_raw','--inh-caps=+net_raw','--ambient-caps=+net_raw',
-                '--no-new-privs',str(exe),'run','-c','stdin'],cwd='/',stdin=file,
-                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-        for _ in range(80):
-            time.sleep(.05)
-            if not xray_ready(st):break
-            try:
-                with socket.create_connection(('127.0.0.1',XRAY_PORT),.2):pass
-            except OSError:continue
-            time.sleep(.05)
-            if xray_ready(st):
-                _xray_key=key
-                return
-        raise DomainError('Не удалось запустить приём Xray.')
+        try:
+            meter=XrayMeter(owners)
+            tracked=meter.configure(raw)
+        except OSError:meter=None
+        # Monitoring is optional. If the private listener fails to start,
+        # retry the exact same protected routes without the API service.
+        if meter and _start_xray(exe,tracked,st):
+            _xray_meter=meter
+            try:threading.Thread(target=meter.follow,daemon=True,name='xray-statistics').start()
+            except RuntimeError:_xray_meter=None
+        elif not _start_xray(exe,raw,st):
+            raise DomainError('Не удалось запустить приём Xray.')
+        _xray_key=key
+        _xray_owners=set(owners.values())
     except Exception:
         stop_xray()
         raise
+
+def _start_xray(exe,raw,st):
+    global _xray_proc
+    import socket,tempfile
+    with tempfile.TemporaryFile() as file:
+        file.write(raw.encode());file.seek(0)
+        _xray_proc=subprocess.Popen(['setpriv','--reuid=nobody','--regid=nogroup','--clear-groups',
+                '--bounding-set=-all,+net_raw','--inh-caps=+net_raw','--ambient-caps=+net_raw',
+                '--no-new-privs',str(exe),'run','-c','stdin'],cwd='/',stdin=file,
+                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    for _ in range(80):
+        time.sleep(.05)
+        if not xray_ready(st):break
+        try:
+            with socket.create_connection(('127.0.0.1',XRAY_PORT),.2):pass
+        except OSError:continue
+        time.sleep(.05)
+        if xray_ready(st):return True
+    if _xray_proc.poll() is None:
+        _xray_proc.kill()
+        _xray_proc.wait(timeout=2)
+    _xray_proc=None
+    return False
 
 
 def apply(st,force=False):
