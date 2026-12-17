@@ -129,7 +129,10 @@ def scenario(root):
     before=usage.describe(slot,node)['total']
     assert before['rx']>0 and before['tx']>0
     print('PASS pinned local binaries, fresh AWG peer, imported encrypted profile, HTTP and UDP via provider address',flush=True)
-    N.stop_import(slot)
+    N.save(dict(nodes={str(slot):dict(node,disabled=True)}))
+    for _ in range(2):N.sync_imports(N.settings())
+    assert not N.import_ready(slot,node)
+    N.save(dict(nodes={str(slot):node}))
     assert not http(ns,N.stub(slot)) and udp(ns)=='blocked'
     assert wire_count(vpn)==baseline
     usage=N.ExitUsage()

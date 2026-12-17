@@ -176,6 +176,23 @@ def test(base):
         stop(server)
         print('PASS VLESS, HTTP/DNS exits',expected,flush=True)
     record([1,2]);stage(['1/1','2/2'])
+    # Both credentials stay bound to their own clients. A suspended client
+    # gateway has no influence on an explicitly ordered site rule.
+    for n in (1,2):N.health.record(n,st['nodes'][str(n)],True)
+    custom=dict(policy,lists=[dict(id='site',name='Site',domains=['example.org'],subdomains=True)],
+                rules=[dict(list='site',client='',target='chain:1,2@300')])
+    st['domainRouting']=custom
+    for disabled,want in (([],['1/1','1/2']),([1],['2/2','2/2']),([1,2],[None,None]),([],['1/1','1/2'])):
+        for n in (1,2):st['nodes'][str(n)]['disabled']=n in disabled
+        raw,bindings=N.xray_config(st,rows,peers)
+        assert not set(bindings).intersection(disabled)
+        N.nft(N.xray_guard(bindings))
+        server=start(base/'entry.json',raw)
+        assert [request(1),request(2)]==want
+        assert request(1,'8.8.4.2')==(None if 1 in disabled else '1/2')
+        stop(server)
+    st['domainRouting']=policy
+    print('PASS VLESS independent switch, immediate fallback, DNS, all off and re-enable',flush=True)
     N.R.route=lambda *_:('mpawg3','8.8.9.9')
     direct=dict(st,domainRouting=dict(policy,default='direct',unknown='direct'))
     raw,bindings=N.xray_config(direct,rows,peers)

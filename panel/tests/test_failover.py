@@ -98,6 +98,97 @@ def counters():
     assert not meter.describe(1,dict(node,ip='8.8.8.8'))
     print('PASS change of day/month, meter and interface restarts, replacement')
 
+def switches(root):
+    state=copy.deepcopy(st)
+    state['domainRouting']=dict(d,rules=[dict(rules[1],target='chain:1,2,3@300')],dns=dict(servers=[2,3],delay=300))
+    for key,node in state['nodes'].items():
+        node.update(code='CZ' if key=='1' else 'IL',transport='ssh6')
+    state['nodes']['3'].update(imported='awg',transport='import')
+    state['default']='CZ'
+    N.ROOT=root;N.CONF=root/'routes.json'
+    N.health=N.ExitHealth()
+    N.dns_health=N.ExitHealth()
+    N.save(state)
+    for n in (1,2,3):
+        row=state['nodes'][str(n)]
+        N.health.record(n,row,row['ip'])
+        N.dns_health.record(n,row,True)
+    log=[]
+    def service(*args,**kw):
+        assert args[0]=='systemctl' and args[2]=='--now'
+        log.append((args[1],args[3]))
+    def apply(config,**kwargs):
+        snap=N.snapshot(config)
+        log.append((N.route_node(snap,'chain:1,2,3@300',1),N.dns_node(snap,1)))
+    def switch(n,enabled):
+        saved=N.settings()
+        result=C.run(dict(op='server_switch',id=n,rev=saved['rev'],enabled=enabled))
+        after=N.settings()
+        assert result['enabled']==enabled and after['rev']==saved['rev']+1
+        assert N.exit_off(after,n)==(not enabled)
+        assert all(after[k]==state[k] for k in ('rules','active','default','domainRouting'))
+        return after
+    def check(config,want):
+        with patch.object(N,'read_peers',return_value=client):
+            req=dict(op='domain_preview',ref=one,host='example.org',rev=config['rev'],config=config['domainRouting'])
+            assert C.domains(req)['target']==want
+        assert N.assignments(dict(config,domainRouting=dict(d,enabled=False)),client)['10.8.1.1'] is None
+        assert N.route_node(config,'country:CZ',2) is N.route_node(config,'client',1) is None
+        assert N.route_node(config,'node:1',2) is None
+    with patch.object(N,'apply',side_effect=apply),patch.object(C,'cmd',side_effect=service),\
+            patch.object(N,'namespace',return_value=(123,[],None,None)),patch.object(N,'attach'),\
+            patch.object(N,'external_ip',return_value='8.8.4.1'),patch.object(N,'dns_probe',return_value=True),\
+            patch.object(N,'start_import') as start:
+        stale=dict(op='server_switch',id=1,enabled=False,rev=state['rev'])
+        for invalid in (dict(stale,id=True),dict(stale,id=9),dict(stale,enabled=1),dict(stale,enabled=True)):
+            reject(C.run,invalid)
+        assert log==[]
+        snapshot=N.snapshot(state)
+        after=switch(1,False)
+        assert log==[(2,2),('disable','mp-tunnel@1.service')]
+        assert N.route_node(dict(after,_healthy=snapshot['_healthy']),'chain:1,2,3@300',1)==2
+        check(after,'node:2')
+        reject(C.run,stale)
+        reject(C.probe,1,after)
+        check(switch(2,False),'node:3')
+        all_off=switch(3,False)
+        check(all_off,'block')
+        assert not N.monitored(all_off) and not N.dns_nodes(all_off) and log[-1]==(None,None)
+        assert not C.subscriptions(dict(nodes={'3':dict(all_off['nodes']['3'],subscription=True)}))
+        with patch.object(N,'stop_import') as stop,patch.dict(N._imports,{3:object()},clear=True):
+            N.sync_imports(all_off)
+            stop.assert_called_once_with(3)
+            start.assert_not_called()
+        config,bindings=N.xray_config(dict(all_off,domainRouting=dict(d,enabled=False)),
+            {'a':dict(client=one,uuid=str(uuid.uuid4()),paused=False)},client)
+        assert bindings=={} and json.loads(config)['dns']['servers'][0]['tag']=='dns-closed'
+        with patch.object(N,'external_ip',side_effect=N.DomainError('test')),patch.object(C,'probe_issue',return_value='test'):
+            reject(switch,1,True)
+        assert N.settings()==all_off and log[-2]==('disable','mp-tunnel@1.service')
+        switch(3,True)
+        start.assert_called_once()
+        assert log[-1]==(3,3)
+        switch(1,True)
+        assert log[-2:]==[('enable','mp-tunnel@1.service'),(1,1)]
+        switch(2,True)
+        assert dict(N.settings(),rev=state['rev'])==state
+        before=N.settings()
+        with patch.object(N,'save',side_effect=OSError):
+            reject(switch,1,False)
+        assert N.settings()==before and log[-1]==(1,1)
+        with patch.object(C,'LEG',root/'legacy'):
+            C.LEG.touch()
+            (root/'.owner').write_text(C.R.OWNER)
+            other=copy.deepcopy(state)
+            other['nodes']['0']=dict(name='Old',builtIn=True,code='CZ',ip='8.8.8.8')
+            N.save(other)
+            switch(0,False)
+            assert log[-1]==('disable','awg-link.service')
+            with patch.object(N,'tunnel_probe'):switch(0,True)
+            assert log[-2]==('enable','awg-link.service')
+    print('PASS independent switches, no delay or direct fallback, Amnezia, Xray, DNS, rollback, stale requests, original exit')
+
+
 def import_api(tmp):
     N.ROOT=Path(tmp);N.CONF=N.ROOT/'routes.json'
     N.save(dict(active={},nodes={},rev=1,rules={},default=None,next=1))
@@ -148,4 +239,5 @@ def request_id(request):request('refresh',id=1)
 def request_token(request,info,items):request('add',token=info['token'],items=items)
 if __name__=='__main__':
     priority();counters()
+    with tempfile.TemporaryDirectory() as tmp:switches(Path(tmp))
     with tempfile.TemporaryDirectory() as directory:import_api(directory)

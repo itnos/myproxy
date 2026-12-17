@@ -25,6 +25,7 @@ Endpoint = 1.0.0.1:5500
         T.store_outbound(node,rec,source)
         assert T.open_outbound(node)==(rec,source)
         current['nodes'][str(i)]=node
+    for i in ('3','6'):current['nodes'][i]['disabled']=True
     current['next']=7
     current['dnsOrder']=[6,4,3,5,1]
     auto=dict(mode='auto')
@@ -82,6 +83,7 @@ Endpoint = 1.0.0.1:5500
     assert all(x not in json.dumps(out) for x in (private,secret,testid))
     assert all(o['action']=='same' for o in out['servers'])
     by_id={o['key']:o for o in out['servers']}
+    assert by_id['3']['disabled'] and by_id['6']['disabled']
     assert by_id['5']['imported']=='xray' and by_id['5']['subscription'] and not by_id['6']['subscription']
     # Missing DNS is automatic. It does not expand into fixed target IDs.
     old=copy.deepcopy(data)
@@ -164,6 +166,7 @@ Endpoint = 1.0.0.1:5500
         except (N.DomainError,P.PairError):pass
         else:raise AssertionError('Invalid priority accepted')
     for mutate in (lambda bad:bad['outbounds'].pop('6'),
+                   lambda bad:bad['routes']['nodes']['6'].update(disabled='false'),
                    lambda bad:bad['outbounds']['5'].update(url='file:///etc/passwd'),
                    lambda bad:bad['outbounds']['6']['profile']['config'].update(PostUp='unsafe'),
                    lambda bad:bad['routes']['domainRouting'].update(default='chain:5,7'),
@@ -222,6 +225,7 @@ Endpoint = 1.0.0.1:5500
     sel=dict(choice(['1','3','4','5','6'],['CZ']),domains=True)
     with patch.object(N,'apply'):restore(sel)
     restored=N.settings()
+    assert N.exit_off(restored,3) and N.exit_off(restored,6) and not N.exit_off(restored,5)
     assert restored['domainRouting']==dict(d,enabled=False)
     assert T.routing_info(restored)['ech'] is ech
     if ech:assert T.overview(T.serial(restored))[label].startswith('Включится вместе')
@@ -248,6 +252,7 @@ Endpoint = 1.0.0.1:5500
     with patch.object(N,'apply'):
         run('restore',confirm=P.gateway(),clients=[v['id'] for v in preview['profiles']],token=preview['token'],**move_request)
     migrated=N.settings()
+    assert N.exit_off(migrated,3) and N.exit_off(migrated,6) and not N.exit_off(migrated,5)
     assert migrated['domainRouting']==dict(d,enabled=False)
     assert migrated['dnsOrder']==current['dnsOrder']
     assert T.open_outbound(migrated['nodes']['5'])==(xray,url)

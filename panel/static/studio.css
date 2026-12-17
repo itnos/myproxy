@@ -227,6 +227,10 @@ body.private{background:light-dark(#f5f7fb,#101724)}
 #mp-route-lab .mp-label input[type=checkbox]{width:18px;height:18px;min-height:18px;flex:none}
 #mp-route-lab .mp-form .mp-label.check{display:flex;align-items:center}
 #mp-route-lab .mp-srow{min-width:0;grid-template-columns:minmax(0,1fr)}
+#mp-route-lab .mp-srow>.mp-byline{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:8px}
+#mp-route-lab .mp-srow .mp-toggle{min-height:40px;margin-block:-5px;white-space:nowrap}
+#mp-route-lab .mp-srow .mp-toggle[aria-checked=false]{color:var(--soft)}
+#mp-route-lab .mp-srow [role=status]{overflow-wrap:anywhere}
 #mp-route-lab .mp-block{color:var(--bad)}
 #mp-route-lab .mp-title,#mp-route-lab .mp-form,#mp-route-lab .mp-contents,#mp-route-lab .mp-stack{min-width:0;grid-template-columns:minmax(0,1fr)}
 #mp-route-lab button{cursor:pointer}

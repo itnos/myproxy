@@ -405,6 +405,32 @@ try:
     assert st['active']=={'CZ':1,'IL':2}
     print('PASS priority IL > DE (standby) > CZ > blocked > DE > IL with live HTTPS probes')
 
+    # The original client gateway can be switched off too. The two
+    # destinations follow their own priorities without changing prefixes.
+    multi=dict(planned,nodes={'1':dict(code='IL'),'2':dict(code='IL'),'3':{}},
+               domainRouting=dict(d,default='client',unknown='client',
+                   rules=[rule('service','chain:1,2,3@300'),rule('home','chain:2,1@120')]))
+    N.apply(multi)
+    test(1,'example.com',cz,True)
+    test(1,'local.example',il,True)
+    multi['nodes']['1']['disabled']=True
+    N.apply(multi)
+    test(1,'example.com',il,True)
+    test(1,'unlisted.example',None,True)
+    test(4,'example.com',None,True)
+    multi['nodes']['2']['disabled']=True
+    N.apply(multi)
+    test(1,'example.com',de,True)
+    test(1,'local.example',None,True)
+    multi['nodes']['3']['disabled']=True
+    N.apply(multi)
+    test(1,'example.com',None,True)
+    del multi['nodes']['1']['disabled']
+    N.apply(multi)
+    test(1,'example.com',cz,True)
+    assert multi['active']==st['active'] and multi['rules']==st['rules']
+    print('PASS exit switches bypass 300s delay, shared client and policy, all off blocks, re-enable')
+
     # DNS-only priorities. There are no explicit node rules which could
     # otherwise mask missing monitoring of a primary or standby server.
     cmd(*wan,'nft','add','table','inet','witness')

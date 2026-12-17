@@ -152,20 +152,104 @@ def add(request):
             P.clear(n)
             raise
     return {'added':n}
+def probe_issue(n,row):
+    # A failed HTTPS probe alone does not prove a disconnected VPN.
+    # Never send raw command output, profile fields or key material to a browser.
+    if row.get('imported')=='xray':
+        return 'Не удалось проверить выход через Xray. Проверьте срок подписки и адрес сервера.'
+    try:
+        def read(key):
+            answer=cmd(B/'musl',B/'awg','show',N.ifname(n),key,soft=True,masked=True,timeout=2)
+            if not answer or len(answer.splitlines())!=1:raise ValueError()
+            return answer.split()[1:]
+        last,=read('latest-handshakes')
+        last=int(last)
+        if last>0:
+            age=max(0,int(time.time())-last)
+            if age<210:
+                return 'Туннель недавно отвечал, но внешний IPv4 не подтверждён. Проверьте доступ в интернет через этот сервер.'
+            return 'Последний обмен ключами был '+str(age//60)+' мин назад. Сейчас подтвердить выход не удалось.'
+        if last==0:
+            rx,tx=map(int,read('transfer'))
+            label='Сервер'
+            if row.get('imported')=='awg':
+                endpoint,=read('endpoints')
+                host,_,port=endpoint.rpartition(':')
+                if str(ip.ip_address(host.strip('[]')))==row.get('ip') and port.isdecimal() and 0<int(port)<65536:
+                    label=host+' (UDP '+str(int(port))+')'
+            if tx>0 and rx==0:
+                hint='Проверьте, действует ли конфиг и не используется ли он на другом устройстве.' if row.get('imported') else 'Проверьте адрес и доступность UDP на обоих серверах.'
+                return label+' · AmneziaWG отправляет пакеты. С запуска туннеля принято 0 байт, обмена ключами ещё не было. '+hint
+            return label+' · AmneziaWG ещё не завершила обмен ключами. Проверьте параметры подключения.'
+    except (OSError,RuntimeError,ValueError,IndexError,TypeError,sp.SubprocessError):
+        pass
+    return 'Не удалось подтвердить внешний IPv4 и проверить состояние туннеля.'
+
 def probe(n,st):
     row=st['nodes'][str(n)]
+    require(not N.exit_off(st,n),'Сервер выключен. Сначала включите его.')
+    suffix=' Назначения не изменены.'
     if n:
-        if row.get('imported'):N.start_import(n,row)
-        pid,ns,_,_=N.namespace()
-        N.attach(n,pid,ns)
+        try:
+            if row.get('imported'):N.start_import(n,row)
+            pid,ns,_,_=N.namespace()
+            N.attach(n,pid,ns)
+        except Exception:
+            raise Reject('Не удалось подготовить туннель. Проверьте сервер и подключение Amnezia.'+suffix) from None
     try:
         if row.get('imported') or n in N.monitored(st):
             value=N.external_ip(n,None if row.get('imported') else row['ip'])
             N.health.record(n,row,value)
             return value
         N.tunnel_probe(n,row['ip'])
-    except Exception: raise Reject('Тест внешнего IPv4 не пройден. Маршруты не переключались.')
+    except Exception:
+        raise Reject(probe_issue(n,row)+suffix) from None
     return row['ip']
+
+
+def switch_server(st,n,enabled):
+    """Change only the availability of this exit. Never rewrite routing references."""
+    require(type(enabled) is bool,'Укажите, включить сервер или выключить.')
+    require(enabled==N.exit_off(st,n),'Состояние сервера уже изменилось. Обновите данные.')
+    row=dict(st['nodes'][str(n)])
+    if enabled:row.pop('disabled',None)
+    else:row['disabled']=True
+    new=dict(st,nodes={**st['nodes'],str(n):row},rev=st['rev']+1)
+    managed=not row.get('imported')
+    if not n:
+        require(row.get('builtIn') and LEG.is_file() and (LEG.parent/'.owner').read_text()==R.OWNER,
+                'Не удалось проверить исходный туннель.')
+    def service(start):
+        # Never stop the independent guard or remove routes, keys or local files.
+        unit=f'mp-tunnel@{n}.service' if n else 'awg-link.service'
+        cmd('systemctl','enable' if start else 'disable','--now',unit,timeout=55)
+    touched=False
+    try:
+        if enabled:
+            if managed:
+                touched=True
+                service(True)
+            probe(n,new)
+            if n in N.dns_nodes(new):
+                N.dns_health.record(n,row,N.dns_probe(n))
+        N.apply(new)
+        if not enabled and managed:
+            touched=True
+            service(False)
+        N.save(new)
+    except Exception as exc:
+        try:
+            if touched:service(not enabled)
+            N.apply(st,force=True)
+        except Exception:
+            raise Reject('Не удалось вернуть прежнее состояние. Проверьте туннель и маршруты.') from None
+        if isinstance(exc,(Reject,N.DomainError)):raise
+        raise Reject('Не удалось переключить сервер. Прежние настройки сохранены.') from None
+    if not enabled:
+        N.health.forget(n)
+        N.dns_health.forget(n)
+    return dict(ok=True,enabled=enabled)
+
 
 def xray_public(st):
     rows=T.open_xray(st)
@@ -315,7 +399,7 @@ def public(st):
         if entry:v['ssh']={f:entry[f] for f in ('host','port','user','fingerprint','kind','locked')}
         v['sshHosts']=[x for x in (v['ip'],v.pop('v6',None)) if x]
         if v.get('imported'):v['sshHosts']=[]
-        v['age']=None if v.get('imported') else N.status(int(k))
+        v['age']=None if v.get('imported') or v.get('disabled') else N.status(int(k))
         if v.get('ownerKey') and v.get('externalPort',0)==54000+int(k):
             v['cleanup']=P.command('leave',v['ownerKey'])
         if v.get('relocated'):
@@ -459,7 +543,7 @@ def put_imports(st,prepared,*,tested=None):
 def subscriptions(st):
     grouped={}
     for k,row in st['nodes'].items():
-        if row.get('imported') and row.get('subscription'):
+        if row.get('imported') and row.get('subscription') and not N.exit_off(st,k):
             profile,url=T.open_outbound(row)
             grouped.setdefault(url,[]).append((int(k),row,profile))
     return grouped
@@ -577,6 +661,8 @@ def domains(q):
                 if N.target_nodes(t):
                     n=N.route_node(snap,t,st['active'][code])
                     return 'node:'+str(n) if n is not None else 'block'
+                if (t=='client' or t.startswith('country:')) and N.route_node(snap,t,st['active'][code]) is None:
+                    return 'block'
                 return 'country:'+code if t=='client' else t
             def preview(config):
                 nonlocal snap
@@ -671,10 +757,11 @@ def run(q):
         if op in ('export','preview','clients_preview','clients_restore',
                   'settings_preview','settings_plan','settings_reset'):
             return T.transfer(q,st,sys.modules[__name__])
-        if op in ('activate','remove','probe'):
+        if op in ('activate','remove','probe','server_switch'):
             n=q.get('id')
             require(type(n)==int and str(n) in st['nodes'],'Нет такого узла.')
             row=st['nodes'][str(n)]; target=row['code']
+            if op=='server_switch':return switch_server(st,n,q.get('enabled'))
             if op=='probe': return {'ip':probe(n,st)}
             if op=='remove':
                 return remove_node(q,st,n)
@@ -824,7 +911,7 @@ def monitor():
                     contents=N.host_block(paths,port)
                     if put(ROOT/'fresh.nft',contents) or not cmd('nft','list','table','inet','mp_fresh',soft=True): N.nft(contents)
                 peers=N.read_peers()
-                if any(v.get('imported') and not N.import_ready(int(k),v) for k,v in st['nodes'].items()):stamp=None
+                if any(v.get('imported') and not N.exit_off(st,k) and not N.import_ready(int(k),v) for k,v in st['nodes'].items()):stamp=None
                 st=N.snapshot(st)
                 value=(pid,st['rev'],st['_healthy'],N.assignments(st,peers),peers if N.domain_enabled(st) or st.get('xray') else None)
                 if N.domain_enabled(st) and not N.domain_ready(ns):stamp=None

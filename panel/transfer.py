@@ -677,6 +677,10 @@ def route_plan(data,st,c,*,local):
         # This is the order the servers were added in, not a list of fixed DNS routes.
         remapped=[ids[n] for n in N.dns_order(old)]
         if 'dnsOrder' in old or remapped!=N.dns_order(fresh):fresh['dnsOrder']=remapped
+    for oldn,n in ids.items():
+        off=old['nodes'][str(oldn)].get('disabled',False)
+        check(type(off) is bool,'Проверьте состояние сервера в резервной копии.')
+        if off:fresh['nodes'][str(n)]['disabled']=True
     for key,val in old['active'].items():
         check(type(val) is int and val in ids and fresh['nodes'][str(ids[val])]['code']==key,'Не найден активный узел.')
         fresh['active'][c.code(key)]=ids[val]
@@ -733,7 +737,7 @@ def recover(st):
             if files is not None:
                 N.path(n).mkdir(mode=0o700)
                 for name in LINK_FILES:N.put(N.path(n)/name,files[name])
-                P.start(n)
+                if not N.exit_off(st,n):P.start(n)
         N.apply(st,force=True)
     journal().unlink()
 def replace_settings(st,fresh,links,keep,reset=False):
@@ -766,7 +770,7 @@ def replace_settings(st,fresh,links,keep,reset=False):
             if str(n) not in keep:
                 P.check_slot({'nodes':{}},n)
                 P.configure(*pair)
-                P.start(n)
+                if not N.exit_off(fresh,n):P.start(n)
         for key,node in fresh['nodes'].items():
             if node.get('imported') and key not in keep:P.check_slot({'nodes':{}},int(key))
         N.apply(fresh)
@@ -800,7 +804,7 @@ def compare_nodes(st,source,peers,access=None,profiles=None):
             except P.PairError:same_keys=False
         else:same_keys=key in current and current[key]==peers.get(key)
         identical=same_keys and all(st['nodes'][key].get(f)==node[f] for f in ('code','name','ip','v6','transport'))
-        if identical:
+        if identical and N.exit_off(st,key)==N.exit_off(source,key):
             action='activate' if primary and previous!=int(key) else 'same'
             matches=[]
         else:action='replace' if matches else 'add'
@@ -814,6 +818,7 @@ def compare_nodes(st,source,peers,access=None,profiles=None):
                          action=action,conflicts=matches,
                          differentKeys=key in st['nodes'] and not same_keys,
                          switches=server_label(other) if primary and other and previous!=int(key) else None)
+        if node.get('disabled'):result[key]['disabled']=True
         if node.get('imported'):
             result[key].update(imported=node['imported'],subscription=node['subscription'])
     return result
@@ -848,7 +853,7 @@ def merge_selection(selection,st,source,options,links,c):
             fresh['next']=max(fresh['next'],int(key)+1)
         if opt['primary'] and opt['action']!='access':fresh['active'][node['code']]=int(key)
         changed.append(dict(name=server_label(node),action=opt['action'],primary=opt['primary'],sshKind=opt['sshKind'],
-                            replaced=[server_label(st['nodes'][k]) for k in opt['conflicts']]))
+                            disabled=N.exit_off(source,key),replaced=[server_label(st['nodes'][k]) for k in opt['conflicts']]))
     if servers:
         # A partial restore preserves local history and appends the imported
         # servers in their original order, independently of checkbox order.
@@ -1019,7 +1024,7 @@ def transfer(q,st,c):
         for pair in links:
             made.append(pair[0])
             P.configure(*pair)
-            P.start(pair[0])
+            if not N.exit_off(fresh,pair[0]):P.start(pair[0])
         check(live_files()==previous,'Список клиентов изменился. Проверьте копию заново.')
         changed=True
         write_files(files)

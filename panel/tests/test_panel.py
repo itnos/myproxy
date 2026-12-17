@@ -90,7 +90,7 @@ def main():
             for op in ('client_delete','client_prepare','addresses'):
                 assert api('manage',op=op).status_code==403 and api('transfer',op=op).status_code==403
                 assert api('transfer',op=op,password=pw).status_code==200 and 'password' not in send.call_args.args[0]
-            for op in ('client_add','client_rename','client_pause','client_resume','client_rotate'):
+            for op in ('client_add','client_rename','client_pause','client_resume','client_rotate','server_switch'):
                 assert api('manage',op=op).status_code==200
                 assert api('manage',who=second,op=op).status_code==401
         with patch.object(W.ingress,'site_name',return_value='vpn.example.com'):

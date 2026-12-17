@@ -367,11 +367,18 @@ def client_rows(st):
 def namespace():
     pid,paths,port=R.netinfo(CT,INSIDE)
     return pid,['nsenter','-t',str(pid),'-n'],paths,port
+def exit_off(st,n):
+    return st.get('nodes',{}).get(str(n),{}).get('disabled') is True
+
 def assignments(st,peers):
     result={}
     for addr,(name,ident) in peers.items():
         code=classify(name,st)
-        result[addr]=None if ident in st.get('paused',()) else st['active'].get(code)
+        gateway=st['active'].get(code)
+        # With site rules, retain the client's identity. Each matching rule
+        # independently chooses its own eligible exit or rejects the traffic.
+        blocked=ident in st.get('paused',()) or (not domain_enabled(st) and exit_off(st,gateway))
+        result[addr]=None if blocked else gateway
     return result
 def classifier(choices):
     # A private nft table in the network namespace sees the /32 before Docker SNAT.
@@ -505,7 +512,8 @@ def _identity(n,row):
 
 def monitored(st):
     expected={n for t in fixed_targets(st) for n in target_nodes(t)} if domain_enabled(st) else set()
-    return expected | {int(k) for k,v in st.get('nodes',{}).items() if v.get('imported')}
+    expected.update(int(k) for k,v in st.get('nodes',{}).items() if v.get('imported'))
+    return {n for n in expected if not exit_off(st,n)}
 
 CHECK_SECONDS=30
 RETURN_SECONDS=120
@@ -580,7 +588,7 @@ def dns_policy(st):
 def dns_nodes(st):
     policy=dns_policy(st)
     if not policy:return set()
-    return set(policy['servers']) | set(st['active'].values())
+    return {n for n in set(policy['servers']) | set(st['active'].values()) if not exit_off(st,n)}
 
 def dns_probe(n):
     # The socket is pinned before any packet is sent. Never call the host
@@ -612,23 +620,24 @@ def dns_key(primary,policy):
 def applied_dns(st,primary):
     if primary is None:return None
     policy=dns_policy(st)
-    return _applied.get(dns_key(primary,policy)) if policy else primary
+    n=_applied.get(dns_key(primary,policy)) if policy else primary
+    return None if exit_off(st,n) else n
 
 def dns_node(st,primary):
     if type(primary) is not int or not 0<=primary<=220:return None
     policy=dns_policy(st)
-    if not policy:return primary
+    if not policy:return None if exit_off(st,primary) else primary
     order=(primary,*(n for n in policy['servers'] if n!=primary))
     if any(type(n) is not int or not 0<=n<=220 or str(n) not in st['nodes'] for n in order):return None
     live=snapshot(st)['_healthy']['dns']
-    return select_available(live,dns_key(primary,policy),order,policy['delay'])
+    return select_available(live,dns_key(primary,policy),order,policy['delay'],st)
 
-def select_available(live,key,ids,delay):
+def select_available(live,key,ids,delay,st):
     previous=_applied.get(key,ids[0])
     # Keep a previously selected path while its failure timer runs. A new
     # selection always needs a successful probe, even if a different path
     # is still within its own grace period.
-    return next((n for n in ids if n in live[delay] and (n==previous or n in live['responding'])),None)
+    return next((n for n in ids if not exit_off(st,n) and n in live[delay] and (n==previous or n in live['responding'])),None)
 
 def observed(tracker,expected,st):
     with tracker.lock:
@@ -826,11 +835,11 @@ def route_node(st,target,client):
     elif target_nodes(target):
         ids=target_nodes(target)
         if not all(str(i) in st['nodes'] for i in ids):return None
-        n=select_available(snapshot(st)['_healthy'],target,ids,target_delay(target))
+        n=select_available(snapshot(st)['_healthy'],target,ids,target_delay(target),st)
     else:n=None
     if n is not None:
         need(type(n) is int and (0<=n<=220 or n==DIRECT and target=='direct'),'Node ID')
-    return n
+    return None if exit_off(st,n) else n
 
 def domain_config(st,peers):
     st=snapshot(st)
@@ -849,13 +858,13 @@ def domain_config(st,peers):
             if n==DIRECT and guard:
                 # Unique hand-off per client's actual gateway. Never let
                 # another owner's fallback or a direct dial replace it.
-                n=('ech',client)
+                n=('ech',route_node(st,'client',client))
             sources.setdefault(n,[]).append(addr+'/32')
         for n,addresses in sources.items():
             action=reject
             if isinstance(n,tuple):
                 client=n[1]
-                if type(client) is int and 0<=client<=220 and str(client) in st['nodes']:
+                if client is None or (type(client) is int and 0<=client<=220 and str(client) in st['nodes']):
                     # If sniffing timed out before a name could be matched,
                     # a later TLS parse alone cannot authorize direct access.
                     prefix='ech' if match else 'ech-unknown'
@@ -1723,7 +1732,7 @@ def xray_config(st,rows,clients=None):
         tag='resolver'+str(n)
         dns.append(dict(type='udp',tag=tag,server='1.1.1.1',detour='exit'+str(n)))
         resolve.append(dict(auth_user=who,action='resolve',strategy='ipv4_only',server=tag,disable_cache=True))
-    if dns_policy(config):
+    if dns_policy(config) or not dns:
         # Never let sing-box pick another owner's resolver, the default
         # interface or the OS resolver when all exits are down.
         dns.insert(0,dict(type='hosts',tag='dns-closed',path=['/dev/null']))
@@ -1964,9 +1973,9 @@ def start_import(n,node):
 
 def sync_imports(st):
     for n in list(_imports):
-        if n not in _trials and not st['nodes'].get(str(n),{}).get('imported'):stop_import(n)
+        if n not in _trials and (exit_off(st,n) or not st['nodes'].get(str(n),{}).get('imported')):stop_import(n)
     for k,node in st['nodes'].items():
-        if node.get('imported'):
+        if node.get('imported') and not exit_off(st,k):
             try:start_import(int(k),node)
             except Exception:
                 # No direct recovery path. Keep unrelated exits independent.
@@ -1986,6 +1995,7 @@ def apply(st,force=False):
         data=classifier(assignments(st,peers))
         nft(data,ns,check=True)
     for n in (set(st['active'].values())|monitored(st)|dns_nodes(st))-{0}:
+        if exit_off(st,n):continue
         if cmd(*ns,'ip','link','show','dev',b(n),soft=True) is None or force:
             attach(n,pid,ns)
     if domain_enabled(st):

@@ -167,6 +167,15 @@ def run(folder):
     probe([],N.src(n),target)
     assert direct_packets(wan)==before
     print('PASS imported Shadowsocks AEAD carries TCP and UDP via veth and bound interface',flush=True)
+    paused=dict(nodes={str(n):dict(node,disabled=True)})
+    for _ in range(2):N.sync_imports(paused)
+    assert not N.import_ready(n,node)
+    probe(ns,N.stub(n),None)
+    assert direct_packets(wan)==before
+    N.sync_imports(dict(nodes={str(n):node}))
+    probe(ns,N.stub(n),target)
+    assert direct_packets(wan)==before
+    print('PASS Xray administrative stop, no automatic restart, resume',flush=True)
     server.terminate()
     server.wait(4)
     probe(ns,N.stub(n),None)
