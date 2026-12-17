@@ -1,5 +1,6 @@
 """Root-only operations behind a local Unix socket. Never accepts shell code."""
-import base64, hashlib, ipaddress as ip, json, os, pwd, re, secrets, socket, socketserver, threading, subprocess as sp, time, sys
+import base64, fcntl, hashlib, ipaddress as ip, json, os, pwd, re, secrets, socket, socketserver, tempfile, threading, subprocess as sp, time, sys
+from pathlib import Path
 import network as N
 import reverse as P
 import transfer as T
@@ -253,6 +254,106 @@ def run(q):
         else: raise Reject('Неизвестная операция.')
         update(st)
         return {'ok':True}
+WEB_UNIT='myproxy-web.service'
+WEB_CHECK='http://127.0.0.1:18787/private/admin.js'
+WEB_ATTEMPTS=Path('/run/myproxy-web-restarts.json')
+
+def web_error():
+    # Exercise the real session check without cookies, credentials, nginx or DNS.
+    result=sp.run(['/usr/bin/curl','-q','--noproxy','*','--connect-timeout','1','--max-time','2',
+                   '-s','-o','/dev/null','-w','%{http_code}',WEB_CHECK],
+                  capture_output=True,timeout=4)
+    if result.returncode in (7,28,52,56):return 'curl '+str(result.returncode)
+    # A broken local probe is not evidence that the web service needs restarting.
+    result.check_returncode()
+    if result.stdout!=b'401':return 'HTTP '+str(int(result.stdout))
+    return None
+
+def web_instance():
+    result=sp.check_output(['systemctl','show','-p','ActiveState,SubState,InvocationID',WEB_UNIT],
+                           stderr=sp.DEVNULL,text=True,timeout=4)
+    unit=dict(line.split('=',1) for line in result.splitlines() if '=' in line)
+    if unit.get('ActiveState')=='active' and unit.get('SubState')=='running':
+        return unit.get('InvocationID') or None
+
+def web_defaults():
+    # Browser-only upgrades may predate the v1.3.3 installer fix. Never replace
+    # an existing Gunicorn configuration or make the service's home writable.
+    config=BASE/'gunicorn.conf.py'
+    if config.exists() or config.is_symlink():return
+    options=sp.check_output(['/usr/bin/gunicorn','--help'],stderr=sp.DEVNULL,timeout=6)
+    if b'--no-control-socket' not in options:return
+    with tempfile.NamedTemporaryFile(dir=BASE,prefix='.mp-gunicorn-') as f:
+        f.write(b'control_socket_disable = True\n')
+        f.flush()
+        os.fchmod(f.fileno(),0o644)
+        try:os.link(f.name,config)
+        except FileExistsError:pass
+
+class WebWatchdog:
+    interval=15
+    def __init__(self):
+        self.reset()
+        self.recovering=self.limited=False
+    def reset(self):
+        self.instance=None
+        self.failures=0
+    def tick(self):
+        if busy.locked() or U.running() or T.journal().exists():return self.reset()
+        error=web_error()
+        if not error:
+            if self.recovering:print('MyProxy web: responding again',flush=True)
+            self.recovering=self.limited=False
+            return self.reset()
+        instance=web_instance()
+        if not instance:return self.reset()  # Respect an explicit stop.
+        with U.LOCK.open('a') as install:
+            try:fcntl.flock(install,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:return self.reset()
+            if not busy.acquire(False):return self.reset()
+            try:
+                # Never hold the routing lock while waiting for HTTP or systemd.
+                if not lock.acquire(False):return self.reset()
+                try:
+                    if U.running() or T.journal().exists():return self.reset()
+                finally:lock.release()
+                if instance!=self.instance:
+                    self.reset()
+                    self.instance=instance
+                self.failures+=1
+                if self.failures>=3:self.recover(error)
+            finally:busy.release()
+    def recover(self,error):
+        # Persist the budget across controller restarts, but not a reboot.
+        now=time.monotonic()
+        history=json.loads(WEB_ATTEMPTS.read_text()) if WEB_ATTEMPTS.exists() else []
+        recent=[t for t in history if 0<=now-t<900]
+        if len(recent)>=2 or (recent and now-recent[-1]<120):
+            if not self.limited:print('MyProxy web: restart limit reached, monitoring continues',flush=True)
+            self.limited=True
+            return
+        try:web_defaults()
+        except (OSError,sp.SubprocessError):
+            print('MyProxy web: could not apply optional Gunicorn setting',flush=True)
+        if self.instance!=web_instance():return self.reset()
+        U.replace(WEB_ATTEMPTS,json.dumps(recent+[now]).encode())
+        self.reset()
+        self.recovering=True
+        self.limited=False
+        print('MyProxy web: three failed checks, trying to restart',WEB_UNIT,error,flush=True)
+        sp.run(['systemctl','--job-mode=fail','try-restart',WEB_UNIT],timeout=110,check=True,
+               stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+    def watch(self):
+        delay=self.interval
+        while True:
+            time.sleep(delay)
+            started=time.monotonic()
+            try:self.tick()
+            except Exception as exc:
+                self.reset()
+                print('MyProxy web: monitoring error',type(exc).__name__,flush=True)
+            delay=max(1,self.interval-(time.monotonic()-started))
+
 def monitor():
     stamp=None; ticks=0; renewal=0
     while True:
@@ -301,4 +402,5 @@ if __name__=='__main__':
         os.chown(SOCK,0,pwd.getpwnam('myproxy').pw_gid)
         os.chmod(SOCK,0o660)
         threading.Thread(target=monitor,daemon=True).start()
+        threading.Thread(target=WebWatchdog().watch,daemon=True,name='web-watchdog').start()
         server.serve_forever()

@@ -157,9 +157,23 @@
   let changing=false
   if (location.hash) history.replaceState(null,'','/')
   async function login(data) {
-    const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json','X-MP':'1'},body:JSON.stringify(data)})
+    const request=new AbortController()
+    const timeout=setTimeout(()=>request.abort(),15000)
+    let r,j
+    try {
+      r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json','X-MP':'1'},body:JSON.stringify(data),signal:request.signal})
+      if(r.status>=500) throw Error()
+      if(r.status!==429) j=await r.json()
+    } catch {
+      // The server may have saved the new password before the connection failed.
+      // Never replay a password change automatically.
+      if(changing){
+        changeMode(false)
+        throw Error('Не удалось подтвердить смену пароля. Через минуту попробуйте войти с новым паролем.')
+      }
+      throw Error('Панель не отвечает. Проверьте соединение и попробуйте войти через минуту.')
+    } finally { clearTimeout(timeout) }
     if(r.status===429) throw Error('Слишком много попыток. Повторите позже.')
-    const j=await r.json()
     if(!r.ok) {
       if (changing && r.status===401) changeMode(false)
       throw Error(j.error||'Проверьте данные входа.')
@@ -195,6 +209,7 @@
     const pass=el('password').value
     if(changing && pass!==el('repeat').value) return notice('error','Пароли не совпадают.')
     el('enter').disabled=true
+    say('enter',changing?'Сохраняю пароль…':'Проверяю вход…')
     try{
       const result=await login(changing
         ? {action:'change',password:pass,confirm:el('repeat').value}
@@ -203,6 +218,9 @@
       el('form').reset()
       location.replace('/private/admin.html')
     }catch(e){notice('error',e.message||'Не удалось войти.')}
-    finally{el('enter').disabled=false}
+    finally{
+      el('enter').disabled=false
+      say('enter',changing?'Сохранить и войти':'Войти')
+    }
   }
 })()
