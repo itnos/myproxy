@@ -270,7 +270,7 @@
     const sel=select('Направление',[['','Блокировка'],...locations()],db.default||'')
     const count=db.clients.filter(c=>!/^[^\s-]*-/.test(c.name.trim())).length
     summary('Сейчас — '+target(db.default)+'. Затронуто клиентов — '+count+'.')
-    detail('Неизвестный префикс блокируется. При падении выбранного выхода переключения на Россию нет.')
+    detail('Неизвестный префикс блокируется. Если выбранный сервер выхода недоступен, прямой выход в интернет остаётся закрытым.')
     main('Применить',()=>change({op:'default',code:sel.value||null},'Обновлён маршрут без префикса.'))
   }
   function editRule(old){
