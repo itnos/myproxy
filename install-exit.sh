@@ -1,5 +1,5 @@
 #!/bin/bash
-# MyProxy v1.1.2. Only verified regular files are materialized.
+# MyProxy v1.1.3. Only verified regular files are materialized.
 set -euo pipefail
 umask 077
 if [[ ${1:-} != --check ]]; then export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; fi
@@ -22,7 +22,7 @@ else
 fi
 trap 'rm -rf -- "$dir"' EXIT
 cd "$dir"
-archive='https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.1.2'
+archive='https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.1.3'
 if command -v curl >/dev/null; then
   curl -q --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 --max-filesize 4194304 -fsSL "$archive" -o source.tar.gz
 else
@@ -49,7 +49,7 @@ with tarfile.open('source.tar.gz','r:gz') as arc:
         path.parent.mkdir(parents=True,exist_ok=True)
         path.write_bytes(data)
 if files:raise SystemExit('Missing files: '+str(list(files)))
-print('PASS MyProxy v1.1.2 SHA-256')
+print('PASS MyProxy v1.1.3 SHA-256')
 PY
 if [[ ${1:-} = --check ]]; then exit 0; fi
 [[ "$#" -ge 3 && -t 0 ]] || { echo 'Используйте команду из панели в интерактивной консоли выходного VPS.'; exit 1; }

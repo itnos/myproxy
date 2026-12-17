@@ -39,12 +39,21 @@
       <div id="mpl-quick" class="mp-quick" aria-label="Примеры имён"></div>
     </div>
     <div id="mpl-message" role="status" class="mp-readout" hidden></div>
-<div class="mp-plate mp-section"><div class="mp-byline"><div><h2>Выход без префикса</h2><p class="mp-sub" id="mpl-default"></p></div><div class="mp-rack"><button class="mp-action" id="mpl-change">Изменить выход</button><button id="mpl-transfer">Перенос и копия</button><button id="mpl-refresh">Обновить</button><button id="mpl-logout">Выйти</button></div></div></div>
+<div class="mp-plate mp-section"><div class="mp-byline"><div><h2>Выход без префикса</h2><p class="mp-sub" id="mpl-default"></p></div><div class="mp-rack"><button class="mp-action" id="mpl-change">Изменить выход</button><button id="mpl-transfer">Перенос и копия</button><button id="mpl-refresh">Обновить данные</button><button id="mpl-logout">Выйти</button></div></div></div>
 <div class="mp-panels">
 <section class="mp-plate mp-section"><div class="mp-split"><h2>Префиксы</h2><button id="mpl-plusrule" class="mp-action">+ Префикс</button></div><div id="mpl-rules"></div><div class="mp-note">Неизвестный префикс блокирует выход. Для кодов используйте латиницу.</div></section>
-<section class="mp-plate mp-section"><div class="mp-split"><h2>Серверы</h2><button id="mpl-add" class="mp-action">+ Добавить сервер</button></div><div id="mpl-servers"></div><div class="mp-note">При обрыве прямой выход закрыт. Переключение на резерв выполняется вручную.</div></section>
+<section class="mp-plate mp-section"><div class="mp-split"><h2>Серверы</h2><button id="mpl-add" class="mp-action">+ Добавить сервер</button></div><div id="mpl-servers"></div><div class="mp-note">Когда связь вернётся, туннель подключится к тому же серверу автоматически. При обрыве прямой выход закрыт. Резерв включается вручную.</div></section>
 </div>
-<section class="mp-plate mp-section"><div class="mp-split"><h2>Клиенты Amnezia</h2><span class="mp-info" id="mpl-count"></span></div><div id="mpl-clients" class="mp-list"></div></section>
+<section class="mp-plate mp-section">
+  <div class="mp-split"><h2 id="mpl-clients-title">Клиенты Amnezia</h2><span class="mp-info" id="mpl-count"></span></div>
+  <table class="mp-peers" id="mpl-peer-table" aria-labelledby="mpl-clients-title" aria-describedby="mpl-stats-note">
+    <thead><tr><th scope="col">Имя клиента</th><th scope="col">IP в VPN</th><th scope="col">Выход</th><th scope="col">Скачано</th><th scope="col">Отправлено</th><th scope="col">Последняя связь</th></tr></thead>
+    <tbody id="mpl-clients"></tbody>
+  </table>
+  <p id="mpl-empty" class="mp-info" hidden></p>
+  <div class="mp-note" id="mpl-stats-note">Трафик указан со стороны клиента. При перезапуске AmneziaWG счётчики могут сброситься. Последняя связь показывает время обмена ключами по часам вашего устройства.</div>
+</section>
+<div class="mp-info" id="mpl-version"></div>
 </section>
 <section class="mp-flow" id="mpl-flow" hidden><div class="mp-contents"><div class="mp-byline"><button class="mp-back" id="mpl-back">← К маршрутам</button><span class="mp-mini" id="mpl-step"></span></div><h1 id="mpl-title"></h1><div class="mp-plate mp-form" id="mpl-fields"></div>
 <div class="mp-error" role="alert" id="mpl-error" hidden></div><div class="mp-info" role="status" id="mpl-wait"></div></div></section>

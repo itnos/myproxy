@@ -98,6 +98,8 @@ def probe(n,st):
 def public(st):
     out=json.loads(json.dumps(st))
     out['pending']=P.view()
+    try:out['version']=json.loads((N.BASE/'repository.json').read_text())['ref']
+    except (OSError,ValueError,KeyError,TypeError):out['version']=None
     out['ingress6']=None
     try:
         source=ip.IPv6Address(R.route('-6','2606:4700:4700::1111')[1])
@@ -112,11 +114,12 @@ def public(st):
             cfg=json.loads((path(int(k))/'settings.json').read_text())
             v['move']=P.command('move',k,cfg['transport'],cfg.get('v6') or cfg['v4'],v['ownerKey'])
     try:
-        peers=N.read_peers()
+        clients=N.client_rows(st)
         pid,ns,paths,port=N.namespace()
         N.guard_legacy(st,paths,port)
         live=cmd(*ns,'nft','list','table','inet','mp_select',soft=True)
-        out['clients']=[dict(address=addr,name=name,ref=ref,code=N.classify(name,st)) for addr,(name,ref) in sorted(peers.items())]
+        out['clients']=clients
+        out['observedAt']=int(time.time())
         out['sync']=bool(live and (ROOT/'sync').exists() and time.time()-(ROOT/'sync').stat().st_mtime<35)
     except Exception:
         out.update(sync=False,clients=[])

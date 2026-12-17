@@ -93,7 +93,51 @@
     el('end-ico').setAttribute('href',route?'#mpl-globe':'#mpl-lock')
     for(const btn of el('quick').querySelectorAll('button'))press(btn,s===btn.dataset.name)
   }
-  function render(msg){
+  const byteFormat=new Intl.NumberFormat('ru-RU',{maximumFractionDigits:2})
+  function traffic(bytes){
+    if(!Number.isFinite(bytes)||bytes<0)return '—'
+    const units=['Б','кБ','МБ','ГБ','ТБ','ПБ','ЭБ']
+    let i=0
+    while(bytes>=1000&&i<units.length-1){bytes/=1000;i++}
+    return byteFormat.format(bytes)+'\u00a0'+units[i]
+  }
+  const handshakeDate=new Intl.DateTimeFormat('ru-RU',{day:'2-digit',month:'2-digit',year:'2-digit'})
+  function lastContact(t){
+    if(t===0)return make('span','mp-mini','Нет обмена')
+    if(!Number.isSafeInteger(t)||t<0||t>8640000000000)return make('span','','—')
+    const date=new Date(t*1000)
+    const stamp=make('time','',clock(t))
+    stamp.dateTime=date.toISOString()
+    stamp.title=date.toLocaleString('ru-RU')
+    stamp.append(make('small','mp-mini',handshakeDate.format(date)))
+    return stamp
+  }
+  function renderClients(){
+    const body=el('clients'), rows=document.createDocumentFragment()
+    const n=db.clients.length
+    say('count','Всего '+n+(db.observedAt?' · данные на '+clock(db.observedAt):''))
+    say('version',db.version?'MyProxy '+db.version:'')
+    el('peer-table').hidden=!n
+    el('stats-note').hidden=!n
+    notice('empty',n?'':db.sync?'В Amnezia пока нет клиентов.':'Не удалось получить список клиентов.')
+    for(const c of db.clients){
+      const tr=make('tr')
+      const name=make('th','mp-client-name',c.name)
+      name.scope='row'
+      const dest=make('td','mp-dest',target(c.code))
+      if(!c.code||!active(c.code))dest.classList.add('mp-muted')
+      tr.append(name,make('td','mp-mono',c.address),dest)
+      for(const [caption,value] of [['Скачано',traffic(c.downloadBytes)],['Отправлено',traffic(c.uploadBytes)],['Последняя связь',lastContact(c.lastHandshake)]]){
+        const cell=make('td','mp-figure'),label=make('span','mp-caption',caption)
+        label.setAttribute('aria-hidden','true')
+        cell.append(label,value)
+        tr.append(cell)
+      }
+      rows.append(tr)
+    }
+    body.replaceChildren(rows)
+  }
+  function render(msg,keepPosition=false){
     el('admin').hidden=false;el('flow').hidden=true;fields.replaceChildren()
     say('gateway',location.hostname)
     say('sync',db.sync?'Правила применены':'Проверьте вход Amnezia')
@@ -143,14 +187,10 @@
       line.append(acts); servers.append(line)
     }
     if(!Object.keys(db.nodes).length)servers.append(txt('Добавьте первый выходной VPS.'))
-    const clients=el('clients');clients.replaceChildren()
-    say('count',String(db.clients.length)+' · сверка каждые 5 секунд')
-    for(const c of db.clients){
-      clients.append(row(make('span','',c.name),make('span','mp-mono',c.address),make('span','mp-mini',target(c.code))))
-    }
-    window.scrollTo(0,0)
+    renderClients()
+    if(!keepPosition)window.scrollTo(0,0)
   }
-  async function load(msg){db=await api({op:'state'});render(msg)}
+  async function load(msg,keepPosition=false){db=await api({op:'state'});render(msg,keepPosition)}
   const change=(req,msg)=>task(async()=>{await api(req);await load(msg)},'Применяю и проверяю…')
   function editDefault(){
     screen('Выход без префикса','Для всех имён без кода')
@@ -367,7 +407,10 @@
   el('name').oninput=preview
   el('logout').onclick=logout
   el('back').onclick=()=>task(()=>load())
-  el('refresh').onclick=()=>task(()=>load())
+  el('refresh').onclick=()=>task(async()=>{
+    say('refresh','Обновляю…')
+    try{await load('',true)}finally{say('refresh','Обновить данные')}
+  })
   el('plusrule').onclick=()=>editRule()
   el('change').onclick=editDefault
   el('add').onclick=()=>onboard()

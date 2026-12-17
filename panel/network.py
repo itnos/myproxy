@@ -1,5 +1,5 @@
 """Independent, fail-closed per-exit routing. No edits to Docker or Amnezia files."""
-import ipaddress as ip, json, os, re, sys, time, hashlib
+import ipaddress as ip, json, os, re, sys, time, hashlib, subprocess
 from pathlib import Path
 import relay as R
 from relay import cmd, need, put
@@ -133,7 +133,7 @@ def classify(name,st):
         return st['rules'].get(match[1].upper())
     if re.match(r'^[^\s-]*-',name): return None
     return st['default']
-def read_peers():
+def _named_peers():
     rows=json.loads(cmd('docker','exec',CT,'sh','-c','if test -s "$1"; then cat "$1"; else echo "[]"; fi','read',FOLDER+'/clientsTable',masked=True))
     allowed=cmd('docker','exec',CT,'awg','show',AWGIF,'allowed-ips',masked=True)
     addr={}
@@ -147,8 +147,41 @@ def read_peers():
         if key in addr:
             name=(row.get('userData') or {}).get('clientName')
             if isinstance(name,str) and name.strip():
-                peers[addr[key]]=(name[:128],hashlib.sha256(key.encode()).hexdigest()[:12])
+                peers[addr[key]]=(name[:128],key)
     return peers
+def _ref(key):
+    return hashlib.sha256(key.encode()).hexdigest()[:12]
+def read_peers():
+    return {addr:(name,_ref(key)) for addr,(name,key) in _named_peers().items()}
+def _peer_stats(field,count):
+    # Never request 'dump': it also contains private and preshared keys.
+    try:
+        text=cmd('docker','exec',CT,'awg','show',AWGIF,field,masked=True,soft=True,timeout=3)
+    except (OSError,subprocess.TimeoutExpired,UnicodeError):
+        return {}
+    result={}
+    for line in (text or '').splitlines():
+        parts=line.split()
+        if len(parts)!=count+1 or not all(re.fullmatch('[0-9]{1,20}',v) for v in parts[1:]):
+            continue
+        result[parts[0]]=tuple(map(int,parts[1:]))
+    return result
+def client_rows(st):
+    peers=_named_peers()
+    if not peers:return []
+    # Statistics are only collected for the admin view. Routing does not
+    # depend on the counters, their availability, or the order of the peers.
+    traffic=_peer_stats('transfer',2)
+    handshakes=_peer_stats('latest-handshakes',1)
+    rows=[]
+    for addr in sorted(peers,key=ip.IPv4Address):
+        name,key=peers[addr]
+        # Server RX is the client's upload. Keep missing values distinct from zero.
+        up,down=traffic.get(key,(None,None))
+        last=handshakes.get(key,(None,))[0]
+        rows.append(dict(address=addr,name=name,ref=_ref(key),code=classify(name,st),
+                         downloadBytes=down,uploadBytes=up,lastHandshake=last))
+    return rows
 def namespace():
     pid,paths,port=R.netinfo(CT,INSIDE)
     return pid,['nsenter','-t',str(pid),'-n'],paths,port

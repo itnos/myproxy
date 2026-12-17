@@ -53,3 +53,34 @@ with tempfile.TemporaryDirectory() as tmp:
         assert '443' in reject(I.Stop,I.check_listeners,addr)
     assert not I.ROOT.exists()
 print('PASS stop without VPN, automatic discovery with another name and different ports, firewall warnings, busy listeners, selection')
+
+def check_client_stats():
+    import subprocess
+    state=dict(default=None,rules={'CZ':'CZ'})
+    data=json.dumps([dict(clientId=k,userData=dict(clientName=n))
+                     for k,n in [('pub_one','CZ-Mobile'),('pub_two','Tablet'),('pub_three','Offline')]])
+    def read(*args,**kwargs):
+        if args[3]=='sh':return data
+        assert args[3:6]==('awg','show','awg3') and kwargs['masked']
+        return {'allowed-ips':'pub_one 10.8.1.10/32\npub_two 10.8.1.2/32\npub_three 10.8.1.3/32',
+                'transfer':'pub_two 0 0\nunknown 9 9\npub_three -10 2\npub_one 203 4700000000',
+                'latest-handshakes':'pub_one 1700000000\npub_two 0\npub_three bad'}[args[-1]]
+    with patch.object(N,'AWGIF','awg3'),patch.object(N,'cmd',side_effect=read) as calls:
+        before=N.read_peers()
+        assert calls.call_count==2
+        clients=N.client_rows(state)
+        assert 'pub_' not in json.dumps(clients)
+        zero,missing,active=clients
+        assert zero['address']=='10.8.1.2' and zero['downloadBytes']==zero['uploadBytes']==zero['lastHandshake']==0
+        assert missing['downloadBytes'] is None and missing['lastHandshake'] is None
+        assert active['address']=='10.8.1.10' and active['code']=='CZ' and active['lastHandshake']==1700000000
+        assert active['uploadBytes']==203 and active['downloadBytes']==4700000000
+        def partial(*args,**kwargs):
+            if args[-1]=='transfer':raise subprocess.TimeoutExpired('docker',3)
+            return read(*args,**kwargs)
+        calls.side_effect=partial
+        clients=N.client_rows(state)
+        assert clients[-1]['downloadBytes'] is None and clients[-1]['lastHandshake']==1700000000
+        assert N.read_peers()==before and N.assignments(dict(state,active={'CZ':2}),before)=={'10.8.1.10':2,'10.8.1.2':None,'10.8.1.3':None}
+check_client_stats()
+print('PASS client counters by peer, traffic direction, IP ordering, unavailable stats and unchanged routing')
