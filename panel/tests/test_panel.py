@@ -10,7 +10,7 @@ def main():
     for name,c in [('Клиент','IL'),('IL-Юля','IL'),('cZ-one','CZ'),('ZZ-three',None),('IL-',None),('CZ-client-2','CZ'),('WORK-Фёдор','IL'),('CZ','IL')]:
         assert N.classify(name,st)==c
     st['default']=None
-    assert N.classify('Алекс',st) is None
+    assert N.classify('Alex',st) is None
     assert N.classify('IL-Олег',st)=='IL'
     for addr in ['10.0.0.4','127.0.0.1','::1','169.254.169.254','::ffff:127.0.0.1','something','ff02::1','fe80::12','224.0.0.1','192.168.1.1']:
         try: C.netparse(addr,{'nodes':{}})

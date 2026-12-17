@@ -20,14 +20,14 @@ MyProxy позволяет выбирать страну выхода для к�
 Войдите как `root` в консоль первого сервера. Скопируйте строку целиком и нажмите Enter.
 
 ```bash
-bash <(wget -nv -O- https://raw.githubusercontent.com/itnos/myproxy/v1.2.2/setup.sh)
+bash <(wget -nv -O- https://raw.githubusercontent.com/itnos/myproxy/v1.2.3/setup.sh)
 ```
 
 [Скрипт запуска](setup.sh) сам скачает и проверит установщик. Тот найдёт AmneziaWG, установит недостающие программы, проверит порты и настроит сайт. Если AmneziaWG не найдена или место для сайта занято, он остановится и подскажет, что делать. Установленные сайты он не отключает.
 
-**Если нет wget**, но есть `curl`, замените `wget -nv -O-` на `curl -fsSL`. Если на сервере нет обеих программ, можно [скачать setup.sh](https://github.com/itnos/myproxy/releases/download/v1.2.2/setup.sh) на компьютер, передать на сервер в папку `/root` и выполнить `bash /root/setup.sh`.
+**Если нет wget**, но есть `curl`, замените `wget -nv -O-` на `curl -fsSL`. Если на сервере нет обеих программ, можно [скачать setup.sh](https://github.com/itnos/myproxy/releases/download/v1.2.3/setup.sh) на компьютер, передать на сервер в папку `/root` и выполнить `bash /root/setup.sh`.
 
-**Если вы на Mac**, вместо команды можно [скачать setup-panel.command](https://github.com/itnos/myproxy/releases/download/v1.2.2/setup-panel.command), открыть в Терминале и выбрать пункт 1. Введите адрес сервера. Если хостинг не менял порт SSH, нажмите Enter. Для входа по паролю оставьте поле пути к ключу пустым. Пункт 5 только проверяет VPN и порты.
+**Если вы на Mac**, вместо команды можно [скачать setup-panel.command](https://github.com/itnos/myproxy/releases/download/v1.2.3/setup-panel.command), открыть в Терминале и выбрать пункт 1. Введите адрес сервера. Если хостинг не менял порт SSH, нажмите Enter. Для входа по паролю оставьте поле пути к ключу пустым. Пункт 5 только проверяет VPN и порты.
 
 **На новом сервере после установки MyProxy интернет через VPN будет закрыт, пока вы не подключите выход и не выберете его в шаге 4.** Так при сбое трафик не уйдёт напрямую.
 

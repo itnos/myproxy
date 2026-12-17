@@ -136,6 +136,7 @@
     }
     body.replaceChildren(rows)
   }
+  const sampleName='Alex'
   function render(msg,keepPosition=false){
     el('admin').hidden=false;el('flow').hidden=true;fields.replaceChildren()
     say('version',db.version||'')
@@ -144,10 +145,10 @@
     notice('sync',db.sync?'':'Не удалось подтвердить маршруты клиентов. Проверьте подключение Amnezia и обновите данные.')
     say('default',target(db.default)+' · клиентов без префикса — '+db.clients.filter(c=>!/^[^\s-]*-/.test(c.name.trim())).length)
     notice('message',msg||'')
-    if(!el('name').value) el('name').value=db.clients[0]?.name||'Алексей'
+    if(!el('name').value) el('name').value=db.clients[0]?.name||sampleName
     const quick=el('quick');quick.replaceChildren(make('span','mp-light','Пример имени'))
     for(const p of ['',...Object.keys(db.rules).slice(0,8)]){
-      const name=(p?p+'-':'')+'Алексей'
+      const name=(p?p+'-':'')+sampleName
       const btn=bt(p?name:'Без префикса',()=>{el('name').value=name;preview()},'')
       btn.dataset.name=name;quick.append(btn)
     }
@@ -157,7 +158,7 @@
       const title=make('strong')
       title.append(make('span','mp-pfx mp-mono',p+'-'),make('span','',country(c)))
       const info=make('div','mp-details')
-      info.append(title,make('small','',p+'-Алексей → '+active(c).name))
+      info.append(title,make('small','',p+'-'+sampleName+' → '+active(c).name))
       const d=make('div','mp-prow')
       d.append(info,bt('Изменить',()=>editRule(p),'mp-edit'));rules.append(d)
     }
@@ -268,7 +269,7 @@
     const dest=select('Страна и основной сервер',locations(),old?db.rules[old]:undefined)
     const hint=txt('','mp-readout')
     fields.append(hint)
-    const show=()=>hint.textContent=(prefix(val.value)||'WORK')+'-Алексей → '+target(dest.value)
+    const show=()=>hint.textContent=(prefix(val.value)||'WORK')+'-'+sampleName+' → '+target(dest.value)
     val.oninput=dest.onchange=show;show()
     detail('2–10 латинских букв или цифр. Начните с буквы. Смена префикса заблокирует старые имена с этим кодом.')
     main('Сохранить',()=>change({op:'rule',old,prefix:prefix(val.value),code:dest.value},'Правило сохранено.'))
