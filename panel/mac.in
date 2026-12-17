@@ -1,0 +1,106 @@
+#!/bin/sh
+""":"
+PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH
+exec python3 "$0" "$@"
+":"""
+"""Self-contained macOS installer for an existing Amnezia ingress or a clean Debian server."""
+import argparse, base64, hashlib, ipaddress, os, secrets, shlex, subprocess as sp, sys, tempfile
+from pathlib import Path
+ARCHIVE='__PACK__'
+DIGEST='__HASH__'
+DEFAULT=''
+KEY=None
+os.umask(0o077)
+def info(*args): print(*args,flush=True)
+def deliver(ip,password,folder):
+    # Only an explicitly requested private copy may be written to disk.
+    details=(f'Панель https://{ip}/ · нажмите на логотип ОБЪЁМ\n'
+             f'Логин   admin\nВременный пароль   {password}\n'
+             'В течение 24 часов войдите и задайте свой пароль от 15 символов.')
+    if folder:
+        folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+        dest=folder/('first-login-'+ip+'.txt')
+        with tempfile.NamedTemporaryFile('w',encoding='utf-8',dir=folder,delete=False) as f:
+            f.write(details+'\n')
+        os.replace(f.name,dest)
+        info('Данные первого входа сохранены на этом Mac в',dest)
+    if sys.stdout.isatty():
+        info('\n'+details+'\n')
+    elif not folder:
+        with open('/dev/tty','w',encoding='utf-8') as term:
+            print(details,file=term)
+def main():
+    p=argparse.ArgumentParser()
+    p.add_argument('--ip',default=DEFAULT); p.add_argument('--key')
+    p.add_argument('--port',type=int,default=22); p.add_argument('--access-dir',type=Path)
+    p.add_argument('--mode',choices=['install','reset','status','auth-update'])
+    a=p.parse_args()
+    if not a.mode:
+        info('1 · Установить или обновить текущий сервер\n2 · Установить панель на новый сервер\n3 · Проверить состояние\n4 · Получить новый временный пароль')
+        mode=input('Номер действия [3] ').strip() or '3'
+        if mode not in ['1','2','3','4']: return
+        a.mode={'1':'install','2':'install','3':'status','4':'reset'}[mode]
+        if mode!='1' or not DEFAULT:
+            a.ip=input('Публичный IPv4 ['+DEFAULT+'] ').strip() or DEFAULT
+            a.port=int(input('Порт SSH [22] ').strip() or '22')
+            if a.ip!=DEFAULT: a.key=input('Путь к ключу SSH или Enter для пароля ').strip()
+        if a.mode=='reset' and input('Сбросить доступ на '+a.ip+'? Введите RESET ')!='RESET':return
+        if a.mode=='install':
+            info('Сначала установите AmneziaWG через AmneziaVPN. Нужны Debian 13 x86_64, публичный IPv4 и TCP 80/443. Сертификат выпускается через Let’s Encrypt с принятием условий сервиса. Для обратного подключения по IPv4 IPv6 не нужен.')
+            if input('Начать установку? Введите YES ')!='YES':return
+    ip=str(ipaddress.IPv4Address(a.ip))
+    if not ipaddress.ip_address(ip).is_global or not 1<=a.port<=65535: raise ValueError('Не подходит адрес или порт')
+    key=Path(a.key).expanduser() if a.key else (KEY if ip==DEFAULT and KEY and KEY.exists() else None)
+    cmd=['ssh','-T','-o','StrictHostKeyChecking='+('ask' if sys.stdin.isatty() else 'yes'),'-o','ConnectTimeout=12','-o','ServerAliveInterval=15','-p',str(a.port)]
+    if key: cmd+=['-o','IdentitiesOnly=yes','-i',str(key)]
+    if not sys.stdin.isatty(): cmd+=['-o','BatchMode=yes','-o','StrictHostKeyChecking=yes']
+    cmd+=['root@'+ip]
+    if a.mode=='status':
+        c="systemctl is-active myproxy-web myproxy-control myproxy-cert.timer nginx; cd /opt/myproxy-panel && python3 -B -c "+shlex.quote('import control as c; s=c.public(c.N.settings());print("Клиентов",len(s["clients"]),"Выходы",s["active"],"По умолчанию",s["default"],"Синхронизация",s["sync"])')+"; curl -sS -o /dev/null -w 'TLS %{http_code}\\n' https://"+ip+"/"
+        sp.run(cmd+[c],check=True)
+        return
+    payload=base64.b64decode(ARCHIVE)
+    if hashlib.sha256(payload).hexdigest()!=DIGEST: raise ValueError('Ошибка целостности архива')
+    if not a.access_dir and not sys.stdout.isatty():
+        try:
+            with open('/dev/tty','w'): pass
+        except OSError:
+            raise SystemExit('Для выдачи пароля запустите установщик в Терминале или укажите --access-dir.')
+    password=str(1_000_000_000+secrets.randbelow(9_000_000_000))
+    # SSH stdin carries one password line followed by the verified tarball.
+    # No password or derived value appears in argv, environment or remote output.
+    command=('set -eu; umask 077; IFS= read -r initial; '
+             'dir=$(mktemp -d /root/mpbuild.XXXXXXXX); trap \'rm -rf -- "$dir"\' EXIT; '
+             'cd "$dir"; cat > data.tgz; echo "'+DIGEST+'  data.tgz" | sha256sum -c -; '
+             'tar xzf data.tgz; printf "%s\\n" "$initial" | bash install.sh '+ip+' '+a.mode)
+    proc=sp.Popen(cmd+[command],stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.STDOUT)
+    try:
+        proc.stdin.write(password.encode()+b'\n'+payload)
+        proc.stdin.close()
+    except BrokenPipeError:
+        pass
+    log=''
+    issued=False
+    for line in proc.stdout:
+        msg=line.decode(errors='replace')
+        if msg.strip()=='PASSWORD-READY':
+            issued=True
+            continue
+        log=(log+msg)[-5000:]
+        if msg.startswith(('PASS','IP addresses','Existing client','HTTPS-READY','notAfter=','certbot ','nginx:')): info(msg.strip())
+    proc.wait()
+    if issued:
+        deliver(ip,password,a.access_dir)
+    if proc.returncode:
+        info(log[-2400:])
+        info('Установка прервалась. Если пароль был создан, но не показан, используйте пункт 4.')
+        raise SystemExit(proc.returncode)
+    if not issued:
+        if 'ACCOUNT-PRESERVED' not in log: raise SystemExit('Не удалось подтвердить состояние входа.')
+        info('Действующий пароль сохранён.')
+        info('Откройте https://'+ip+'/ и нажмите на логотип ОБЪЁМ.')
+if __name__=='__main__':
+    try: main()
+    finally:
+        if len(sys.argv)==1 and sys.stdin.isatty(): input('Нажмите Enter для закрытия ')

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex, nofollow"><link rel="stylesheet" href="/studio.css"><title>ОБЪЁМ — студия 3D-моделирования</title><script defer src="/studio.js"></script></head><body>
+<div id="mp-route-lab">
+  <section class="mp-studio" id="mpl-art" aria-label="Публичная витрина 3D-студии">
+    <div class="mp-split mp-studioheader">
+      <button class="mp-brand" id="mpl-entrance" type="button" aria-label="ОБЪЁМ"><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6"><ellipse cx="16" cy="16" rx="14" ry="7" transform="rotate(-60 16 16)"/><ellipse cx="16" cy="16" rx="14" ry="7" transform="rotate(60 16 16)"/><ellipse cx="16" cy="16" rx="14" ry="7"/></svg>ОБЪЁМ</button>
+      <span class="mp-index">Студия 3D-моделирования</span>
+    </div>
+    <div class="mp-studiobody">
+      <div><div class="mp-index" id="mpl-no">Объект 01 / 03</div><h1>Форма<br> и свет.</h1><p>Предметная визуализация и цифровые скульптуры для брендов и интерьеров.</p></div>
+      <canvas id="mpl-sculpt" width="860" height="736" aria-label="Объёмная модель, можно повернуть движением пальца или мыши"></canvas>
+    </div>
+    <div class="mp-split mp-studiofooter">
+      <div class="mp-flex"><button id="mpl-prev" type="button" aria-label="Предыдущая модель">←</button><button id="mpl-next" type="button" aria-label="Следующая модель">→</button><span id="mpl-model" class="mp-model" aria-live="polite">Трилистник</span></div>
+      <div class="mp-flex" role="group" aria-label="Материал модели">
+        <button class="mp-swatch" aria-label="Кобальт" type="button" style="--tone:light-dark(#2546da,#496dff)" aria-pressed="true"><i></i></button>
+        <button class="mp-swatch" aria-label="Серебро" type="button" style="--tone:light-dark(#a0a8b1,#ced7e4)" aria-pressed="false"><i></i></button>
+        <button class="mp-swatch" aria-label="Медь" type="button" style="--tone:light-dark(#d15b2c,#fb865b)" aria-pressed="false"><i></i></button>
+      </div>
+    </div>
+  </section>
+<section id="mpl-login" class="mp-login" hidden>
+<form class="mp-plate mp-passbox" id="mpl-form" method="post" action="/api/login">
+<div class="mp-byline"><h2 id="mpl-title">Вход в панель</h2><button class="mp-back" type="button" id="mpl-close">К студии</button></div>
+<p class="mp-info" id="mpl-hint" hidden>Придумайте пароль от 15 символов. После его сохранения временный пароль перестанет действовать.</p>
+<label class="mp-label" id="mpl-userlabel">Логин<input id="mpl-user" value="admin" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64" required></label>
+<label class="mp-label"><span id="mpl-caption">Пароль</span><input id="mpl-password" type="password" autocomplete="current-password" minlength="10" maxlength="192" required></label>
+<label class="mp-label" id="mpl-confirm" hidden>Повторите новый пароль<input type="password" id="mpl-repeat" autocomplete="new-password" maxlength="192" disabled></label>
+<div class="mp-error" role="alert" id="mpl-error" hidden></div>
+<button class="mp-mainbtn" type="submit" id="mpl-enter">Войти</button></form>
+</section></div></body></html>

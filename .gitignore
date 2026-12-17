@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+*.mpbackup
+.DS_Store
+*.key
+*.pem
+*.log
+.env
+access/
+bin/
+routes.json
+auth.json
+pending.json
+setup-panel.command

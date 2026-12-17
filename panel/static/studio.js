@@ -1,0 +1,204 @@
+(() => {
+  const root = document.getElementById('mp-route-lab')
+  const el = key => root.querySelector('#mpl-' + key)
+  const make = (tag, cls, label) => {
+    const node = document.createElement(tag)
+    if (cls) node.className = cls
+    if (label) node.textContent = label
+    if (tag === 'button') node.type = 'button'
+    return node
+  }
+  const say = (key, text) => { el(key).textContent = text }
+  const press = (node, val) => node.setAttribute('aria-pressed', String(val))
+  const notice = (key, text) => {
+    say(key, text)
+    el(key).hidden = !text
+  }
+  const state={art:true,model:0,material:0}
+  const canvas = el('sculpt')
+  const swatches = [...root.querySelectorAll('.mp-swatch')]
+  const design = {radius:16,ribs:true}
+  let yaw = -.25, pitch = .24, drag, frame = 0
+  function draw() {
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    const {cos,sin,PI,max,min,exp,hypot} = Math
+    const w = drag ? 430 : 860, h = drag ? 368 : 736
+    if (canvas.width !== w) { canvas.width = w; canvas.height = h }
+    const image = ctx.createImageData(w,h), pix = image.data
+    const depth = new Float32Array(w*h).fill(-Infinity)
+    const style = getComputedStyle(swatches[state.material].firstElementChild)
+    ctx.fillStyle = style.backgroundColor
+    ctx.fillRect(0,0,1,1)
+    const base = ctx.getImageData(0,0,1,1).data
+    const cy = cos(yaw), sy = sin(yaw), cx = cos(pitch), sx = sin(pitch)
+    const rotate = (x,y,z) => {
+      const q = z*cy-x*sy
+      return [cy*x+sy*z,cx*y-sx*q,sx*y+cx*q]
+    }
+    const norm = (x,y,z) => {
+      const d = hypot(x,y,z) || 1
+      return [x/d,y/d,z/d]
+    }
+    const path = t => {
+      if (state.model === 1) return [2.55*cos(t),1.58*sin(t),1.24*sin(3*t+.32)]
+      if (state.model === 2) return [(2+.74*cos(5*t))*cos(2*t),(2+.74*cos(5*t))*sin(2*t),1.06*sin(5*t)]
+      return [sin(t)+2*sin(2*t),cos(t)-2*cos(2*t),-sin(3*t)]
+    }
+    const radius = [.67,.72,.42][state.model]
+    const count = drag ? 276 : 552, sides = drag ? 32 : 56
+    const points = []
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity
+    const band = (t,s) => exp(-s*t*t)
+    for (let i=0;i<count;i++) {
+      const t = 2*PI*i/count
+      const p = path(t), l = path(t-.001), r = path(t+.001)
+      const [tx,ty,tz] = norm(r[0]-l[0],r[1]-l[1],r[2]-l[2])
+      const [ux,uy] = norm(ty,-tx,0)
+      const vx = -tz*uy, vy = tz*ux, vz = tx*uy-ty*ux
+      const ridge = design.ribs ? .009*cos(92*t) : 0
+      const tilt = design.ribs ? .107*sin(92*t) : 0
+      const rad = radius*(1+ridge+(state.model === 1 ? .19*sin(3*t) : 0))
+      for (let j=0;j<sides;j++) {
+        const u = 2*PI*j/sides, a = cos(u), b = sin(u)
+        const dx = ux*a+vx*b, dy = uy*a+vy*b, dz = vz*b
+        const [x,y,z] = rotate(p[0]+rad*dx,p[1]+rad*dy,p[2]+rad*dz)
+        x0 = min(x,x0); y0 = min(y,y0); x1 = max(x,x1); y1 = max(y,y1)
+        const [nx,ny,nz] = rotate(...norm(dx+tx*tilt,dy+ty*tilt,dz+tz*tilt))
+        const rx = 2*nx*nz, ry = 2*ny*nz, rz = 2*nz*nz-1
+        const key = max(0,-nx*.38-ny*.67+nz*.56)
+        const diffuse = .21+.84*key+.24*max(0,.81*nx+.23*ny+.34*nz)
+        const fresnel = (1-max(0,nz))**3
+        const ice = .79*band(ry+.29*rx+.57,57)*max(0,.58-.48*rx+.34*rz)
+        const strip = .71*band(rx-.85+.21*ry,180)*max(0,rz+.39)
+        const floor = .28*band(ry+.25*rx-.74,36)
+        const glint = 248*(ice+strip+floor+.5*fresnel)
+        const shade = .87+.095*z
+        const tone = diffuse*shade*(1-.45*band(ry+.36*rx+.09,22)*max(0,rz))
+        points.push([x,y,z,base[0]*tone+glint,base[1]*tone+glint*.997,base[2]*tone+glint*.981,nz])
+      }
+    }
+    const scale = .91*min(w/(x1-x0),h/(y1-y0))
+    for (const p of points) {
+      p[0] = w*.5+scale*(p[0]-(x0+x1)*.5)
+      p[1] = h*.5+scale*(p[1]-(y0+y1)*.5)
+    }
+    function face(a,b,c) {
+      if (a[6]<-.13 && b[6]<-.13 && c[6]<-.13) return
+      const xa = a[0], ya = a[1], bx = b[0]-xa, by = b[1]-ya, cx1 = c[0]-xa, cy1 = c[1]-ya
+      const det = bx*cy1-by*cx1
+      if (Math.abs(det)<.000001) return
+      const d = 1/det
+      const minX = Math.ceil(min(xa,b[0],c[0])), maxX = Math.floor(max(xa,b[0],c[0]))
+      const minY = Math.ceil(min(ya,b[1],c[1])), maxY = Math.floor(max(ya,b[1],c[1]))
+      for (let y=minY;y<=maxY;y++) {
+        let k = y*w+minX
+        for (let x=minX;x<=maxX;x++,k++) {
+          const v = ((x-xa)*cy1-(y-ya)*cx1)*d
+          if (v<-.000001 || v>1.000001) continue
+          const t = ((y-ya)*bx-(x-xa)*by)*d, u = 1-v-t
+          if (t<-.000001 || u<-.000001) continue
+          const z = u*a[2]+v*b[2]+t*c[2]
+          if (depth[k]>=z) continue
+          depth[k]=z
+          const offset = k*4
+          pix[offset]=u*a[3]+v*b[3]+t*c[3]
+          pix[offset+1]=u*a[4]+v*b[4]+t*c[4]
+          pix[offset+2]=u*a[5]+v*b[5]+t*c[5]
+          pix[offset+3]=255
+        }
+      }
+    }
+    for (let i=0;i<count;i++) {
+      const r1 = i*sides, r2 = ((i+1)%count)*sides
+      for (let j=0;j<sides;j++) {
+        const n = (j+1)%sides
+        face(points[r1+j],points[r2+j],points[r1+n])
+        face(points[r2+j],points[r2+n],points[r1+n])
+      }
+    }
+    ctx.putImageData(image,0,0)
+  }
+  const studio = () => {
+    say('no','Объект 0'+(state.model+1)+' / 03')
+    say('model',['Трилистник','Волна','Орбита'][state.model])
+    swatches.forEach((b,i)=>press(b,i===state.material))
+    if (state.art) draw()
+  }
+  swatches.forEach((b,i)=>{ b.onclick = () => { state.material = i; studio() } })
+  function step(delta) {
+    state.model = (state.model+delta+3)%3
+    yaw = -.25; pitch = .24
+    studio()
+  }
+  el('prev').onclick = () => step(-1)
+  el('next').onclick = () => step(1)
+  canvas.onpointerdown = e => {
+    if (drag || e.button !== 0) return
+    drag = {x:e.clientX,y:e.clientY,yaw,pitch,id:e.pointerId}
+    canvas.setPointerCapture(e.pointerId)
+  }
+  canvas.onpointermove = e => {
+    if (!drag || drag.id!==e.pointerId) return
+    yaw = drag.yaw + (e.clientX-drag.x)*.013
+    pitch = drag.pitch - (e.clientY-drag.y)*.013
+    if (!frame) frame = requestAnimationFrame(()=>{ frame = 0; if (state.art) draw() })
+  }
+  canvas.onpointercancel = canvas.onpointerup = canvas.onlostpointercapture = e => {
+    if (!drag || drag.id!==e.pointerId) return
+    drag = null
+    if (state.art) draw()
+  }
+  studio()
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>{ if (state.art) draw() })
+  let changing=false
+  if (location.hash) history.replaceState(null,'','/')
+  async function login(data) {
+    const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json','X-MP':'1'},body:JSON.stringify(data)})
+    if(r.status===429) throw Error('Слишком много попыток. Повторите позже.')
+    const j=await r.json()
+    if(!r.ok) {
+      if (changing && r.status===401) changeMode(false)
+      throw Error(j.error||'Проверьте данные входа.')
+    }
+    return j
+  }
+  function show() {
+    el('art').hidden=true
+    el('login').hidden=false
+    state.art=false
+    window.scrollTo(0,0)
+    el('password').focus()
+  }
+  el('entrance').onclick=show
+  el('close').onclick=()=>location.replace('/')
+  function changeMode(on) {
+    changing=on
+    el('password').value=el('repeat').value=''
+    el('userlabel').hidden=on
+    el('hint').hidden=el('confirm').hidden=el('repeat').disabled=!on
+    el('repeat').required=on
+    el('password').autocomplete=on?'new-password':'current-password'
+    el('password').minLength=on?15:10
+    say('title',on?'Смена пароля':'Вход в панель')
+    say('caption',on?'Новый пароль':'Пароль')
+    say('enter',on?'Сохранить и войти':'Войти')
+    el('password').focus()
+  }
+  el('form').onsubmit=async e=>{
+    e.preventDefault()
+    notice('error','')
+    const pass=el('password').value
+    if(changing && pass!==el('repeat').value) return notice('error','Пароли не совпадают.')
+    el('enter').disabled=true
+    try{
+      const result=await login(changing
+        ? {action:'change',password:pass,confirm:el('repeat').value}
+        : {username:el('user').value.trim(),password:pass})
+      if(result.change_required) return changeMode(true)
+      el('form').reset()
+      location.replace('/private/admin.html')
+    }catch(e){notice('error',e.message||'Не удалось войти.')}
+    finally{el('enter').disabled=false}
+  }
+})()

@@ -1,0 +1,20 @@
+[Unit]
+Description=MyProxy transit %i
+Wants=network-online.target
+After=network-online.target nftables.service
+StartLimitIntervalSec=0
+[Service]
+Type=exec
+ExecStartPre=/usr/bin/python3 -B /opt/myproxy-panel/network.py guard %i
+ExecStart=/opt/myproxy-panel/bin/amneziawg-go -f mpawg%i
+ExecStartPost=/usr/bin/python3 -B /opt/myproxy-panel/network.py up %i
+Restart=always
+RestartSec=5
+LimitCORE=0
+UMask=0077
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+[Install]
+WantedBy=multi-user.target

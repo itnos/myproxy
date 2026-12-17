@@ -1,0 +1,147 @@
+"""One short-lived, IP-bound invitation. Only public metadata is visible via state()."""
+import base64,hashlib,hmac,ipaddress as ip,json,re,secrets,socket,time,shlex
+from pathlib import Path
+import network as N
+from network import R,cmd,put
+
+class PairError(Exception):pass
+def check(v,msg):
+    if not v:raise PairError(msg)
+def fingerprint(pub):
+    return 'SHA256:'+base64.b64encode(hashlib.sha256(base64.b64decode(R.key(pub))).digest()).decode().rstrip('=')
+def shared():
+    return ''.join(base64.b64encode(secrets.token_bytes(32)).decode()+'\n' for _ in range(2))
+def keypair():
+    sk=cmd(N.B/'musl',N.B/'awg','genkey')+'\n'
+    pk=cmd(N.B/'musl',N.B/'awg','pubkey',data=sk,masked=True)
+    return sk,pk
+def route4(addr):
+    wan,src=R.route('-4',addr)
+    check(src==gateway(),'Для выхода к этому VPS используется другой IP входа.')
+    return wan,src
+def gateway():return str(ip.IPv4Address((N.ROOT/'gateway').read_text().strip()))
+def release():
+    meta=json.loads((N.BASE/'repository.json').read_text())
+    check(re.fullmatch('[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',meta['repo']) and
+          re.fullmatch(r'v\d+\.\d+\.\d+',meta['ref']) and re.fullmatch('[0-9a-f]{64}',meta['sha256']),'Проверьте настройки релиза.')
+    return 'https://raw.githubusercontent.com/'+meta['repo']+'/'+meta['ref']+'/install-exit.sh',meta['sha256']
+def command(*args):
+    url,sha=release()
+    return ('(set -eu; umask 077; f=$(mktemp); trap \'rm -f -- "$f"\' EXIT; '
+            'curl --proto "=https" --tlsv1.2 -fsSL --retry 2 -o "$f" '+url+
+            ' && echo "'+sha+'  $f" | sha256sum -c - && bash "$f" '+
+            shlex.join([gateway(),*map(str,args)])+')')
+def store(q):
+    f=N.ROOT/'pending.json'
+    if q is None:f.unlink(missing_ok=True)
+    else:put(f,json.dumps(q))
+def pending():
+    f=N.ROOT/'pending.json'
+    if not f.exists():return None
+    data=json.loads(f.read_text())
+    if data['until']<=time.time():store(None);return None
+    return data
+def view():
+    d=pending()
+    return {k:d[k] for k in ('name','code','ip','until','id')} if d else None
+def revoke(q):
+    d=pending()
+    if d:
+        check(q.get('id')==d['id'],'Приглашение изменилось. Обновите список.')
+        store(None)
+    return {'ok':True}
+def check_slot(st,n):
+    check(1<=n<=220 and len(st['nodes'])<32,'Достигнут лимит выходов.')
+    check(not N.path(n).exists() and not (Path('/sys/class/net')/N.ifname(n)).exists(),'Номер интерфейса занят.')
+    for d in json.loads(cmd('ip','-j','-4','route')):
+        if d.get('dst','default')!='default':
+            net=ip.ip_network(d['dst'],strict=False)
+            check(not any(net.overlaps(ip.ip_network(a+'/30',strict=False)) for a in (N.src(n),N.gate(n))),'Внутренняя сеть занята.')
+    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+        try:sock.bind(('0.0.0.0',53200+n))
+        except OSError:raise PairError('Входной порт занят.')
+def candidates(st):
+    routes=[ip.ip_network(d['dst'],strict=False) for d in json.loads(cmd('ip','-j','-4','route')) if d.get('dst','default')!='default']
+    result=[]
+    for n in range(1,221):
+        if str(n) in st['nodes'] or N.path(n).exists() or any((Path('/sys/class/net')/iface).exists() for iface in (N.ifname(n),N.a(n))):continue
+        if any(ip.ip_network(src+'/30',strict=False).overlaps(d) for src in (N.src(n),N.gate(n)) for d in routes):continue
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:
+            try:s.bind(('0.0.0.0',53200+n))
+            except OSError:continue
+        result.append(n)
+    check(result and len(st['nodes'])<32,'Нет свободного порта или подсети.')
+    return result
+def invite(q,st,c):
+    check(not pending(),'Есть открытое приглашение. Завершите подключение или отмените его.')
+    target=c.code(q.get('code'))
+    name=q.get('name','').strip()
+    check(re.fullmatch(r'[A-Za-zА-Яа-яЁё0-9 _.-]{1,32}',name) and not any(v['name'].lower()==name.lower() for v in st['nodes'].values()),'Введите уникальное имя.')
+    addr=c.netparse(q.get('host'),st)
+    check(ip.ip_address(addr).version==4,'Введите публичный IPv4 выходного VPS.')
+    route4(addr)
+    p=c.prefix(q.get('prefix')) if target not in st['active'] else None
+    check(not p or p not in st['rules'],'Префикс уже используется.')
+    candidates(st)
+    secret=secrets.token_urlsafe(24)
+    d=dict(name=name,ip=addr,code=target,prefix=p,until=int(time.time())+600,id=secrets.token_hex(10),
+           digest=hashlib.sha256(secret.encode()).hexdigest())
+    line=command('join',addr,d['id'])
+    store(d)
+    return dict(command=line,token=secret,pending=view())
+def verify(q,d):
+    why='Приглашение недействительно, использовано или не подходит этому IP.'
+    key=q.get('token')
+    check(d and d['until']>time.time() and q.get('id')==d['id'] and q.get('from')==d['ip'] and
+          isinstance(key,str) and len(key)==32 and hmac.compare_digest(hashlib.sha256(key.encode()).hexdigest(),d['digest']),why)
+    pk=q.get('pub','')
+    check(isinstance(pk,str) and re.fullmatch('[A-Za-z0-9+/]{43}=',pk) and any(base64.b64decode(pk)),why)
+    return pk
+def configure(n,cfg,sk,pub,keys):
+    N.configure(n)
+    folder=N.path(n)
+    folder.mkdir(mode=0o700)
+    put(folder/'private',sk)
+    put(folder/'link.conf',R.render(cfg,pub,keys))
+    put(folder/'settings.json',json.dumps(cfg))
+def start(n):
+    cmd('systemctl','enable','--now',f'mp-tunnel@{n}.service',timeout=55)
+def clear(n):
+    folder=N.path(n)
+    for name in ('private','link.conf','settings.json'):(folder/name).unlink(missing_ok=True)
+    if folder.exists():folder.rmdir()
+def ingress(n,addr,transport,peer6=None):
+    wan,src=route4(addr) if transport=='reverse4' else R.route('-4','1.1.1.1')
+    c=dict(wan=wan,role='ru',armed=False,v4=src,peer4=addr,port=53200+n,peerport=54000+n,
+           exit4=addr,local=N.src(n),other=N.other(n),transport=transport)
+    if transport=='ssh6':
+        dev,v6=R.route('-6',peer6)
+        c.update(wan6=dev,v6=v6,peer6=peer6)
+    return c
+def claim(q,st,c):
+    d=pending()
+    their_key=verify(q,d)
+    used=q.get('used')
+    check(type(used) is list and len(used)<=220 and all(type(i) is int and 1<=i<=220 for i in used),'Неверный список сетей.')
+    n=next((i for i in candidates(st) if i not in used),None)
+    check(n is not None,'Не удалось выбрать общую свободную подсеть.')
+    addr=c.netparse(d['ip'],st)
+    check(not any(v['name'].lower()==d['name'].lower() for v in st['nodes'].values()),'Имя уже занято.')
+    check_slot(st,n)
+    cfg=ingress(n,addr,'reverse4')
+    private,pub=keypair()
+    keys=shared()
+    store(None) # serialized under the control lock, no replay on a failing install
+    try:
+        configure(n,cfg,private,their_key,keys)
+        start(n)
+        st['nodes'][str(n)]=dict(name=d['name'],code=d['code'],ip=addr,v6=None,builtIn=False,
+            transport='reverse4',suggest=d['prefix'],fingerprint=fingerprint(their_key),ownerKey=fingerprint(pub),externalPort=cfg['peerport'])
+        st['next']=max(st['next'],n+1)
+        st['rev']+=1
+        N.save(st)
+    except Exception:
+        N.detach(n,None)
+        clear(n)
+        raise
+    return dict(node=n,pub=pub,shared=keys,ip=addr,gateway=cfg['v4'],fingerprint=fingerprint(their_key))

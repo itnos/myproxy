@@ -1,0 +1,10 @@
+[Unit]
+Description=Early MyProxy guard for a new ingress
+Before=docker.service myproxy-control.service
+After=nftables.service local-fs.target
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B /opt/myproxy-panel/network.py fresh
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target

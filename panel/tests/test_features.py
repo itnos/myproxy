@@ -1,0 +1,102 @@
+"""Offline pairing, deletion and restore. Run with unshare -n."""
+import os,sys,time,json,secrets,base64,copy,tempfile
+from unittest.mock import patch
+from pathlib import Path
+base=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(base))
+import control as C, network as N, reverse as P, transfer as T
+R=N.R
+assert __debug__ and os.readlink('/proc/self/ns/net')!=os.readlink('/proc/1/ns/net')
+assert len(json.loads(R.cmd('ip','-j','link')))==1
+def denied(fn,*args):
+    try:fn(*args)
+    except (P.PairError,C.Reject):return
+    raise AssertionError('expected rejection')
+def fresh():
+    return dict(nodes={},active={},rules={},next=1,rev=1,default=None)
+def fake_amnezia(port):
+    key,pub=P.keypair();other,client=P.keypair();psk=P.shared().splitlines()[0]
+    return dict(zip(T.FILES,[
+      f'[Interface]\nAddress = 10.8.1.0/24\nListenPort = {port}\nPrivateKey = {key.strip()}\n[Peer]\nPublicKey = {client}\nPresharedKey = {psk}\nAllowedIPs = 10.8.1.2/32\n',
+      json.dumps([dict(clientId=client,userData=dict(clientName='TEST'))]),key,pub+'\n',psk+'\n']))
+def main(d):
+    N.BASE=base;N.B=N.BASE/'bin';N.ROOT=d;N.CONF=d/'routes.json';N.LEG=d/'legacy'
+    N.save(fresh());R.put(d/'gateway','8.8.8.8')
+    C.netparse=lambda v,s:v
+    P.route4=lambda addr:('eth0',P.gateway())
+    P.start=lambda n:None
+    N.detach=lambda n,ns:None
+    N.apply=lambda *args:None
+    N.namespace=lambda:(0,[],[],47777)
+    N.nft=lambda *args:None
+    C.probe=lambda n,s:True
+    request=dict(op='invite',host='9.9.9.9',name='CZ-01',code='CZ',prefix='CZ',rev=1)
+    result=C.run(request)
+    denied(C.run,request)
+    assert result['token'] not in result['command']+(d/'pending.json').read_text()+str(P.view())
+    C.run(dict(op='revoke',id=result['pending']['id'],rev=1))
+    assert not P.view()
+    C.run(request)
+    with patch('time.time',return_value=time.time()+610):assert not P.view()
+    out=C.run(request)
+    sk,pk=P.keypair()
+    claim={'id':out['pending']['id'],'token':out['token'],'op':'enroll','used':[1],'pub':pk,'from':request['host']}
+    denied(C.run,dict(claim,token='0'*32))
+    denied(C.run,dict(claim,**{'from':'1.1.1.1'}))
+    denied(C.run,dict(claim,id='expired'))
+    res=C.run(claim)
+    denied(C.run,claim)
+    assert res['node']==2 and not N.settings()['active'] and not P.pending()
+    assert 'Endpoint' not in (N.path(2)/'link.conf').read_text()
+    activate=dict(op='activate',rev=2,id=2)
+    denied(C.run,activate)
+    C.run(dict(activate,confirm=P.fingerprint(pk)))
+    assert N.settings()['active']=={'CZ':2}
+    print('PASS IP binding, expiry, revoke, wrong code, replay, collision, reserve and fingerprint')
+    original=N.settings()
+    state=copy.deepcopy(original);state['default']='CZ'
+    C.retire(state,2,None)
+    assert state['default'] is None and not state['active'] and not state['rules']
+    state=copy.deepcopy(original)
+    state['nodes']['0']=dict(code='IL',name='IL-01')
+    state['active']['IL']=0;state['default']='IL';state['rules']['IL']='IL'
+    denied(C.retire,state,0,2)
+    state['nodes']['3']=dict(code='IL',name='IL-02')
+    C.retire(state,0,3)
+    assert state['default']=='IL' and state['active']=={'CZ':2,'IL':3}
+    print('PASS replacement within country, refusal across countries, closed default')
+    current=[fake_amnezia(48888)]
+    T.live_files=lambda:copy.deepcopy(current[0])
+    T.write_files=lambda files:current.__setitem__(0,copy.deepcopy(files))
+    phrase=secrets.token_urlsafe(24)
+    out=C.run(dict(op='export',rev=3,phrase=phrase))
+    blob=out['archive'];assert out['clients']==1 and pk not in blob
+    denied(T.unseal,blob,'wrong'+phrase)
+    buf=bytearray(base64.b64decode(blob));buf[-1]^=1
+    denied(T.unseal,base64.b64encode(buf).decode(),phrase)
+    data=T.unseal(blob,phrase)
+    bad=dict(current[0]);bad[T.FILES[0]]+='PostUp = no\n'
+    denied(T.conf_info,bad)
+    denied(T.plan,data,N.settings(),C)
+    remove=dict(op='remove',id=2,rev=3)
+    denied(C.run,remove)
+    C.run(dict(remove,confirm='CZ-01'))
+    assert not N.settings()['nodes'] and not N.path(2).exists()
+    current[0]=fake_amnezia(47777)
+    snapshot=copy.deepcopy(current[0])
+    R.put(d/'gateway','1.1.1.1')
+    q=dict(op='preview',archive=blob,phrase=phrase,rev=N.settings()['rev'])
+    plan=C.run(q)
+    assert plan['port']==47777 and plan['oldport']==48888 and plan['clients']==1
+    denied(C.run,dict(q,op='restore',confirm='8.8.8.8'))
+    restore=dict(q,op='restore',confirm=P.gateway())
+    with patch.object(C,'update',side_effect=RuntimeError('simulated failure')):
+        denied(C.run,restore)
+    assert snapshot==current[0] and not N.path(2).exists()
+    C.run(restore)
+    assert N.settings()['active']==original['active'] and N.settings()['rules']==original['rules']
+    assert N.settings()['nodes']['2']['relocated'] and T.conf_info(current[0])[1]==47777
+    assert data['amnezia']['clientsTable']==current[0]['clientsTable']
+    assert T.serial(N.settings())['peers']==data['peers']
+    print('PASS archive round-trip, tampering, wrong password, safe preview, deletion, rollback and restore with test keys')
+with tempfile.TemporaryDirectory() as tmp:main(Path(tmp))

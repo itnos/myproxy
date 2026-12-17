@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex, nofollow"><link rel="stylesheet" href="/studio.css"><title>MyProxy · маршруты клиентов</title><script defer src="/private/admin.js"></script></head><body class="private">
+<div id="mp-route-lab">
+  <svg width="0" height="0" aria-hidden="true" style="position:absolute">
+    <defs>
+      <symbol id="mpl-path" viewBox="0 0 24 24"><path d="M7 6h10a3 3 0 0 1 0 6H7a3 3 0 0 0 0 6h10"/><circle cx="5" cy="6" r="2.2"/><circle cx="19" cy="18" r="2.2"/></symbol>
+      <symbol id="mpl-box" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10M7.5 4.5l9 5"/></symbol>
+      <symbol id="mpl-shield" viewBox="0 0 24 24"><path d="M12 2 3.8 5.6v6c0 4 3.2 8.4 8.2 10.4 5-2 8.2-6.4 8.2-10.4v-6L12 2Z"/><path d="m8.5 12 2.5 2.5L16 9"/></symbol>
+      <symbol id="mpl-user" viewBox="0 0 24 24"><circle cx="12" cy="7.5" r="4"/><path d="M4.5 21v-1a6 6 0 0 1 6-6h3a6 6 0 0 1 6 6v1"/></symbol>
+      <symbol id="mpl-server" viewBox="0 0 24 24"><rect x="3" y="3.5" width="18" height="7" rx="2"/><rect x="3" y="13.5" width="18" height="7" rx="2"/><path d="M6.5 7h.1m-.1 10h.1M11 7h6m-6 10h6"/></symbol>
+      <symbol id="mpl-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4.4" ry="9.5"/><path d="M2.5 12h19"/></symbol>
+      <symbol id="mpl-lock" viewBox="0 0 24 24"><rect x="4.5" y="10" width="15" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></symbol>
+      <symbol id="mpl-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+      <symbol id="mpl-bin" viewBox="0 0 24 24"><path d="M3.5 6.5h17M10 10v7m4-7v7M6 7l1 13a1.4 1.4 0 0 0 1.4 1h7.2a1.4 1.4 0 0 0 1.4-1l1-13M9 6V3h6v3"/></symbol>
+    </defs>
+  </svg>
+  <section class="mp-main" id="mpl-admin" aria-label="Маршруты клиентов" hidden>
+    <div class="mp-split">
+      <div class="mp-flex mp-title">
+        <div class="mp-logo" aria-hidden="true"><svg viewBox="0 0 32 32" width="31" height="31" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linejoin="round" stroke-linecap="round"><path d="m4 10 12-6 12 6-12 6zM4 16l12 6 12-6M4 22l12 6 12-6"/></svg></div>
+        <div><small>MyProxy / AmneziaWG</small><h1>Маршруты клиентов</h1></div>
+      </div>
+      <div class="mp-flex mp-shield"><svg class="mp-ic" aria-hidden="true"><use href="#mpl-shield"/></svg><span id="mpl-sync">Проверка…</span></div>
+    </div>
+    <div class="mp-plate mp-test" id="mpl-route">
+      <div class="mp-path">
+        <div class="mp-source">
+          <label for="mpl-name" class="mp-light">Имя клиента в Amnezia</label>
+          <div class="mp-entry"><svg class="mp-ic" aria-hidden="true"><use href="#mpl-user"/></svg><input id="mpl-name" maxlength="48" value="" autocomplete="off" spellcheck="false" placeholder="Например, IL-Алексей"></div>
+          <div class="mp-under" id="mpl-match"></div>
+        </div>
+        <div class="mp-wire" aria-hidden="true"><b>VPN</b><i></i></div>
+        <div class="mp-point"><span class="mp-node"><svg class="mp-ic" aria-hidden="true"><use href="#mpl-server"/></svg></span><strong>Россия</strong><small class="mp-mono" id="mpl-gateway"></small></div>
+        <div class="mp-wire mp-wire-out" aria-hidden="true"><b id="mpl-hop">IPv6</b><i></i></div>
+        <div class="mp-point mp-end" aria-live="polite" aria-atomic="true"><span class="mp-node"><svg class="mp-ic" aria-hidden="true"><use id="mpl-end-ico" href="#mpl-globe"/></svg></span><strong id="mpl-country"></strong><small id="mpl-address-out"></small></div>
+      </div>
+      <div id="mpl-quick" class="mp-quick" aria-label="Примеры имён"></div>
+    </div>
+    <div id="mpl-message" role="status" class="mp-readout" hidden></div>
+<div class="mp-plate mp-section"><div class="mp-byline"><div><h2>Выход без префикса</h2><p class="mp-sub" id="mpl-default"></p></div><div class="mp-rack"><button class="mp-action" id="mpl-change">Изменить выход</button><button id="mpl-transfer">Перенос и копия</button><button id="mpl-refresh">Обновить</button><button id="mpl-logout">Выйти</button></div></div></div>
+<div class="mp-panels">
+<section class="mp-plate mp-section"><div class="mp-split"><h2>Префиксы</h2><button id="mpl-plusrule" class="mp-action">+ Префикс</button></div><div id="mpl-rules"></div><div class="mp-note">Неизвестный префикс блокирует выход. Для кодов используйте латиницу.</div></section>
+<section class="mp-plate mp-section"><div class="mp-split"><h2>Серверы</h2><button id="mpl-add" class="mp-action">+ Добавить сервер</button></div><div id="mpl-servers"></div><div class="mp-note">При обрыве прямой выход закрыт. Переключение на резерв выполняется вручную.</div></section>
+</div>
+<section class="mp-plate mp-section"><div class="mp-split"><h2>Клиенты Amnezia</h2><span class="mp-info" id="mpl-count"></span></div><div id="mpl-clients" class="mp-list"></div></section>
+</section>
+<section class="mp-flow" id="mpl-flow" hidden><div class="mp-contents"><div class="mp-byline"><button class="mp-back" id="mpl-back">← К маршрутам</button><span class="mp-mini" id="mpl-step"></span></div><h1 id="mpl-title"></h1><div class="mp-plate mp-form" id="mpl-fields"></div>
+<div class="mp-error" role="alert" id="mpl-error" hidden></div><div class="mp-info" role="status" id="mpl-wait"></div></div></section>
+</div></body></html>

@@ -1,0 +1,97 @@
+import sys, os, tempfile, secrets, time
+from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import network as N, control as C
+from unittest.mock import patch
+os.environ['MP_IP']='192.0.2.10'
+import web as W
+def main():
+    st={'default':'IL','active':{'IL':0,'CZ':1},'rules':{'IL':'IL','WORK':'IL','CZ':'CZ'}}
+    for name,c in [('Клиент','IL'),('IL-Юля','IL'),('cZ-one','CZ'),('ZZ-three',None),('IL-',None),('CZ-client-2','CZ'),('WORK-Фёдор','IL'),('CZ','IL')]:
+        assert N.classify(name,st)==c
+    st['default']=None
+    assert N.classify('Алекс',st) is None
+    assert N.classify('IL-Олег',st)=='IL'
+    for addr in ['10.0.0.4','127.0.0.1','::1','169.254.169.254','::ffff:127.0.0.1','something','ff02::1','fe80::12','224.0.0.1','192.168.1.1']:
+        try: C.netparse(addr,{'nodes':{}})
+        except C.Reject: pass
+        else: raise AssertionError('private IP')
+    with tempfile.TemporaryDirectory() as tmp:
+        W.DB=Path(tmp)
+        initial=str(1_000_000_000+secrets.randbelow(9_000_000_000))
+        other=str(int(initial)-1)
+        pw=secrets.token_urlsafe(24)
+        assert W.init(initial) and not W.init(other)
+        assert W.read()['must_change'] and W.read()['hash'].startswith('$argon2id$')
+        assert (W.DB/'auth.json').stat().st_mode & 0o777 == 0o600
+        assert initial not in (W.DB/'auth.json').read_text()
+        W.store(dict(enrollment='old',secret='old'))
+        assert W.init(initial) and not {'secret','enrollment'}.intersection(W.read())
+        client=W.app.test_client()
+        second=W.app.test_client()
+        def api(path,who=client,**data):
+            return who.post('/api/'+path,base_url=W.ORIGIN,json=data,headers={'Origin':W.ORIGIN,'X-MP':'1'})
+        def private(who=client):
+            return who.get('/private/admin.js',base_url=W.ORIGIN).status_code
+        def sign(password=initial,who=client):
+            return api('login',who,username='admin',password=password)
+        def change(password=pw,who=client):
+            return api('login',who,action='change',password=password,confirm=password)
+        assert api('manage',op='state').status_code==401 and private()==401
+        assert api('transfer',op='export').status_code==401
+        packet=dict(pub='test',token='test',id='test',used=[])
+        assert api('enroll',**packet).status_code==403
+        with patch.object(W,'send_control',return_value=dict(ok=True)) as send:
+            resp=client.post('/api/enroll',base_url=W.ORIGIN,json=packet,headers={'X-MP-Enroll':'1','X-Real-IP':'192.0.2.5'})
+            assert resp.status_code==200 and send.call_args.args[0]['from']=='192.0.2.5'
+            assert client.post('/api/enroll',base_url=W.ORIGIN,json=dict(packet,op='restore'),headers={'X-MP-Enroll':'1'}).status_code==403
+        assert client.post('/api/login',json={}).status_code==403
+        assert api('login',ticket='old',show=True).status_code==401
+        assert change().status_code==401
+        assert api('login',username='user',password=initial).status_code==401
+        assert sign(other).status_code==401
+        first=sign()
+        assert first.status_code==200 and first.json['change_required'] is True
+        cookie=first.headers['Set-Cookie']
+        assert all(x in cookie for x in ('Secure','HttpOnly','SameSite=Strict','__Host-mp='))
+        assert private()==401 and api('manage',op='state').status_code==401
+        assert client.get('/private/admin.html',base_url=W.ORIGIN).status_code==401
+        assert change(initial).status_code==400
+        assert change(' '*16).status_code==400
+        assert api('login',action='change',password=pw,confirm='').status_code==400
+        assert private()==401 and W.read()['must_change']
+        assert sign(who=second).json['change_required']
+        result=change()
+        assert result.status_code==200 and result.json['change_required'] is False
+        assert result.headers['Set-Cookie']!=cookie
+        assert private()==200 and private(second)==401 and change(who=second).status_code==401
+        assert not W.read()['must_change'] and 'until' not in W.read()
+        with patch.object(W,'send_control',return_value=dict(ok=True)) as send:
+            assert api('manage',op='export').status_code==403
+            assert api('transfer',op='export',password=pw,phrase=pw).status_code==403
+            assert api('transfer',op='export',password='a'*22,phrase='b'*24).status_code==403
+            assert not send.called
+            assert api('transfer',op='export',password=pw,phrase='c'*23).status_code==200
+            assert 'password' not in send.call_args.args[0]
+        assert not W.init(other) and change().status_code==401
+        assert api('logout').status_code==200 and private()==401
+        assert sign().status_code==401
+        assert sign(pw).json['change_required'] is False and private()==200
+        assert W.init(other,True) and private()==401 and sign(pw).status_code==401
+        assert sign(other).json['change_required'] and private()==401
+        for session in W.sessions.values(): session['end']=time.time()-1
+        assert change().status_code==401
+        assert sign(other).json['change_required']
+        assert api('logout').status_code==200 and change().status_code==401
+        W.store(dict(W.read(),until=time.time()-1))
+        assert sign(other).status_code==401
+        W.store(dict(hash='old',secret='old'))
+        try: W.init(initial)
+        except SystemExit: pass
+        else: raise AssertionError('Refuse silent replacement of configured legacy login')
+        assert W.init(initial,True)
+        W.failures.clear()
+        for _ in range(6): assert api('login',username='user',password=initial).status_code==401
+        assert sign().status_code==429
+    print('PASS prefix selection, SSRF limits, temporary password, restricted session, required change, logout, expiry, reset, rate limits')
+if __name__=='__main__': main()

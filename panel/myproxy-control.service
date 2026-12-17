@@ -1,0 +1,21 @@
+[Unit]
+Description=MyProxy local route controller
+After=docker.service awg-link-guard.service myproxy-fresh.service network.target
+StartLimitIntervalSec=0
+[Service]
+Type=simple
+Group=myproxy
+ExecStart=/usr/bin/python3 -B /opt/myproxy-panel/control.py
+Restart=on-failure
+RestartSec=4
+RuntimeDirectory=myproxy-control
+RuntimeDirectoryMode=0750
+UMask=0077
+LimitCORE=0
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+ReadWritePaths=/etc/myproxy-panel /etc/systemd/system -/etc/awg-link
+NoNewPrivileges=yes
+[Install]
+WantedBy=multi-user.target
