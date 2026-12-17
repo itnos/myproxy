@@ -141,7 +141,6 @@ def report(address,number=0,save=False):
     else:say('Недавнего подключения не видно. Это нормально, если VPN сейчас выключен. Если подключиться не получается, проверьте в кабинете хостинга UDP '+str(d['outside'])+'.')
     check_listeners(address)
     firewall(d['outside'])
-    say('Сетевой экран хостинга с сервера не виден. Проверка с телефона — откройте https://'+address+'/ после установки через мобильный интернет.')
     if save:put(Path('.ingress.json'),json.dumps(d,sort_keys=True))
     return d
 if __name__=='__main__':

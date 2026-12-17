@@ -15,7 +15,7 @@ os.umask(0o077)
 def info(*args): print(*args,flush=True)
 def deliver(ip,password,folder):
     # Only an explicitly requested private copy may be written to disk.
-    details=(f'Панель https://{ip}/ · нажмите на логотип ОБЪЁМ\n'
+    details=(f'Откройте в браузере https://{ip}/ и нажмите на логотип «ОБЪЁМ».\n'
              f'Логин   admin\nВременный пароль   {password}\n'
              'В течение 24 часов войдите и задайте свой пароль от 15 символов.')
     if folder:
@@ -31,7 +31,7 @@ def deliver(ip,password,folder):
         with open('/dev/tty','w',encoding='utf-8') as term:
             print(details,file=term)
 def check_site(ip):
-    info('Проверяю с этого Mac, открывается ли сайт извне…')
+    info('Проверяю доступ к сайту с этого Mac…')
     for proto,port in [('https',443),('http',80)]:
         path=proto+'://'+ip+'/'
         r=sp.run(['/usr/bin/curl','-q','--noproxy','*','-sS','--max-time','8','--connect-timeout','5','-o','-','-w','\n%{http_code}\n%{redirect_url}',path],capture_output=True)
@@ -39,7 +39,7 @@ def check_site(ip):
         ok=(status==b'200' and b'mpl-entrance' in body) if port==443 else (status in (b'301',b'302',b'307',b'308') and url==('https://'+ip+'/').encode())
         if not r.returncode and ok:info('Доступ с Mac подтверждён · TCP',port)
         elif r.returncode==60:info('Предупреждение. Не удалось проверить сертификат. Не вводите пароль до устранения ошибки.')
-        else:info(f'Предупреждение. С этого Mac не удалось открыть MyProxy по TCP {port}. Попробуйте с телефона без VPN. Проверьте в кабинете хостинга входящий TCP {port} для этого сервера.')
+        else:info(f'Предупреждение. С этого Mac не удалось открыть MyProxy по TCP {port}. Проверьте в кабинете хостинга, разрешены ли входящие подключения по TCP на порт {port}.')
 def main(args=None):
     p=argparse.ArgumentParser()
     p.add_argument('--ip',default=DEFAULT); p.add_argument('--key')
@@ -122,7 +122,7 @@ def main(args=None):
     if not issued:
         if 'ACCOUNT-PRESERVED' not in log: raise SystemExit('Не удалось подтвердить состояние входа.')
         info('Действующий пароль сохранён.')
-        info('Откройте https://'+ip+'/ и нажмите на логотип ОБЪЁМ.')
+        info('Откройте в браузере https://'+ip+'/ и нажмите на логотип «ОБЪЁМ».')
     check_site(ip)
 if __name__=='__main__':
     try: main()

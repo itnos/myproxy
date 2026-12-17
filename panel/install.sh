@@ -176,4 +176,3 @@ if ! curl -fsS --noproxy '*' --resolve "$IP:443:127.0.0.1" "https://$IP/" | grep
 fi
 test "$(curl -s --noproxy '*' --resolve "$IP:443:127.0.0.1" -o /dev/null -w '%{http_code}' "https://$IP/private/admin.html")" = 401
 echo 'HTTPS-READY'
-echo "MyProxy · На сервере сайт отвечает. Откройте https://$IP/ с телефона без VPN. Если страница не открывается, проверьте TCP 443 в кабинете хостинга. Для продления сертификата также оставьте открытым TCP 80."

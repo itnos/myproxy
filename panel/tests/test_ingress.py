@@ -27,6 +27,7 @@ with tempfile.TemporaryDirectory() as tmp:
     with patch.object(I,'probe',side_effect=stub),contextlib.redirect_stdout(io.StringIO()) as output:
         data=I.report(addr)
         assert '55555' in output.getvalue() and '443/TCP' in output.getvalue()
+        assert 'https://' not in output.getvalue()  # No login instructions before installation.
         assert data['inside']==60000 and data['outside']==55555
         extras=[data,dict(data,name='another',outside=55556)]
         assert '55556' in reject(I.Select,I.choose,extras)
