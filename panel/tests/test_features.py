@@ -92,7 +92,7 @@ def main(d):
     plan=C.run(q)
     assert plan['port']==47777 and plan['oldport']==48888 and plan['clients']==1
     denied(C.run,dict(q,op='restore',confirm='8.8.8.8'))
-    restore=dict(q,op='restore',confirm=P.gateway())
+    restore=dict(q,op='restore',confirm=P.gateway(),token=plan['token'],clients=[p['id'] for p in plan['profiles']])
     with patch.object(C,'update',side_effect=RuntimeError('simulated failure')):
         denied(C.run,restore)
     assert snapshot==current[0] and not N.path(2).exists()

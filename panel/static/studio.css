@@ -292,6 +292,24 @@ body.private{background:light-dark(#f5f7fb,#101724)}
 #mp-route-lab .mp-copy{display:block;box-sizing:border-box;margin-top:8px;resize:vertical;width:100%;min-width:0;font:14px/1.5 ui-monospace,monospace;overflow-wrap:anywhere;white-space:pre-wrap;padding:12px;color:inherit;background:#101825;border:1px solid var(--edge);border-radius:10px}
 #mp-route-lab .mp-form .mp-readout,#mp-route-lab .mp-form .mp-label{overflow-wrap:anywhere;min-width:0}
 #mp-route-lab .mp-form input[type=file]{width:100%;max-width:100%}
+#mp-route-lab .mp-form .mp-divider{border-top:1px solid var(--edge);padding-top:18px;margin-top:2px}
+#mp-route-lab .mp-form .mp-setting{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 15px;padding:15px;justify-items:start;align-items:center;text-align:left;background:var(--mat);border:1px solid var(--edge);color:var(--ac)}
+#mp-route-lab .mp-form .mp-setting:after{grid-column:2;grid-row:1/3;content:'›';font-size:22px;font-weight:400}
+#mp-route-lab .mp-form .mp-setting:hover{background:var(--tint);border-color:var(--line)}
+#mp-route-lab .mp-form .mp-setting.mp-risk{color:var(--bad)}
+#mp-route-lab .mp-setting b,#mp-route-lab .mp-choice b{display:block;font-weight:600}
+#mp-route-lab .mp-form :is(.mp-choice,.mp-setting,.mp-details) small{color:var(--soft);font-size:13px;line-height:1.43;font-weight:400;display:block;overflow-wrap:anywhere}
+#mp-route-lab .mp-form .mp-choice{display:grid;grid-template-columns:20px minmax(0,1fr) auto;gap:4px 10px;align-items:start;cursor:pointer;padding-block:2px;overflow-wrap:anywhere}
+#mp-route-lab .mp-choice input[type=checkbox]{accent-color:var(--ac);width:18px;height:18px;min-height:18px;margin:1px 0}
+#mp-route-lab .mp-choice em{font-size:12px;font-weight:550;font-style:normal;color:var(--ac)}
+#mp-route-lab .mp-choice[data-action=same]{cursor:default}
+#mp-route-lab .mp-choice[data-action=same] em{color:var(--soft)}
+#mp-route-lab .mp-form .mp-choice .mp-block,#mp-route-lab .mp-choice:is([data-action=replace],[data-action=activate],[data-action=switch]) em{color:var(--bad)}
+#mp-route-lab .mp-form .mp-danger-fill:hover{background:var(--bad);filter:brightness(.95)}
+@container mp (max-width:515px){
+  #mp-route-lab .mp-form .mp-choice{grid-template-columns:20px minmax(0,1fr)}
+  #mp-route-lab .mp-choice em{grid-column:2}
+}
 #mp-route-lab .mp-ip-help{min-width:0;font-size:14px;line-height:1.5}
 #mp-route-lab .mp-ip-help summary{color:var(--accent,#9bb9ff);cursor:pointer}
 #mp-route-lab .mp-ip-help>*+*{margin-top:10px}

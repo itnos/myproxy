@@ -46,6 +46,8 @@ def main():
         for op in ('update_check','update_install','update_status'):
             assert api('manage',op=op,rev=1).status_code==401
         assert api('transfer',op='export').status_code==401
+        settings=('settings_reset','settings_preview','settings_plan','settings_restore','clients_preview','clients_restore')
+        for op in settings:assert api('transfer',op=op).status_code==401
         packet=dict(pub='test',token='test',id='test',used=[])
         assert api('enroll',**packet).status_code==403
         with patch.object(W,'send_control',return_value=dict(ok=True)) as send:
@@ -86,6 +88,19 @@ def main():
             assert not send.called
             assert api('transfer',op='export',password=pw,phrase='c'*23).status_code==200
             assert 'password' not in send.call_args.args[0]
+            for op in settings:
+                send.reset_mock()
+                assert api('manage',op=op).status_code==403
+                assert api('transfer',op=op,password='wrong'*4,confirm='ОЧИСТИТЬ',phrase='b'*24).status_code==403
+                if op=='settings_reset':
+                    assert api('transfer',op=op,password=pw).status_code==400
+                    extra=dict(confirm='ОЧИСТИТЬ')
+                else:
+                    assert api('transfer',op=op,password=pw,phrase=pw).status_code==403
+                    extra=dict(phrase='b'*24)
+                assert not send.called
+                assert api('transfer',op=op,password=pw,**extra).status_code==200
+                assert 'password' not in send.call_args.args[0]
         assert not W.init(other) and change().status_code==401
         for session in W.sessions.values():session['seen']=time.time()-1201
         expired=api('manage',op='update_status',rev=1)

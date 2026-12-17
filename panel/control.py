@@ -182,6 +182,7 @@ def remove_node(q,st,n):
 def run(q):
     op=q['op']
     if op=='update_status':return dict(version=U.current(),update=U.status())
+    require(not T.journal().exists(),'Служба завершает изменение настроек. Обновите данные чуть позже.')
     if op in ('add','fingerprint','update_check','update_install'):
         if not busy.acquire(False): raise Reject('Уже выполняется другая операция. Повторите чуть позже.')
         try:
@@ -189,12 +190,14 @@ def run(q):
             if op=='update_check':return U.check()
             if op=='update_install':
                 with lock:
+                    require(not T.journal().exists(),'Дождитесь восстановления настроек.')
                     require(q.get('rev')==N.settings()['rev'],'Обновите данные и проверьте версию ещё раз.')
                     return U.start(q)
             if op=='fingerprint': return user_ssh(pinned(q,N.settings()))
             return add(q)
         finally: busy.release()
     with lock:
+        require(not T.journal().exists(),'Дождитесь восстановления настроек.')
         st=N.settings()
         if op=='state': return public(st)
         require(not U.running(),'Идёт обновление панели. Дождитесь завершения.')
@@ -206,7 +209,8 @@ def run(q):
             require(not busy.locked(),'Дождитесь окончания установки.')
             return P.invite(q,st,sys.modules[__name__])
         if op=='revoke':return P.revoke(q)
-        if op in ('export','restore','preview'):
+        if op in ('export','restore','preview','clients_preview','clients_restore',
+                  'settings_preview','settings_plan','settings_restore','settings_reset'):
             require(not busy.locked(),'Завершите подключение нового узла.')
             return T.transfer(q,st,sys.modules[__name__])
         if op in ('activate','remove','probe'):
@@ -251,6 +255,7 @@ def monitor():
         try:
             with lock:
                 st=N.settings()
+                if T.journal().exists():T.recover(st)
                 pid,ns,paths,port=N.namespace()
                 if '0' not in st['nodes']:
                     contents=N.host_block(paths,port)

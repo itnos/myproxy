@@ -149,7 +149,8 @@ def enroll():
 def transfer():
     if not authorized():return err('Нужен вход в панель.',401)
     q=request.get_json(silent=True)
-    if not isinstance(q,dict) or q.get('op') not in ('export','preview','restore'):return err()
+    if not isinstance(q,dict) or q.get('op') not in ('export','preview','restore','clients_preview','clients_restore',
+                                                    'settings_preview','settings_plan','settings_restore','settings_reset'):return err()
     password=q.pop('password',None)
     if not isinstance(password,str) or not 15<=len(password)<=192:return err('Укажите пароль администратора.')
     with guard:
@@ -157,6 +158,9 @@ def transfer():
         if db['must_change']:return err()
         try:ph.verify(db['hash'],password)
         except VerifyMismatchError:return err('Неверный пароль администратора.')
+    if q['op']=='settings_reset':
+        if q.get('confirm')!='ОЧИСТИТЬ':return err('Введите ОЧИСТИТЬ для подтверждения.',400)
+        return send_control(q)
     if not isinstance(q.get('phrase'),str) or q.get('phrase')==password:
         return err('Выберите отдельный пароль архива.')
     return send_control(q)
@@ -167,7 +171,7 @@ def send_control(q):
             s.connect(SOCKET)
             s.sendall(json.dumps(q,ensure_ascii=False).encode()+b'\n')
             q.pop('password',None)
-            with s.makefile('rb') as stream: answer=json.loads(stream.readline(13*1024*1024 if q['op'] in ('export','restore','preview') else 500000))
+            with s.makefile('rb') as stream: answer=json.loads(stream.readline(13*1024*1024 if q['op'] in ('export','restore','preview','clients_preview') else 500000))
         return jsonify(answer),400 if answer.get('error') else 200
     except Exception:
         return err('Служба маршрутов недоступна. Состояние можно проверить после обновления.',503)
