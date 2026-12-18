@@ -15,7 +15,7 @@ class Reject(Exception): pass
 def require(ok,why):
     if not ok: raise Reject(why)
 def code(s):
-    require(isinstance(s,str) and re.fullmatch('[A-Z]{2}',s) and s!='RU','Страна задаётся двумя латинскими буквами')
+    require(isinstance(s,str) and re.fullmatch('[A-Z]{2}',s),'Страна задаётся двумя латинскими буквами')
     return s
 def prefix(s):
     require(isinstance(s,str) and re.fullmatch('[A-Z][A-Z0-9]{1,9}',s),'Префикс должен содержать 2–10 латинских букв или цифр и начинаться с буквы.')

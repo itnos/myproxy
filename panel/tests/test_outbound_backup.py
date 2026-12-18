@@ -20,7 +20,7 @@ AllowedIPs = 0.0.0.0/0
 Endpoint = 1.0.0.1:5500
 ''')[0]
     for i,rec,source,addr in [(5,xray,url,'1.0.0.1'),(6,awg,'','1.0.0.1')]:
-        node=dict(name='VPN-'+str(i),code='CZ',ip=addr,v6=None,builtIn=False,suggest=None,
+        node=dict(name='VPN-'+str(i),code='RU' if i==6 else 'CZ',ip=addr,v6=None,builtIn=False,suggest=None,
                   transport='import',imported=rec['kind'],subscription=bool(source),uid=rec['uid'])
         T.store_outbound(node,rec,source)
         assert T.open_outbound(node)==(rec,source)
@@ -257,6 +257,7 @@ Endpoint = 1.0.0.1:5500
     assert migrated['dnsOrder']==current['dnsOrder']
     assert T.open_outbound(migrated['nodes']['5'])==(xray,url)
     assert T.open_outbound(migrated['nodes']['6'])==(awg,'')
+    assert migrated['nodes']['6']['code']=='RU' and migrated['nodes']['5']['code']=='CZ'
     assert not any(migrated['nodes'][k].get(field) for k in ('5','6') for field in ('ownerKey','relocated','sshAccess'))
     legacy=copy.deepcopy(data)
     source=legacy['routes']

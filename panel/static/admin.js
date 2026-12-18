@@ -15,11 +15,11 @@
     el(key).hidden = !text
   }
   const upper = s => s.replace(/[a-z]/g, v => v.toUpperCase())
-  const codes = ('AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW').split(' ')
+  const codes = ('AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW').split(' ')
   const locale = typeof Intl.DisplayNames==='function' ? new Intl.DisplayNames(['ru'],{type:'region'}) : null
-  const labels = {IL:'Израиль',CZ:'Чехия',PL:'Польша',DE:'Германия',NL:'Нидерланды',FI:'Финляндия',US:'США'}
+  const labels = {RU:'Россия',IL:'Израиль',CZ:'Чехия',PL:'Польша',DE:'Германия',NL:'Нидерланды',FI:'Финляндия',US:'США'}
   const country = code => labels[code] || locale?.of(code) || code
-  const choices = codes.filter(c=>c!=='RU').sort((a,b)=>country(a).localeCompare(country(b),'ru'))
+  const choices = [...codes].sort((a,b)=>country(a).localeCompare(country(b),'ru'))
   let db, loading=false, signedIn=Date.now()
   const fields=el('fields')
   const active=code=>db.nodes[db.active[code]]
@@ -75,10 +75,10 @@
   const summary=t=>fields.append(txt(t,'mp-readout'))
   const main=(text,f)=>fields.append(bt(text,f,'mp-mainbtn'))
   const logout=async()=>{
-    try{await fetch('/api/logout',{method:'POST',mode:'same-origin',redirect:'error',headers:{'Content-Type':'application/json','X-MP':'1'},body:'{}'})}finally{location.replace('/')}
+    try{await fetch('/api/logout',{method:'POST',mode:'same-origin',referrerPolicy:'strict-origin',redirect:'error',headers:{'Content-Type':'application/json','X-MP':'1'},body:'{}'})}finally{location.replace('/')}
   }
   async function api(data,path='/api/manage',signal){
-    const r=await fetch(path,{signal,method:'POST',mode:'same-origin',redirect:'error',headers:{'Content-Type':'application/json','X-MP':'1'},body:JSON.stringify({...data,rev:db?.rev})})
+    const r=await fetch(path,{signal,method:'POST',mode:'same-origin',referrerPolicy:'strict-origin',redirect:'error',headers:{'Content-Type':'application/json','X-MP':'1'},body:JSON.stringify({...data,rev:db?.rev})})
     if(r.status===401){location.replace('/#login');throw Error('Войдите снова.')}
     if(r.status===429)throw Error('Слишком много запросов. Повторите чуть позже.')
     if(!r.headers.get('Content-Type')?.includes('application/json'))throw Error('Служба недоступна. Проверьте состояние ещё раз.')

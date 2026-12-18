@@ -392,7 +392,7 @@ def switches(root):
     print('PASS independent switches, no delay or direct fallback, Amnezia, Xray, DNS, rollback, stale requests, original exit')
 
 
-def import_api(tmp):
+def import_api(tmp,region):
     N.ROOT=Path(tmp);N.CONF=N.ROOT/'routes.json'
     N.save(dict(active={},nodes={},rev=1,rules={},default=None,next=1))
     url='https://example.org/subscription/test'
@@ -409,8 +409,10 @@ def import_api(tmp):
         info=request('preview',source=url)
         assert url not in json.dumps(info) and secret not in json.dumps(info)
         items=[dict(uid=r['uid'],name=r['label'],code='CZ') for r in info['items']]
+        items[0]['code']=region
         assert request('add',token=info['token'],items=items)['added']==[1,2]
         saved=N.settings()
+        assert saved['nodes']['1']['code']==region and saved['nodes']['2']['code']=='CZ'
         assert not saved['active'] and not saved['rules'] and secret not in N.CONF.read_text()
         assert all(i['already'] for i in request('preview',source=url)['items'])
         reject(request_token,request,info,items)
@@ -431,6 +433,7 @@ def import_api(tmp):
         assert newkey in json.dumps(T.open_outbound(fresh['nodes']['1'])[0])
         assert fresh['nodes']['2']==saved['nodes']['2']
         assert fresh['rev']==saved['rev']+1
+        assert fresh['nodes']['1']['code']==region
     with W.app.test_client() as web,patch.object(W,'authorized',return_value=True),\
          patch.object(W,'send_control',side_effect=lambda q:(q,200)):
         headers={'X-MP':'1','Origin':'https://192.0.2.1'}
@@ -445,4 +448,5 @@ if __name__=='__main__':
     with tempfile.TemporaryDirectory() as tmp:startup(Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:server_status(Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:switches(Path(tmp))
-    with tempfile.TemporaryDirectory() as directory:import_api(directory)
+    for region in ('CZ','RU'):
+        with tempfile.TemporaryDirectory() as directory:import_api(directory,region)
