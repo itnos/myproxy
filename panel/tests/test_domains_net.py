@@ -302,7 +302,7 @@ def ech_checks():
         finally:
             cmd('ip','link','set',N.ifname(1),'up')
             cmd('ip','route','replace','default','dev',N.ifname(1),'table',49001)
-        policy.update(ech=True,rules=[rule('front','block'),rule('addr','country:IL')])
+        policy.update(ech=True,rules=[rule('front','block'),rule('addr','node:2')])
         N.apply(state)
         synthetic_tls(1,'ech',None)
         synthetic_tls(1,'ech',il,'different.example')
@@ -359,9 +359,10 @@ try:
     def rule(k,to,who=''):return dict(list=k,target=to,client=who)
     d=dict(enabled=True,default='client',unknown='block',dns=dict(servers=[],delay=60),ech=False,
            lists=[group('service','example.com'),group('home','local.example',False),group('lost','gone.example')],
-           rules=[rule('service','client'),rule('service','country:IL','1'*24),rule('home','direct'),rule('lost','country:DE')])
-    st=dict(rules=dict(CZ='CZ',IL='IL'),nodes={'1':{},'2':{}},default=None,active=dict(CZ=1,IL=2),domainRouting=d,paused=['4'*24])
+           rules=[rule('service','client'),rule('service','node:2','1'*24),rule('home','direct'),rule('lost','block')])
+    st=dict(rules=dict(CZ='1',IL='2'),nodes={'1':{},'2':{}},default=None,routingVersion=2,domainRouting=d,paused=['4'*24])
     cz='CZ 10.221.1.1';il='IL 10.221.2.1';entry='entry 9.9.9.1'
+    for n in (1,2):N.health.record(n,st['nodes'][str(n)],True)
     import panel_https
     panel_https.amnezia(N.ROOT,st,cs,ns,wan,test)
     ech_checks()
@@ -415,7 +416,7 @@ try:
     flag(3,True);test(1,'example.com',de)
     flag(2,True);test(1,'example.com',il)
     flag(1,True);test(1,'example.com',il)
-    assert st['active']=={'CZ':1,'IL':2}
+    assert st['rules']=={'CZ':'1','IL':'2'}
     print('PASS priority IL > DE (standby) > CZ > blocked > DE > IL with live HTTPS probes')
 
     # The original client gateway can be switched off too. The two
@@ -441,8 +442,34 @@ try:
     del multi['nodes']['1']['disabled']
     N.apply(multi)
     test(1,'example.com',cz,True)
-    assert multi['active']==st['active'] and multi['rules']==st['rules']
+    assert N.gateways(multi)==N.gateways(st) and multi['rules']==st['rules']
     print('PASS exit switches bypass 300s delay, shared client and policy, all off blocks, re-enable')
+
+    # Отключение правила должно вести к следующему совпадению. У прямого
+    # резерва сохраняются проверка ECH и запреты для других соединений.
+    policy=dict(d,default='chain:2,direct@300',confirmed='block',ech=True,
+                rules=[rule('service','client'),rule('service','block','1'*24)])
+    custom=dict(planned,nodes={'1':{},'2':{},'3':{}},domainRouting=policy)
+    N.apply(custom)
+    test(1,'example.com',None,True)
+    test(1,'unlisted.example',il,True)
+    policy['rules'][1]['enabled']=False
+    N.apply(custom)
+    test(1,'example.com',cz,True)
+    policy['rules'][0]['enabled']=False
+    N.apply(custom)
+    test(1,'example.com',il,True)
+    custom['nodes']['2']['disabled']=True
+    N.apply(custom)
+    test(1,'example.com',entry,True)
+    synthetic_tls(1,'ech',cz)
+    test(1,'8.8.8.8',None,True)
+    test(4,'unlisted.example',None,True)
+    policy['rules'][1]['enabled']=True
+    N.apply(custom)
+    test(1,'example.com',None,True)
+    test(2,'example.com',entry,True)
+    print('PASS персональное правило, общее, прямой резерв, проверка ECH и возврат блокировки',flush=True)
 
     # DNS-only priorities. There are no explicit node rules which could
     # otherwise mask missing monitoring of a primary or standby server.
@@ -563,6 +590,7 @@ try:
     N.read_peers=original_peers
     print('PASS automatic DNS, numeric and insertion order, removal and addition, delay, recovery and zero direct packets')
 
+    for n in (1,2):N.health.record(n,st['nodes'][str(n)],True)
     N.apply(st)
     proc=N._domain_proc
     N.apply(st,force=True)
@@ -588,7 +616,7 @@ try:
     test(1,'1.1.1.1',None,True)
     # Independent choices, including both IP cases on the SAME address.
     new=N.separate_routes(d)
-    new.update(default='country:CZ',confirmed='direct',unknown='country:IL')
+    new.update(default='node:1',confirmed='direct',unknown='node:2')
     split=dict(st,domainRouting=new)
     N.apply(split)
     test(1,'example.org',cz,True,'1.1.1.1')
@@ -600,7 +628,7 @@ try:
     test(1,'example.org',None,True,'1.1.1.1')
     test(1,'1.1.1.1',entry)
     test(1,'1.1.1.1',il,True)
-    new['confirmed']='country:CZ'
+    new['confirmed']='node:1'
     N.apply(split)
     test(1,'1.1.1.1',cz)
     test(1,'1.1.1.1',il,True)
@@ -611,7 +639,7 @@ try:
     test(1,'local.example',entry,True)
     print('PASS independent visible domain, plain HTTP IP, unnamed TLS on the same address')
     # One policy for unnamed connections, with no special-case destination.
-    generic=dict(new,default='country:IL',confirmed='country:CZ',unknown='direct',lists=[],rules=[])
+    generic=dict(new,default='node:2',confirmed='node:1',unknown='direct',lists=[],rules=[])
     trial=dict(st,domainRouting=generic)
     N.apply(trial)
     for addr in ('1.1.1.1','1.1.1.2'):
@@ -630,14 +658,14 @@ try:
     N.apply(trial)
     test(1,'1.1.1.1',entry)
     test(1,'1.1.1.1',entry,True)
-    generic.update(lists=[group('pick','1.1.1.1')],rules=[rule('pick','block'),rule('pick','country:IL','2'*24)])
+    generic.update(lists=[group('pick','1.1.1.1')],rules=[rule('pick','block'),rule('pick','node:2','2'*24)])
     N.apply(trial)
     test(1,'1.1.1.1',None,True)
     test(2,'1.1.1.1',il,True)
     test(1,'1.1.1.2',entry,True)
     print('PASS direct unnamed policy, distinct HTTP, TLS and UDP, DNS, client blocks and higher priority rules')
     # No IP lists. The single global setting covers all permitted clients.
-    d['unknown']='country:IL'
+    d['unknown']='node:2'
     N.apply(st)
     test(1,'1.1.1.1',il,True)
     test(2,'1.1.1.2',il)
@@ -651,7 +679,7 @@ try:
     d['unknown']='block'
     d['lists'][0]['domains'].append('1.1.1.1')
     d['lists'].append(group('net','1.0.0.0/24',False))
-    d['rules'].append(rule('net','country:IL'))
+    d['rules'].append(rule('net','node:2'))
     N.apply(st)
     test(1,'1.1.1.1',il,True)
     test(2,'1.1.1.1',cz,True)
@@ -665,7 +693,7 @@ try:
     test(4,'1.1.1.1',None,True)
     udp(53,'CZ','1.1.1.1');udp(9889,'IL','1.1.1.1')
     print('PASS literal IPv4, mixed rules, CIDR, no-name guard and DNS exception')
-    d.update(unknown='direct',ipPolicy=dict(confirmed='direct',uncertain='country:IL'))
+    d.update(unknown='direct',ipPolicy=dict(confirmed='direct',uncertain='node:2'))
     d['lists'][1]['domains'].append('1.1.1.2')
     N.apply(st)
     process=N._domain_proc
@@ -700,12 +728,12 @@ try:
     test(2,'1.1.1.2',None,True)
     http_host('1.1.1.1',None)
     test(2,'1.1.1.2',entry)
-    d['ipPolicy']=dict(confirmed='country:IL',uncertain='client')
+    d['ipPolicy']=dict(confirmed='node:2',uncertain='client')
     N.apply(st)
     test(2,'1.1.1.2',il)
     test(2,'1.1.1.2',cz,True)
     assert not N.domain_wan().exists()
-    d['ipPolicy']=dict(confirmed='direct',uncertain='country:IL')
+    d['ipPolicy']=dict(confirmed='direct',uncertain='node:2')
     N.apply(st)
     cmd('ip','link','del','mpawg2')
     test(2,'1.1.1.2',None,True)
@@ -717,7 +745,7 @@ try:
     del d['ipPolicy']
     d['lists'][1]['domains'].remove('1.1.1.2')
     d['default']='client'
-    d['unknown']='country:IL'
+    d['unknown']='node:2'
     N.apply(st)
     assert N._http_proc is None
     test(2,'1.1.1.2',None,True)
@@ -727,7 +755,7 @@ try:
     N._domain_proc.kill();N._domain_proc.wait()
     test(1,'local.example',None);test(1,'other.example',None)
     N.apply(st);test(1,'other.example',cz)
-    d['rules']=[rule('service','country:IL','1'*24)]
+    d['rules']=[rule('service','node:2','1'*24)]
     N.apply(st)
     test(1,'local.example',cz)
     assert not N.domain_wan().exists() and cmd('ip','link','show',N.a(N.DIRECT),soft=True) is None

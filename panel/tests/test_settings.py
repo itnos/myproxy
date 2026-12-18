@@ -85,6 +85,7 @@ def fixture(root):
                  builtIn=False,externalPort=54000+n)
         if not v6:row['fingerprint']=P.fingerprint(pk)
         st['nodes'][str(n)]=row
+    st=N.server_routes(st)
     N.save(st)
     return st,events,clients,files
 
@@ -136,7 +137,7 @@ def main(root,plain=False):
     assert not events and N.settings()==original
     reset(pendingId='join')
     assert not P.pending() and not T.journal().exists()
-    assert N.settings()==dict(nodes={},rules={},default=None,active={},next=1,rev=8)
+    assert N.settings()==dict(nodes={},rules={},default=None,routingVersion=2,next=1,rev=8)
     assert events[0][0]=='host' and events[1]==('vpn',N.classifier({})) and events[2][0]=='detach'
     assert all(not N.path(i).exists() for i in (1,3,4))
     assert not any(N.assignments(N.settings(),clients).values())
@@ -156,26 +157,36 @@ def main(root,plain=False):
     assert not T.journal().exists() and not N.path(3).exists() and N.settings()['rev']==8
     restore(first,review)
     state=N.settings()
-    assert state['rules']=={'CZ':'CZ'} and state['active']=={'CZ':3} and state['default'] is None
+    assert state['rules']=={'CZ':'3'} and N.gateways(state)=={3} and state['default'] is None
     assert set(state['nodes'])=={'3'} and 'Endpoint' not in (N.path(3)/'link.conf').read_text()
     assert N.assignments(state,clients)['10.8.1.5']==3
-    state['rules'].update(IL='CZ',KEEPME='CZ');N.save(state)
+    state['rules'].update(IL='3',KEEPME='3');N.save(state)
     before=(N.path(3)/'link.conf').read_bytes()
     events.clear()
     apply(choice(['1']))
-    assert N.settings()['rules']['IL']=='CZ' and ('detach',3) not in events
+    assert N.settings()['rules']['IL']=='3' and ('detach',3) not in events
     assert before==(N.path(3)/'link.conf').read_bytes()
     events.clear()
     with patch.object(P,'ingress',side_effect=AssertionError('Unselected exit')):
         review=apply(choice(rules=['IL'],default=True))
-    assert len(review['routes'])==2 and N.settings()['rules']=={'KEEPME':'CZ','IL':'IL','CZ':'CZ'}
-    assert N.settings()['default']=='IL' and not any(e[0] in ('start','detach') for e in events)
+    assert len(review['routes'])==2 and N.settings()['rules']=={'KEEPME':'3','IL':'1','CZ':'3'}
+    assert N.settings()['default']=='1' and not any(e[0] in ('start','detach') for e in events)
     print('PASS selective merge, missing dependency, plan binding, partial startup failure, independent default and prefix')
-    state=N.settings();state['nodes']['1']['name']='Another';N.save(state)
+    state=N.settings()
+    state['nodes']['1'].update(name='Another',code='RU')
+    N.save(state)
+    assert next(v for v in call()['servers'] if v['key']=='1')['action']=='metadata'
+    events.clear()
+    apply(choice(['1']))
+    assert N.settings()['nodes']['1']['name']=='IL-01' and N.settings()['nodes']['1']['code']=='IL'
+    assert not events and N.settings()['rules']==state['rules']
+    state=N.settings()
+    state['nodes']['1'].update(name='Another',ip='1.1.1.2')
+    N.save(state)
     previous=(N.path(1)/'link.conf').read_bytes()
     assert next(v for v in call()['servers'] if v['key']=='1')['action']=='replace'
     replace=choice(['1']);review=plan(replace)
-    assert review['servers'][0]['replaced']==['Another (1.1.1.1)']
+    assert review['servers'][0]['replaced']==['Another (1.1.1.2)']
     assert 'IL-' in review['affected'][0]['rules'] and 'без префикса' in review['affected'][0]['rules']
     with patch.object(P,'start',side_effect=[RuntimeError('failed'),None]):
         refused(restore,replace,review)
@@ -190,9 +201,9 @@ def main(root,plain=False):
     assert not T.journal().exists() and N.settings()==state and (N.path(1)/'link.conf').read_bytes()==previous
     restore(replace,review)
     apply(choice(['4']))
-    state=N.settings();state['active']['IL']=4;N.save(state)
-    switch=apply(choice(['1']))
-    assert switch['affected'][0]['before'].startswith('IL-04') and N.settings()['active']['IL']==1
+    state=N.settings();state['rules']['IL']='4';state['default']='4';N.save(state)
+    switch=apply(choice(rules=['IL'],default=True))
+    assert len(switch['routes'])==2 and N.settings()['rules']['IL']==N.settings()['default']=='1'
     assert 'KEEPME' in N.settings()['rules'] and 'WORK' not in N.settings()['rules']
     assert '4' in N.settings()['nodes']
     reset()
@@ -265,21 +276,21 @@ def main(root,plain=False):
 def route_snapshot(root,plain):
     old,events,clients,files=fixture(root)
     person=next(iter(T.profile_parts(files)[1]))
-    d=dict(enabled=True,default='direct',unknown='block',confirmed='country:CZ',
+    d=dict(enabled=True,default='direct',unknown='block',confirmed='node:3',
            lists=[dict(id='a',name='Пример',subdomains=True,domains=['example.org','1.1.1.1']),
                   dict(id='b',name='Сеть',subdomains=False,domains=['1.0.0.0/24'])],
-           rules=[dict(list='a',client='',target='country:IL'),dict(list='a',client=person,target='country:CZ'),
+           rules=[dict(list='a',client='',target='node:1'),dict(list='a',client=person,target='node:3'),
                   dict(list='b',client='',target='block')])
     old['domainRouting']=d
     N.save(old)
     args=dict(format='json') if plain else dict(phrase=secrets.token_urlsafe(24))
     saved=C.run(dict(op='export',rev=7,**args))
     args['archive']=saved['archive']
-    assert saved['routing']==dict(servers=3,prefixes=3,default='IL',lists=2,personal=1,shared=2,enabled=True,direct=True,ech=True,dns=dict(mode='auto'))
+    assert saved['routing']==dict(servers=3,prefixes=3,default='1',lists=2,personal=1,shared=2,enabled=True,direct=True,ech=True,dns=dict(mode='auto'))
     assert T.read_archive(args)['routes']==old
     if plain:
         rows=json.loads(args['archive'])['overview']['Правила']
-        assert rows[0]=={'Список':'Пример','Для кого':'IL-A','Выход':'CZ · CZ-03'}
+        assert rows[0]=={'Список':'Пример','Для кого':'IL-A','Выход':'CZ-03'}
     else:assert 'example.org' not in args['archive']
     def request(op,**kw):return C.run(dict(op=op,rev=N.settings()['rev'],**args,**kw))
     def plan(sel):return request('settings_plan',selection=sel)['token']
@@ -294,7 +305,7 @@ def route_snapshot(root,plain):
     apply(sel,plan(sel))
     current=N.settings()
     assert current['domainRouting']==dict(d,enabled=False)
-    assert all(current[k]==old[k] for k in ('nodes','active','rules','default'))
+    assert all(current[k]==old[k] for k in ('nodes','routingVersion','rules','default'))
     active=dict(choice(),domains=True,resumeRouting=True,allowDirect=True)
     token=plan(active)
     downloads=[]
@@ -308,8 +319,8 @@ def route_snapshot(root,plain):
         apply(active,token)
         assert downloads==[True] and install.call_args.args[0]['domainRouting']==d
     assert N.settings()['domainRouting']==d
-    assert N.domain_decision(d,person,'example.org')[0]=='country:CZ'
-    assert N.domain_decision(d,'f'*24,'example.org')[0]=='country:IL'
+    assert N.domain_decision(d,person,'example.org')[0]=='node:3'
+    assert N.domain_decision(d,'f'*24,'example.org')[0]=='node:1'
     print('PASS routing snapshot, consent, safe default, preview binding and resume',saved['format'])
 
 def add_with_ssh(root):
@@ -329,7 +340,7 @@ def add_with_ssh(root):
             node=N.settings()['nodes'][str(n)]
             assert ('sshAccess' in node)==remember and value not in N.CONF.read_text()
             if remember:assert T.open_ssh(node)['secret']==value
-    assert N.settings()['active']==st['active']
+    assert N.settings()['rules']==st['rules'] and N.settings()['default']==st['default']
     print('PASS adding an SSH exit with saved and one-time login, original routes unchanged')
 
 def access_roundtrip(root):

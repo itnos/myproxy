@@ -7,7 +7,9 @@ sys.path.insert(0,str(base))
 import control as C, network as N, reverse as P, transfer as T
 R=N.R
 assert __debug__ and os.readlink('/proc/self/ns/net')!=os.readlink('/proc/1/ns/net')
-assert len(json.loads(R.cmd('ip','-j','link')))==1
+# Ядро Linux может добавлять выключенные туннели в новое пространство имён.
+assert all(v['ifname']=='lo' or v['operstate']=='DOWN' for v in json.loads(R.cmd('ip','-j','link')))
+assert not R.cmd('ip','route','show','default') and not R.cmd('ip','-6','route','show','default')
 def denied(fn,*args):
     try:fn(*args)
     except (P.PairError,C.Reject):return
@@ -49,25 +51,27 @@ def main(d):
     denied(C.run,dict(claim,id='expired'))
     res=C.run(claim)
     denied(C.run,claim)
-    assert res['node']==2 and not N.settings()['active'] and not P.pending()
+    assert res['node']==2 and not N.gateways(N.settings()) and not P.pending()
     assert 'Endpoint' not in (N.path(2)/'link.conf').read_text()
-    activate=dict(op='activate',rev=2,id=2)
-    denied(C.run,activate)
-    C.run(dict(activate,confirm=P.fingerprint(pk)))
-    assert N.settings()['active']=={'CZ':2}
+    assign=dict(op='rule',rev=2,id=2,prefix='CZ')
+    denied(C.run,assign)
+    C.run(dict(assign,confirm=P.fingerprint(pk)))
+    assert N.settings()['rules']=={'CZ':'2'}
     print('PASS IP binding, expiry, revoke, wrong code, replay, collision, reserve and fingerprint')
     original=N.settings()
-    state=copy.deepcopy(original);state['default']='CZ'
+    state=copy.deepcopy(original);state['default']='2'
     C.retire(state,2,None)
-    assert state['default'] is None and not state['active'] and not state['rules']
+    assert state['default'] is None and not N.gateways(state) and not state['rules']
     state=copy.deepcopy(original)
     state['nodes']['0']=dict(code='IL',name='IL-01')
-    state['active']['IL']=0;state['default']='IL';state['rules']['IL']='IL'
-    denied(C.retire,state,0,2)
+    state['default']='0';state['rules']['IL']='0'
+    across=copy.deepcopy(state)
+    C.retire(across,0,2)
+    assert across['default']==across['rules']['IL']=='2' and across['nodes']['2']['code']=='CZ'
     state['nodes']['3']=dict(code='IL',name='IL-02')
     C.retire(state,0,3)
-    assert state['default']=='IL' and state['active']=={'CZ':2,'IL':3}
-    print('PASS replacement within country, refusal across countries, closed default')
+    assert state['default']==state['rules']['IL']=='3' and N.gateways(state)=={2,3}
+    print('PASS manual replacement regardless of label, closed default')
     current=[fake_amnezia(48888)]
     T.live_files=lambda:copy.deepcopy(current[0])
     T.write_files=lambda files:current.__setitem__(0,copy.deepcopy(files))
@@ -97,7 +101,7 @@ def main(d):
         denied(C.run,restore)
     assert snapshot==current[0] and not N.path(2).exists()
     C.run(restore)
-    assert N.settings()['active']==original['active'] and N.settings()['rules']==original['rules']
+    assert N.gateways(N.settings())==N.gateways(original) and N.settings()['rules']==original['rules']
     assert N.settings()['nodes']['2']['relocated'] and T.conf_info(current[0])[1]==47777
     assert data['amnezia']['clientsTable']==current[0]['clientsTable']
     assert T.serial(N.settings())['peers']==data['peers']

@@ -12,15 +12,15 @@ def reject(fn,*args):
     raise AssertionError('Expected rejection')
 
 def rule_recipients(st,peers,one,two):
-    shared=dict(list='site',client='',target='country:IL')
-    personal=dict(list='site',client=one,target='country:CZ')
+    shared=dict(list='site',client='',target='node:2')
+    personal=dict(list='site',client=one,target='node:1')
     other=dict(list='site',client=two,target='block')
     config=dict(enabled=True,default='block',confirmed='block',unknown='block',
                 lists=[dict(id='site',name='Example',domains=['example.org'],subdomains=True)])
     for rules in ([shared,personal],[personal,shared]):
         d=N.domain_settings(dict(config,rules=rules))
-        assert N.domain_decision(d,one,'www.example.org')==('country:CZ','Example')
-        assert N.domain_decision(d,two,'www.example.org')==('country:IL','Example')
+        assert N.domain_decision(d,one,'www.example.org')==('node:1','Example')
+        assert N.domain_decision(d,two,'www.example.org')==('node:2','Example')
         raw=N.domain_config(dict(st,domainRouting=d),peers)[0]
         routed=[v for v in json.loads(raw)['route']['rules'] if 'domain_suffix' in v]
         assert routed[0]['source_ip_cidr']==['10.8.1.1/32']
@@ -29,26 +29,26 @@ def rule_recipients(st,peers,one,two):
             reject(N.domain_settings,dict(d,rules=[*rules,dict(duplicate,target='direct')]))
         both=N.domain_settings(dict(d,rules=[*rules,other]))
         assert N.domain_decision(both,two,'www.example.org')==('block','Example')
-        assert N.domain_decision(both,one,'www.example.org')==('country:CZ','Example')
+        assert N.domain_decision(both,one,'www.example.org')==('node:1','Example')
     other_list=dict(id='other',name='Other',domains=['www.example.org'],subdomains=False)
     overlap=dict(shared,list='other',target='block')
     d=N.domain_settings(dict(config,lists=[*config['lists'],other_list],rules=[overlap,shared,personal]))
-    assert N.domain_decision(d,one,'www.example.org')==('country:CZ','Example')
+    assert N.domain_decision(d,one,'www.example.org')==('node:1','Example')
     assert N.domain_decision(d,two,'www.example.org')==('block','Other')
-    assert N.domain_decision(dict(d,rules=[shared,overlap,personal]),two,'www.example.org')==('country:IL','Example')
+    assert N.domain_decision(dict(d,rules=[shared,overlap,personal]),two,'www.example.org')==('node:2','Example')
     print('PASS one shared rule plus individual overrides, duplicate rejection and actual routing order')
 
 def ip_lists(d,one,two,st,peers):
-    common=N.domain_settings(dict(d,default='direct',unknown='country:IL',lists=[],rules=[]))
-    assert N.domain_decision(common,one,'1.1.1.1')==('country:IL',None)
-    assert N.domain_decision(common,two,'')==('country:IL',None)
+    common=N.domain_settings(dict(d,default='direct',unknown='node:2',lists=[],rules=[]))
+    assert N.domain_decision(common,one,'1.1.1.1')==('node:2',None)
+    assert N.domain_decision(common,two,'')==('node:2',None)
     assert N.domain_decision(common,two,'other.org','1.1.1.1')==('direct',None)
-    assert N.domain_decision(dict(common,default='country:CZ'),one,'other.org')==('country:CZ',None)
+    assert N.domain_decision(dict(common,default='node:1'),one,'other.org')==('node:1',None)
     assert N.domain_direct(dict(common,default='client',unknown='direct'))
     for value in [None,1,{},'country:il','country:IL1','country:', 'all']:
         reject(N.domain_settings,dict(common,unknown=value))
         reject(N.domain_settings,dict(common,default=value))
-    missing=dict(st,active={'CZ':1},domainRouting=common)
+    missing=dict(st,nodes={'1':{}},domainRouting=common)
     routes=json.loads(N.domain_config(missing,peers)[0])['route']['rules']
     assert routes[-2]['action']=='reject' and routes[-2]['source_ip_cidr']==['10.8.1.1/32','10.8.1.2/32']
     mixed=dict(d['lists'][0],domains='Microsoft.com 1.1.1.1,1.1.1.1/32; 1.0.0.0/24')
@@ -59,14 +59,14 @@ def ip_lists(d,one,two,st,peers):
     assert N.domain_settings(config)==config
     assert config['lists'][0]['domains']==['microsoft.com','1.1.1.1','1.0.0.0/24']
     for addr in ['1.1.1.1','1.0.0.0','1.0.0.255','1.0.0.10']:
-        assert N.domain_decision(config,one,addr)==('country:IL','Microsoft')
+        assert N.domain_decision(config,one,addr)==('node:2','Microsoft')
     assert N.domain_decision(config,two,'1.0.0.10')==('direct','Explicit IP')
     assert N.domain_decision(config,two,'1.1.1.1')==('client','Microsoft')
     assert N.domain_decision(config,two,'1.1.1.2')==('block',None)
     assert N.domain_decision(config,two,'1.0.1.0')==('block',None)
     assert N.domain_decision(config,one,'other.org')==('direct',None)
-    assert N.domain_decision(config,one,'other.org','1.1.1.1')==('country:IL','Microsoft')
-    assert N.domain_decision(config,one,'a.microsoft.com','1.1.1.2')==('country:IL','Microsoft')
+    assert N.domain_decision(config,one,'other.org','1.1.1.1')==('node:2','Microsoft')
+    assert N.domain_decision(config,one,'a.microsoft.com','1.1.1.2')==('node:2','Microsoft')
     reject(N.domain_decision,config,one,'1.1.1.1','1.0.0.10')
     reject(N.domain_decision,config,one,'1.0.0.0/24')
     reject(N.domain_decision,config,one,'other.org','127.0.0.1')
@@ -84,7 +84,7 @@ def ip_lists(d,one,two,st,peers):
     assert r['source_ip_cidr']==['10.8.1.1/32'] and r['outbound']=='exit2'
     assert r['ip_cidr']==['1.1.1.1/32','1.0.0.0/24'] and r['domain_suffix']==['microsoft.com']
     assert all('domain' not in r and 'domain_suffix' not in r for r in rules if r.get('ip_cidr')==['1.0.0.10/32'])
-    return dict(config,unknown='country:IL')
+    return dict(config,unknown='node:2')
 
 def http_policy(mixed,st,peers,one,two):
     mode=dict(confirmed='direct',uncertain='client')
@@ -93,12 +93,12 @@ def http_policy(mixed,st,peers,one,two):
     assert N.domain_decision(d,two,'1.0.0.10')==('client','Microsoft')
     for name in ('','1.1.1.2','only.example','cover.example'):
         assert N.domain_decision(d,two,name)==('client',None)
-    assert N.domain_decision(d,one,'microsoft.com')==('country:IL','Microsoft')
+    assert N.domain_decision(d,one,'microsoft.com')==('node:2','Microsoft')
     for bad in (None,[],{},dict(mode,uncertain='direct'),dict(mode,uncertain='country:IL2'),
                 dict(mode,confirmed='guess'),dict(mode,confirmed=1),dict(mode,extra=1)):
         reject(N.domain_settings,dict(d,ipPolicy=bad))
-    for yes,no in [('direct','client'),('direct','block'),('country:IL','client'),
-                   ('country:ZZ','block'),('client','client'),('block','country:IL')]:
+    for yes,no in [('direct','client'),('direct','block'),('node:2','client'),
+                   ('node:10','block'),('client','client'),('block','node:2')]:
         candidate=N.domain_settings(dict(d,ipPolicy=dict(confirmed=yes,uncertain=no)))
         raw,allowed,direct=N.domain_config(dict(st,domainRouting=candidate),peers)
         cfg=json.loads(raw)
@@ -107,7 +107,8 @@ def http_policy(mixed,st,peers,one,two):
         assert 'exit221' not in raw
         checks=[r for r in cfg['route']['rules'] if r.get('outbound','').startswith('http-ip-')]
         assert all(r['protocol']=='http' and r['network']=='tcp' for r in checks)
-        assert bool(checks)==(N.route_node(st,yes,1)!=N.route_node(st,no,1))
+        state=dict(st,domainRouting=candidate)
+        assert bool(checks)==(N.route_node(state,yes,1)!=N.route_node(state,no,1))
         assert cfg['route']['rules'][-1]['action']=='reject'
         assert all(o['server']=='127.0.0.1' for o in cfg['outbounds'] if o['type']=='socks')
     check=N.verified_http
@@ -133,7 +134,7 @@ def http_policy(mixed,st,peers,one,two):
     return d
 
 def independent(d,strict,st,peers,one,two):
-    values=['block','client','country:IL','country:ZZ','direct']
+    values=['block','client','node:2','node:10','direct']
     for visible in values:
         for other in values:
             old=dict(d,enabled=True,default=visible,unknown=other)
@@ -154,11 +155,11 @@ def independent(d,strict,st,peers,one,two):
             assert any(r['target']=='direct' for r in old['rules'])
             assert N.domain_config(dict(st,domainRouting=updated),peers)==N.domain_config(dict(st,domainRouting=old),peers)
             assert N.domain_decision(updated,two,'only.example')==(no,None)
-    new=dict(updated,confirmed='direct',unknown='country:IL',default='country:CZ')
-    assert N.domain_decision(new,one,'example.org')==('country:CZ',None)
-    assert N.domain_decision(new,one,'1.1.1.2')==('country:IL',None)
-    assert N.domain_decision(new,two,'only.example')==('country:CZ',None)
-    assert N.domain_decision(new,one,'microsoft.com')==('country:IL','Microsoft')
+    new=dict(updated,confirmed='direct',unknown='node:2',default='node:1')
+    assert N.domain_decision(new,one,'example.org')==('node:1',None)
+    assert N.domain_decision(new,one,'1.1.1.2')==('node:2',None)
+    assert N.domain_decision(new,two,'only.example')==('node:1',None)
+    assert N.domain_decision(new,one,'microsoft.com')==('node:2','Microsoft')
     reject(N.domain_settings,dict(new,ipPolicy=strict['ipPolicy']))
     reject(N.domain_settings,dict(new,confirmed='bad'))
     for confirmed in values:
@@ -228,23 +229,24 @@ def panel_access(st,peers,one,two):
 def main():
     one,two,blocked='a'*24,'b'*24,'c'*24
     peers={'10.8.1.1':('CZ-Alex',one),'10.8.1.2':('CZ-Test',two),'10.8.1.3':('ZZ-New',blocked)}
-    st=dict(nodes={'1':{},'2':{}},active=dict(CZ=1,IL=2),rules=dict(CZ='CZ',IL='IL'),default='CZ',rev=9)
+    st=dict(nodes={'1':{},'2':{}},routingVersion=2,rules=dict(CZ='1',IL='2'),default='1',rev=9)
+    for n in (1,2):N.health.record(n,st['nodes'][str(n)],True)
     assert not N.domain_enabled(st)
     panel_access(st,peers,one,two)
     rule_recipients(st,peers,one,two)
     d=dict(enabled=False,default='client',unknown='block',lists=[
         dict(id='a',name='Microsoft',domains='Microsoft.COM. OFFICE.com,*.microsoft.com;live.com\nпример.рф',subdomains=True),
         dict(id='b',name='Other',domains=['only.example'],subdomains=False)],
-        rules=[dict(list='a',target='client',client=''),dict(list='a',target='country:IL',client=one),
+        rules=[dict(list='a',target='client',client=''),dict(list='a',target='node:2',client=one),
                dict(list='b',target='direct',client='')])
     d=N.domain_settings(d)
-    mixed=ip_lists(d,one,two,st,peers)
+    mixed=ip_lists(dict(d,enabled=True),one,two,st,peers)
     strict=http_policy(mixed,st,peers,one,two)
     split=independent(d,strict,st,peers,one,two)
     assert d['lists'][0]['domains']==['microsoft.com','office.com','live.com','xn--e1afmkfd.xn--p1ai']
     assert N.domain_settings(d)==d
     for v in ['microsoft.com','a.b.microsoft.com','LOGIN.OFFICE.COM.','пример.рф','live.com']:
-        assert N.domain_decision(d,one,v)==('country:IL','Microsoft')
+        assert N.domain_decision(d,one,v)==('node:2','Microsoft')
         assert N.domain_decision(d,two,v)==('client','Microsoft')
     for v in ['notmicrosoft.com','microsoft.com.evil.test','a.only.example']:
         assert N.domain_decision(d,one,v)==('client',None)
@@ -265,8 +267,8 @@ def main():
     assert direct and set(allowed)=={'10.8.1.1','10.8.1.2'}
     assert json.loads(raw)['log']['disabled']
     assert one not in raw and 'Alex' not in raw and '10.8.1.3/32' not in raw
-    # A deleted country is an explicit reject, even with direct as default.
-    raw,allowed,direct=N.domain_config(dict(st,active={'CZ':1},domainRouting=dict(on,default='direct'),paused=[two]),peers)
+    # Отсутствующий сервер закрывает выход даже при прямом маршруте по умолчанию.
+    raw,allowed,direct=N.domain_config(dict(st,nodes={'1':{}},domainRouting=dict(on,default='direct'),paused=[two]),peers)
     assert list(allowed)==['10.8.1.1']
     rules=json.loads(raw)['route']['rules']
     assert next(r for r in rules if 'domain_suffix' in r)['action']=='reject'
@@ -281,17 +283,17 @@ def main():
             assert N.settings()['domainRouting']==d
             reject(C.run,q)
             p=dict(op='domain_preview',rev=10,config=on,ref=one,host='a.microsoft.com')
-            off=dict(target='country:CZ',off=True)
-            assert C.run(p)==dict(saved=off,target='country:IL',name='Microsoft')
-            assert C.run(dict(p,config=mixed,host='1.1.1.1'))['target']=='country:IL'
-            assert C.run(dict(p,config=mixed,host='1.1.1.2'))['target']=='country:IL'
+            off=dict(target='node:1',off=True)
+            assert C.run(p)==dict(saved=off,target='node:2',name='Microsoft')
+            assert C.run(dict(p,config=mixed,host='1.1.1.1'))['target']=='node:2'
+            assert C.run(dict(p,config=mixed,host='1.1.1.2'))['target']=='node:2'
             assert C.run(dict(p,config=dict(mixed,unknown='block'),host='1.1.1.2'))['target']=='block'
-            assert C.run(dict(p,config=mixed,host='other.org',destination='1.0.0.2'))['target']=='country:IL'
-            assert C.run(dict(p,config=strict,host='1.1.1.2'))==dict(saved=off,confirmed='direct',target='country:CZ',name=None)
-            assert C.run(dict(p,config=strict,host='1.1.1.1'))==dict(saved=off,target='country:IL',name='Microsoft')
+            assert C.run(dict(p,config=mixed,host='other.org',destination='1.0.0.2'))['target']=='node:2'
+            assert C.run(dict(p,config=strict,host='1.1.1.2'))==dict(saved=off,confirmed='direct',target='node:1',name=None)
+            assert C.run(dict(p,config=strict,host='1.1.1.1'))==dict(saved=off,target='node:2',name='Microsoft')
             assert C.run(dict(p,config=strict,host='1.1.1.2',ref=blocked))==dict(blocked=True,target='block')
-            assert C.run(dict(p,config=split,host='1.1.1.2'))==dict(saved=off,target='country:IL',confirmed='direct',name=None)
-            assert C.run(dict(p,config=split,host='example.org'))==dict(saved=off,target='country:CZ',name=None)
+            assert C.run(dict(p,config=split,host='1.1.1.2'))==dict(saved=off,target='node:2',confirmed='direct',name=None)
+            assert C.run(dict(p,config=split,host='example.org'))==dict(saved=off,target='node:1',name=None)
             no_name=dict(split,confirmed='block',unknown='direct',lists=[],rules=[])
             reject(C.run,dict(q,rev=10,config=no_name))
             for ip in ('1.1.1.1','1.1.1.2'):
@@ -300,7 +302,7 @@ def main():
             reject(C.run,dict(q,rev=10,config=split))
             reject(C.run,dict(q,rev=10,config=dict(strict,enabled=True)))
             assert C.run(dict(p,ref=blocked))['blocked']
-            assert C.run(dict(p,ref=two,host='other.test'))['target']=='country:CZ'
+            assert C.run(dict(p,ref=two,host='other.test'))['target']=='node:1'
             assert not fetch.called
             q.update(rev=10,config=on)
             reject(C.run,q)
@@ -319,7 +321,7 @@ def main():
             assert C.run(actual)==dict(target='block',name=None,confirmed='block')
             revised=dict(on,confirmed='direct',unknown='client')
             view=C.run(dict(actual,config=revised))
-            assert view==dict(target='country:CZ',name=None,confirmed='direct',saved=dict(target='block',name=None,confirmed='block'))
+            assert view==dict(target='node:1',name=None,confirmed='direct',saved=dict(target='block',name=None,confirmed='block'))
             assert N.settings()['domainRouting']==on
             assert C.run(dict(actual,config=dict(revised,unknown='direct')))['target']=='direct'
             print('PASS saved vs draft comparison, disabled status and unchanged files')
@@ -344,6 +346,8 @@ def main():
     import test_settings
     with tempfile.TemporaryDirectory() as root:
         original,events,_,_=test_settings.fixture(Path(root))
+        # В тесте резервных копий номера выходов 1 и 3.
+        strict=dict(strict,enabled=False,rules=[dict(r,target='node:3') if r['target']=='node:2' else r for r in strict['rules']])
         saved=dict(original,domainRouting=dict(strict,enabled=True))
         blob=T.seal(T.serial(saved),phrase:=secrets.token_urlsafe(22))
         def restore(op,**kw):return C.run(dict(op=op,rev=7,archive=blob,phrase=phrase,**kw))

@@ -12,16 +12,136 @@ client={'10.8.1.1':('CZ-One',one),'10.8.1.2':('IL-Two',two)}
 rules=[dict(list='s',client='',target='direct'),dict(list='s',client=one,target='chain:2,3,1')]
 d=dict(enabled=True,default='direct',unknown='chain:2,3,1@120',confirmed='node:3',
        lists=[dict(id='s',name='Service',subdomains=True,domains=['example.org'])],rules=rules)
-st=dict(rev=5,active={'CZ':1,'IL':2},nodes={str(i):dict(name='N'+str(i),ip='8.8.4.'+str(i)) for i in (1,2,3)},
-        rules={'CZ':'CZ','IL':'IL'},default=None,domainRouting=d)
+st=dict(rev=5,routingVersion=2,nodes={str(i):dict(name='N'+str(i),ip='8.8.4.'+str(i)) for i in (1,2,3)},
+        rules={'CZ':'1','IL':'2'},default=None,domainRouting=d)
 def reject(fn,*args):
     try:fn(*args)
     except (N.DomainError,C.Reject):return
     raise AssertionError('Accepted unsafe value')
+def server_routes(root):
+    N.ROOT=root;N.CONF=root/'routes.json'
+    # Старый код направления может отличаться от подписи сервера.
+    state=copy.deepcopy(st)
+    for key,row in state['nodes'].items():
+        row.update(code='IL' if key!='3' else 'AU',transport='ssh6')
+    state.pop('routingVersion')
+    state.update(active={'IL':2,'CZ':1},rules={'IL':'IL','WORK':'CZ'},default='CZ')
+    old=dict(d,default='country:IL',unknown='country:DE',confirmed='country:CZ',rules=[
+        dict(rules[0],target='country:CZ'),dict(rules[1],target='country:IL',enabled=False)])
+    state['domainRouting']=old
+    N.save(state)
+    before=N.CONF.read_bytes()
+    fresh=N.settings()
+    assert 'active' not in fresh and fresh['routingVersion']==2
+    assert fresh['rules']=={'IL':'2','WORK':'1'} and fresh['default']=='1'
+    assert N.settings()==N.server_routes(fresh) and N.CONF.read_bytes()==before
+    new=fresh['domainRouting']
+    assert [new[k] for k in ('default','unknown','confirmed')]==['node:2','block','node:1']
+    assert new['rules'][1]==dict(rules[1],target='node:2',enabled=False)
+    assert N.domain_decision(new,one,'example.org')==('node:1','Service')
+    assert N.domain_decision(new,one,'1.1.1.1')==('block',None)
+    assert N.domain_decision(dict(new,rules=[dict(new['rules'][1],enabled=True),new['rules'][0]]),one,'example.org')==('node:2','Service')
+    legacy=dict(old,ipPolicy=dict(confirmed='country:IL',uncertain='country:CZ'))
+    del legacy['confirmed']
+    assert N.server_routes(dict(state,domainRouting=legacy))['domainRouting']['ipPolicy']==dict(confirmed='node:2',uncertain='node:1')
+    reject(N.domain_settings,old)
+    reject(N.server_routes,dict(state,routingVersion=2))
+    reject(N.server_routes,dict(state,active={'CZ':True}))
+    reject(N.server_routes,dict(state,active={'CZ':1,'IL':5}))
+    assert N.CONF.read_bytes()==before
+    with patch.object(C.U,'running',return_value=False),patch.object(C.P,'pending',return_value=None), \
+         patch.object(N,'apply') as apply,patch.object(C,'probe') as probe:
+        def submit(op,**args):return C.run(dict(op=op,rev=N.settings()['rev'],**args))
+        request=dict(op='server_edit',id=3,code='RU',rev=5,name='Тестовый сервер')
+        for bad in (dict(id=True),dict(id=9),dict(name='N1'),dict(name=''),dict(code='AUS'),dict(code='ru'),
+                    dict(rev=4),dict(ip='8.8.8.8'),dict(name='../x')):
+            reject(C.run,dict(request,**bad))
+        assert N.CONF.read_bytes()==before
+        C.run(request)
+        edited=N.settings()
+        assert 'active' not in json.loads(N.CONF.read_bytes())
+        assert all(edited[k]==fresh[k] for k in ('rules','default','domainRouting'))
+        assert edited['nodes']['3']==dict(fresh['nodes']['3'],name='Тестовый сервер',code='RU')
+        assert C.routing_stamp(edited)==C.routing_stamp(fresh)
+        assert N.ExitUsage.key(3,edited['nodes']['3'])==N.ExitUsage.key(3,fresh['nodes']['3'])
+        assert N._identity(3,edited['nodes']['3'])==N._identity(3,fresh['nodes']['3'])
+        reject(C.run,request)
+        assert not apply.called and not probe.called
+        submit('rule',prefix='IL1',id=1)
+        submit('rule',prefix='IL2',id=2)
+        submit('rule',prefix='HOME',id=3)
+        submit('default',id=3)
+        paired=N.settings()
+        assert C.routing_stamp(paired)!=C.routing_stamp(edited)
+        names=['IL1-A','il2-A','IL-A','WORK-A','HOME-A','Test','ZZ-A']
+        peers={'10.8.1.'+str(i):(name,str(i)*24) for i,name in enumerate(names,1)}
+        assert list(N.assignments(paired,peers).values())==[1,2,2,1,3,3,None]
+        assert N.dns_nodes(paired)=={1,2,3}
+        reject(C.run,dict(op='default',rev=paired['rev'],code='IL'))
+        reject(C.run,dict(op='rule',rev=paired['rev'],prefix='XX',code='IL'))
+        apply.reset_mock()
+        submit('server_edit',id=3,code='DE',name='Тестовый сервер')
+        submit('server_edit',id=2,code='',name='Другой')
+        after=N.settings()
+        assert not apply.called and after['domainRouting']==new and C.routing_stamp(after)==C.routing_stamp(paired)
+        assert N.assignments(after,peers)==N.assignments(paired,peers) and N.dns_nodes(after)==N.dns_nodes(paired)
+        submit('rule',prefix='IL1',old='IL1',id=3)
+        assert list(N.assignments(N.settings(),peers).values())==[3,2,2,1,3,3,None]
+        assert N.settings()['domainRouting']==new
+    print('PASS старые назначения, одинаковые страны, префиксы, запрет автоподмены, смена подписей, статистика и DNS')
+
+def direct_reserve():
+    t='chain:2,direct'
+    policy=dict(d,default=t,unknown='block',confirmed='client',rules=[])
+    assert N.domain_settings(policy)==policy and N.domain_direct(policy)
+    for key in ('unknown','confirmed'):reject(N.domain_settings,dict(policy,**{key:t}))
+    reject(N.domain_settings,dict(policy,rules=[dict(rules[0],target=t)]))
+    reject(N.domain_settings,dict(policy,dns=dict(servers=['direct'],delay=60)))
+    reject(N.domain_settings,{k:v for k,v in policy.items() if k!='confirmed'})
+    for bad in ('chain:direct','chain:2,direct,1','chain:direct,2,direct','chain:2,2,direct',
+                'node:direct','node:2,direct','chain:2,direct@9','chain:'+','.join(map(str,range(33)))+',direct'):
+        reject(N.domain_settings,dict(policy,default=bad))
+    for bad in (1,0,None,'false',[],{}):
+        reject(N.domain_settings,dict(policy,rules=[dict(rules[0],enabled=bad)]))
+    assert not N.domain_direct(dict(policy,default='block',rules=[dict(rules[0],enabled=False)]))
+    for delay in (60,120,300):
+        target=t+('' if delay==60 else '@'+str(delay))
+        cfg=dict(st,domainRouting=dict(policy,default=target))
+        tick=[0]
+        with patch.object(N,'health',N.ExitHealth(lambda:tick[0])):
+            def result():return N.route_node(cfg,target,1)
+            def sample(at,good):
+                tick[0]=at
+                N.health.record(2,cfg['nodes']['2'],good)
+                return result()
+            assert result() is None
+            assert sample(0,False) is None and sample(5,True)==2
+            for sec in range(10,delay+10,30):assert sample(sec,False)==2
+            assert sample(delay+10,False)==N.DIRECT
+            assert sample(delay+20,True)==N.DIRECT and sample(delay+80,True)==N.DIRECT
+            assert sample(delay+140,True)==2
+            for sec in range(150,delay+151,30):sample(delay+sec,False)
+            assert result()==N.DIRECT
+            tick[0]+=96
+            assert result() is None
+            assert sample(tick[0],True)==2
+    cfg=copy.deepcopy(st)
+    cfg['domainRouting']=policy
+    cfg['nodes']['2']['disabled']=True
+    assert N.route_node(cfg,t,1)==N.DIRECT
+    assert N.route_node(cfg,'node:2',1) is None
+    cfg['domainRouting']=dict(policy,default='chain:2,3,direct')
+    with patch.object(N,'health',N.ExitHealth()):
+        assert N.route_node(cfg,'chain:2,3,direct',1) is None
+        N.health.record(3,cfg['nodes']['3'],True)
+        assert N.route_node(cfg,'chain:2,3,direct',1)==3
+    print('PASS прямой резерв только для видимого домена, сбой 1/2/5 минут, запуск, восстановление и выключение')
+
+
 def priority():
     tick=[0]
     N.health=N.ExitHealth(lambda:tick[0])
-    for bad in ('node:-1','node:221','node:1@120','chain:1,1','chain:1,02','chain:2,direct',
+    for bad in ('node:-1','node:221','node:1@120','chain:1,1','chain:1,02','chain:direct,2',
                 'chain:1,2@5','chain:1,2@60','chain:2,1@120@300','chain:2,1@','chain:1','chain:0,1,0'):
         reject(N.domain_settings,dict(d,default=bad))
     assert N.target_nodes('chain:0,1,220@120')==(0,1,220)
@@ -72,10 +192,10 @@ def priority():
     fake['nodes']['2']=dict(fake['nodes']['2'],ip='1.0.0.1')
     assert N.route_node(fake,'node:2',1) is None
     with patch.object(N,'settings',return_value=st),patch.object(N,'read_peers',return_value=client):
-        draft=dict(d,rules=[dict(rules[1],target='country:CZ')],unknown='client',confirmed='client')
+        draft=dict(d,rules=[dict(rules[1],target='node:1')],unknown='client',confirmed='client')
         q=dict(op='domain_preview',host='example.org',ref=one,rev=5,config=draft)
         result=C.domains(q)
-        assert result['target']=='country:CZ' and result['saved']['target']=='node:2'
+        assert result['target']=='node:1' and result['saved']['target']=='node:2'
         assert result['saved']['chain']=='chain:2,3,1'
         st['paused']=[one]
         assert C.domains(q)['blocked']
@@ -275,7 +395,7 @@ def switches(root):
     for key,node in state['nodes'].items():
         node.update(code='CZ' if key=='1' else 'IL',transport='ssh6')
     state['nodes']['3'].update(imported='awg',transport='import')
-    state['default']='CZ'
+    state['default']='1'
     N.ROOT=root;N.CONF=root/'routes.json'
     N.health=N.ExitHealth()
     N.dns_health=N.ExitHealth()
@@ -297,15 +417,14 @@ def switches(root):
         after=N.settings()
         assert result['enabled']==enabled and result['rev']==after['rev']==saved['rev']+1
         assert N.exit_off(after,n)==(not enabled)
-        assert all(after[k]==state[k] for k in ('rules','active','default','domainRouting'))
+        assert all(after[k]==state[k] for k in ('rules','routingVersion','default','domainRouting'))
         return after
     def check(config,want):
         with patch.object(N,'read_peers',return_value=client):
             req=dict(op='domain_preview',ref=one,host='example.org',rev=config['rev'],config=config['domainRouting'])
             assert C.domains(req)['target']==want
         assert N.assignments(dict(config,domainRouting=dict(d,enabled=False)),client)['10.8.1.1'] is None
-        assert N.route_node(config,'country:CZ',2) is N.route_node(config,'client',1) is None
-        assert N.route_node(config,'node:1',2) is None
+        assert N.route_node(config,'node:1',2) is N.route_node(config,'client',1) is None
     with patch.object(N,'apply',side_effect=apply),patch.object(C,'cmd',side_effect=service),\
             patch.object(N,'namespace',return_value=(123,[],None,None)),patch.object(N,'attach'),\
             patch.object(N,'external_ip',return_value='8.8.4.1'),patch.object(N,'dns_probe',return_value=True),\
@@ -413,7 +532,7 @@ def import_api(tmp,region):
         assert request('add',token=info['token'],items=items)['added']==[1,2]
         saved=N.settings()
         assert saved['nodes']['1']['code']==region and saved['nodes']['2']['code']=='CZ'
-        assert not saved['active'] and not saved['rules'] and secret not in N.CONF.read_text()
+        assert 'active' not in saved and not saved['rules'] and secret not in N.CONF.read_text()
         assert all(i['already'] for i in request('preview',source=url)['items'])
         reject(request_token,request,info,items)
         source.reverse()
@@ -444,6 +563,8 @@ def import_api(tmp,region):
 def request_id(request):request('refresh',id=1)
 def request_token(request,info,items):request('add',token=info['token'],items=items)
 if __name__=='__main__':
+    with tempfile.TemporaryDirectory() as tmp:server_routes(Path(tmp))
+    direct_reserve()
     priority();counters();background()
     with tempfile.TemporaryDirectory() as tmp:startup(Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:server_status(Path(tmp))

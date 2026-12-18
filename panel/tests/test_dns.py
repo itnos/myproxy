@@ -11,7 +11,7 @@ clients={'10.8.1.1':('CZ-One','a'*24),'10.8.1.2':('IL-Two','b'*24),
 links={str(i)*24:dict(client=k*24,uuid=str(uuid.uuid4()),paused=False)
        for i,k in enumerate('aabcd',1)}
 d=dict(enabled=True,default='direct',unknown='direct',lists=[],rules=[],dns=dict(servers=[2,1,3],delay=60))
-st=dict(active={'CZ':1,'IL':2},rules={'CZ':'CZ','IL':'IL'},default=None,paused=['c'*24],
+st=dict(routingVersion=2,rules={'CZ':'1','IL':'2'},default=None,paused=['c'*24],
         nodes={str(i):dict(name='N'+str(i),ip='8.8.4.'+str(i)) for i in (1,2,3)},domainRouting=d)
 def reject(fn,*args):
     try:fn(*args)

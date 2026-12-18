@@ -76,7 +76,7 @@ def invite(q,st,c):
     addr=c.netparse(q.get('host'),st)
     check(ip.ip_address(addr).version==4,'Введите публичный IPv4 выходного VPS.')
     route4(addr)
-    p=c.prefix(q.get('prefix')) if target not in st['active'] else None
+    p=c.prefix(q.get('prefix')) if q.get('prefix') else None
     check(not p or p not in st['rules'],'Префикс уже используется.')
     candidates(st)
     secret=secrets.token_urlsafe(24)

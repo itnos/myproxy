@@ -146,8 +146,8 @@ def test(base):
     assert N.dns_probe(1) and N.dns_probe(2)
     assert log.read_text()=='12'
     policy=dict(enabled=True,default='client',unknown='client',rules=[],lists=[],dns=dict(servers=[2],delay=60))
-    st=dict(active={'CZ':1,'IL':2},rules={'CZ':'CZ','IL':'IL'},default=None,
-            nodes={'1':dict(uid='one'),'2':dict(uid='two')},domainRouting=policy)
+    st=N.server_routes(dict(active={'CZ':1,'IL':2},rules={'CZ':'CZ','IL':'IL'},default=None,
+            nodes={'1':dict(uid='one'),'2':dict(uid='two')},domainRouting=policy))
     peers={'10.8.1.1':('CZ-One','a'*24),'10.8.1.2':('IL-Two','b'*24)}
     rows={};outs=[];ins=[];rules=[]
     for i,(_,owner) in enumerate(peers.values(),1):
@@ -217,6 +217,25 @@ def test(base):
                 assert log.read_text()==(str(i)*4 if host=='example.org' else ''),log.read_text()
                 print('PASS VLESS, HTTP/visible SNI direct, ECH/no SNI via gateway',i,host,flush=True)
     finally:N.stop_xray()
+    fallback=dict(custom,default='chain:4,direct',confirmed='client',rules=[
+        dict(list='site',client='a'*24,target='block',enabled=False),
+        dict(list='site',client='',target='node:2')])
+    state=dict(st,nodes={**st['nodes'],'4':dict(disabled=True)},domainRouting=fallback)
+    for n in (1,2):N.health.record(n,state['nodes'][str(n)],True)
+    for personal,shared,expected in [(False,True,['2/1','2/2']),(False,False,['3/1','3/2']),(True,False,[None,'3/2'])]:
+        fallback['rules'][0]['enabled']=personal
+        fallback['rules'][1]['enabled']=shared
+        raw,bindings=N.xray_config(state,rows,peers)
+        N.nft(N.xray_guard(bindings))
+        try:
+            raw=N.http_start([],raw,direct_unknown=False,bindings=bindings)
+            N._xray_proc=start(base/'entry.json',raw)
+            assert [request(1),request(2)]==expected
+            if not (personal or shared):
+                assert tls_request(1,'example.org','ech')=='1/1'
+                assert request(2,'8.8.4.2')=='2/2'
+        finally:N.stop_xray()
+    print('PASS Xray, выключение правил, прямой резерв, ECH и независимый DNS',flush=True)
     for t in (30,60,90):clock[0]=t;record([2])
     stage(['1/2','2/2'])
     for t in (120,150,180):clock[0]=t;record([])

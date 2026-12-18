@@ -15,18 +15,18 @@ class Reject(Exception): pass
 def require(ok,why):
     if not ok: raise Reject(why)
 def code(s):
-    require(isinstance(s,str) and re.fullmatch('[A-Z]{2}',s),'Страна задаётся двумя латинскими буквами')
+    require(isinstance(s,str) and (s=='' or re.fullmatch('[A-Z]{2}',s)),'Страна задаётся двумя латинскими буквами')
     return s
 def prefix(s):
     require(isinstance(s,str) and re.fullmatch('[A-Z][A-Z0-9]{1,9}',s),'Префикс должен содержать 2–10 латинских букв или цифр и начинаться с буквы.')
     return s
 def init():
     if CONF.exists(): return
-    st=dict(active={},default=None,nodes={},rules={},next=1,rev=1)
+    st=dict(routingVersion=2,default=None,nodes={},rules={},next=1,rev=1)
     if LEG.exists():
         c=json.loads(LEG.read_text())
         require(c['role']=='ru' and c['armed'] and c['container']==CT and ip.IPv4Address(c['exit4']).is_global,'Проверьте существующую связку.')
-        st.update(active={'IL':0},default='IL',nodes={'0':dict(name='IL-01',code='IL',ip=c['exit4'],v6=c['peer6'],builtIn=True)},rules={'IL':'IL'})
+        st.update(default='0',nodes={'0':dict(name='IL-01',code='IL',ip=c['exit4'],v6=c['peer6'],builtIn=True)},rules={'IL':'0'})
     N.save(st)
 def netparse(value,st):
     try: addr=ip.ip_address(value)
@@ -120,8 +120,7 @@ def add(request):
         title=request['name'].strip()
         require(re.fullmatch(r'[A-Za-zА-Яа-яЁё0-9 _.-]{1,32}',title) and all(x['name'].lower()!=title.lower() for x in st['nodes'].values()),'Укажите уникальное имя сервера.')
         target=code(request['code'])
-        isnew=target not in st['active']
-        p=prefix(request['prefix']) if isnew else None
+        p=prefix(request['prefix']) if request.get('prefix') else None
         require(not p or p not in st['rules'],'Этот префикс уже используется.')
         login=ssh_login(request)
         require(type(request.get('remember',False)) is bool,'Проверьте выбор сохранения SSH.')
@@ -449,7 +448,7 @@ def public(st):
         clients=N.client_rows(st)
         if dns_watching:
             for c in clients:
-                primary=None if c.get('paused') else st['active'].get(c.get('code'))
+                primary=None if c.get('paused') else N.gateway(st,c.get('serverId'))
                 c['dnsExit']=N.applied_dns(st,primary)
         pid,ns,paths,port=N.namespace()
         N.guard_legacy(st,paths,port)
@@ -469,21 +468,47 @@ def update(st):
         except Exception: pass
         if isinstance(error,N.DomainError):raise
         raise Reject('Изменения не применены. Проверьте Amnezia, сеть и состояние туннелей.')
-def retire(st,n,alternative):
+def edit_server(st,n,q):
+    require(set(q)=={'op','rev','id','name','code'} and isinstance(q['name'],str),
+            'Укажите имя и страну сервера.')
+    name=q['name'].strip()
+    require(re.fullmatch(r'[A-Za-zА-Яа-яЁё0-9 _.-]{1,32}',name),
+            'Для имени используйте до 32 букв, цифры, пробел, точку, дефис или подчёркивание.')
+    region=code(q['code'])
     row=st['nodes'][str(n)]
-    country=row['code']
-    if st['active'].get(country)!=n:
-        require(alternative is None,'Для резерва замена не нужна.')
+    if name!=row['name']:
+        pending=P.pending()
+        require(not pending or pending['name'].casefold()!=name.casefold(),'Это имя занято приглашением.')
+        require(all(k==str(n) or node['name'].casefold()!=name.casefold() for k,node in st['nodes'].items()),
+                'Такое имя сервера уже используется.')
+    if name!=row['name'] or region!=row['code']:
+        row.update(name=name,code=region)
+        st['rev']+=1
+        N.save(st)
+    return dict(saved=True,rev=st['rev'])
+
+def retire(st,n,alternative):
+    if n not in N.gateways(st):
+        require(alternative is None,'У сервера нет назначенных префиксов.')
         return
     if alternative is not None:
-        require(type(alternative)==int and alternative!=n and
-            st['nodes'].get(str(alternative),{}).get('code')==country,'Выберите другой сервер этой страны.')
+        require(type(alternative) is int and alternative!=n and str(alternative) in st['nodes'] and
+                not N.exit_off(st,alternative),'Выберите другой включённый сервер.')
         probe(alternative,st)
-        st['active'][country]=alternative
-    else:
-        del st['active'][country]
-        if st['default']==country:st['default']=None
-        st['rules']={p:v for p,v in st['rules'].items() if v!=country}
+    key=str(n)
+    replacement=str(alternative) if alternative is not None else None
+    if st['default']==key:st['default']=replacement
+    st['rules']={p:(replacement if v==key else v) for p,v in st['rules'].items()
+                 if v!=key or replacement is not None}
+
+def selected_server(q,st):
+    n=q.get('id')
+    require(type(n) is int and str(n) in st['nodes'],'Выберите сервер. Если страница устарела, обновите её.')
+    node=st['nodes'][str(n)]
+    if n not in N.gateways(st) and node.get('fingerprint'):
+        require(q.get('confirm')==node['fingerprint'],'Сверьте отпечаток выходного сервера.')
+    return n
+
 def remove_node(q,st,n):
     require(n not in N.referenced_nodes(st),'Сначала удалите этот сервер из правил и списков приоритетов.')
     row=st['nodes'][str(n)]
@@ -493,7 +518,7 @@ def remove_node(q,st,n):
         require(not other.get('fingerprint') or q.get('confirmKey')==other['fingerprint'],'Сверьте отпечаток резервного сервера.')
     if not n:
         require(row.get('builtIn') and LEG.is_file() and (LEG.parent/'.owner').read_text()==R.OWNER,'Не удалось проверить исходный туннель.')
-    old=st['active'].get(row['code'])==n
+    old=n in N.gateways(st)
     retire(st,n,q.get('replacement'))
     if old:update(st)  # Switch or block clients before stopping anything.
     if n:
@@ -693,26 +718,26 @@ def domains(q):
             ref=q.get('ref')
             item=next((v for v in N.read_peers().values() if v[1]==ref),None)
             require(item and isinstance(q.get('host'),str),'Выберите клиента и укажите домен или IPv4.')
-            code=N.classify(item[0],st)
-            if code not in st['active'] or ref in st.get('paused',[]):return dict(target='block',blocked=True)
+            primary=N.gateway(st,N.classify(item[0],st))
+            if primary is None or ref in st.get('paused',[]):return dict(target='block',blocked=True)
             snap=None
             def resolve(t):
                 if N.target_nodes(t):
-                    n=N.route_node(snap,t,st['active'][code])
+                    n=N.route_node(snap,t,primary)
+                    if n==N.DIRECT:return 'direct'
                     return 'node:'+str(n) if n is not None else 'block'
-                if (t=='client' or t.startswith('country:')) and N.route_node(snap,t,st['active'][code]) is None:
-                    return 'block'
-                return 'country:'+code if t=='client' else t
+                if t=='client':return 'node:'+str(primary) if not N.exit_off(st,primary) else 'block'
+                return t
             def preview(config):
                 nonlocal snap
                 snap=N.snapshot(dict(st,domainRouting=dict(config,enabled=True)))
                 choice,name=N.domain_decision(config,ref,q['host'],q.get('destination',''))
                 result=dict(target=resolve(choice),name=name)
-                if N.target_nodes(choice):result['chain']=choice
+                if choice.startswith("chain:"):result['chain']=choice
                 if name is None and N.is_ipv4_item(q['host'].strip()):
                     t=N.separate_routes(config)['confirmed']
                     result['confirmed']=resolve(t)
-                    if N.target_nodes(t):result['confirmedChain']=t
+                    if t.startswith("chain:"):result['confirmedChain']=t
                 return result
             # Calculate both under the same revision. A draft is never evidence
             # that the saved route changed or that the destination responded.
@@ -739,7 +764,7 @@ def domains(q):
         require(not T.journal().exists() and not U.running() and N.settings()['rev']==st['rev'],
                 'Настройки изменились. Обновите страницу.')
         update(st)
-        return dict(saved=True)
+        return dict(saved=True,rev=st['rev'],config=client_policy(d,links))
 
 def restore_routes(q):
     # A fresh ingress may not have sing-box yet. Validate the entire plan first,
@@ -799,32 +824,24 @@ def run(q):
         if op in ('export','preview','clients_preview','clients_restore',
                   'settings_preview','settings_plan','settings_reset'):
             return T.transfer(q,st,sys.modules[__name__])
-        if op in ('activate','remove','probe','server_switch'):
+        if op in ('remove','probe','server_switch','server_edit'):
             n=q.get('id')
             require(type(n)==int and str(n) in st['nodes'],'Нет такого узла.')
-            row=st['nodes'][str(n)]; target=row['code']
+            row=st['nodes'][str(n)]
+            if op=='server_edit':return edit_server(st,n,q)
             if op=='server_switch':return switch_server(st,n,q.get('enabled'))
             if op=='probe':
                 value=probe(n,st)
                 return dict(ip=value,status=server_status(st,n)['nodes'][str(n)])
-            if op=='remove':
-                return remove_node(q,st,n)
-            if row.get('fingerprint'):
-                require(q.get('confirm')==row['fingerprint'],'Сверьте отпечаток выходного сервера.')
-            probe(n,st)
-            if target not in st['active']:
-                p=prefix(q.get('prefix') or row.get('suggest') or target)
-                require(p not in st['rules'],'Префикс уже занят. Выберите другой.')
-                st['rules'][p]=target
-            st['active'][target]=n
+            return remove_node(q,st,n)
         elif op=='default':
-            c=q.get('code')
-            require(c is None or c in st['active'],'Недоступное направление.')
-            if c is not None: probe(st['active'][c],st)
-            st['default']=c
+            require('id' in q,'Выберите сервер или блокировку.')
+            n=selected_server(q,st) if q['id'] is not None else None
+            if n is not None:probe(n,st)
+            st['default']=None if n is None else str(n)
         elif op=='rule':
-            p=prefix(q.get('prefix')); target=code(q.get('code'))
-            require(target in st['active'],'Сначала активируйте выход.')
+            p=prefix(q.get('prefix'))
+            target=str(selected_server(q,st))
             old=q.get('old')
             require(p not in st['rules'] or p==old,'Префикс уже занят.')
             if old:
@@ -937,6 +954,14 @@ class WebWatchdog:
                 print('MyProxy web: monitoring error',type(exc).__name__,flush=True)
             delay=max(1,self.interval-(time.monotonic()-started))
 
+def routing_stamp(st):
+    # Ревизия защищает форму от устаревших изменений. Для сети важны
+    # только параметры подключения, назначения, правила и состояние выходов.
+    config={k:v for k,v in st.items() if k not in ('rev','nodes','_healthy')}
+    config['nodes']={k:{f:v for f,v in row.items() if f not in ('name','code')}
+                     for k,row in st['nodes'].items()}
+    return R.hashof(json.dumps(config,sort_keys=True).encode())
+
 def monitor():
     stamp=None; ticks=0; renewal=0
     while True:
@@ -959,7 +984,7 @@ def monitor():
                 peers=N.read_peers()
                 if any(v.get('imported') and not N.exit_off(st,k) and not N.import_ready(int(k),v) for k,v in st['nodes'].items()):stamp=None
                 st=N.snapshot(st)
-                value=(pid,st['rev'],st['_healthy'],N.assignments(st,peers),peers if N.domain_enabled(st) or st.get('xray') else None)
+                value=(pid,routing_stamp(st),st['_healthy'],N.assignments(st,peers),peers if N.domain_enabled(st) or st.get('xray') else None)
                 if N.domain_enabled(st) and not N.domain_ready(ns):stamp=None
                 if st.get('xray') and not N.xray_ready(st):stamp=None
                 if stamp!=value or not cmd(*ns,'nft','list','table','inet','mp_select',soft=True) or ticks%24==0:

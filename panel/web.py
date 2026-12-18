@@ -199,9 +199,10 @@ def manage():
         if request.cookies.get(admin):
             res[0].set_cookie('__Host-mp-show-login','1',max_age=45,secure=True,samesite='Strict',path='/')
         return res
-    if not isinstance(q,dict) or q.get('op') not in ('state','server_status','default','rule','delete','probe','server_switch','activate','remove','fingerprint','add','ssh_pin','invite','revoke','update_check','update_install','update_status',
+    if not isinstance(q,dict) or q.get('op') not in ('state','server_status','default','rule','delete','probe','server_switch','server_edit','remove','fingerprint','add','ssh_pin','invite','revoke','update_check','update_install','update_status',
                                                     'xray_save','xray_pause','xray_resume','xray_remove','xray_rotate','xray_link','xray_original','xray_test',
                                                     'client_add','client_rename','client_pause','client_resume','client_rotate','client_issued'): return err()
+    if q['op']=='server_edit' and set(q)!={'op','rev','id','name','code'}:return err()
     if q['op']=='client_issued' and set(q)!={'op','rev','ref','previous','address','endpoint'}:return err()
     if q['op']=='xray_test':
         reply,code=send_control(q)

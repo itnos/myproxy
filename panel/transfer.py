@@ -61,12 +61,15 @@ def ech_label(d):
     return 'Включена' if d['enabled'] else 'Включится вместе с маршрутизацией'
 
 def overview(data):
-    st=data['routes']
+    st=N.server_routes(data['routes'])
     def label(code):
-        if not code:return 'Блокировка'
-        node=st['nodes'].get(str(st['active'].get(code)))
-        return code+' · '+(node['name'] if node else 'нет выхода, блокировка')
-    result={'Выход без префикса':label(st['default']),
+        if code is None:return 'Блокировка'
+        node=st['nodes'].get(str(N.gateway(st,code)))
+        return node['name'] if node else 'нет выхода, блокировка'
+    result={'Серверы':[{'Имя':node['name'],'Страна':node['code'] or 'Не указана',
+                         'Состояние':'Выключен' if N.exit_off(st,k) else 'Включён'}
+                        for k,node in st['nodes'].items()],
+            'Выход без префикса':label(st['default']),
             'Префиксы':{p+'-':label(code) for p,code in st['rules'].items()},
             'Резерв DNS':dns_label(st),
             'Доступ SSH':{st['nodes'][k]['name']:'ssh → '+k+' → secret' for k in data.get('ssh',{})}}
@@ -81,9 +84,9 @@ def overview(data):
     d=N.separate_routes(st['domainRouting'])
     names={g['id']:g['name'] for g in d['lists']}
     def exit_name(t):
-        if t.startswith('country:'):return label(t[8:])
         if t.startswith(('node:','chain:')):
             route=' → '.join(st['nodes'][str(n)]['name'] for n in N.target_nodes(t))
+            if N.direct_reserve(t):route+=' → Напрямую с вашего сервера'
             if t.startswith('chain:'):
                 route+=' · резерв через '+str(N.target_delay(t)//60)+' мин'
             return route
@@ -95,7 +98,8 @@ def overview(data):
                             'вместо прямого выхода используется основной шлюз клиента')
     result['Правила']=[{'Список':names[r['list']],
         'Для кого':(clients.get(r['client']) or r['client']) if r['client'] else 'Все клиенты',
-        'Выход':exit_name(r['target'])} for r in sorted(d['rules'],key=lambda r:not r['client'])]
+        'Выход':exit_name(r['target']),**({} if r.get('enabled',True) else {'Состояние':'Выключено'})}
+        for r in sorted(d['rules'],key=lambda r:not r['client'])]
     result['Если правило не подошло']={'Домен виден':exit_name(d['default']),
         'HTTP по IP':exit_name(d['confirmed']),'HTTPS по IP и остальные случаи':exit_name(d['unknown'])}
     return result
@@ -297,16 +301,15 @@ def restore_outbounds(data,fresh,ids):
     for key in ids:
         node=fresh['nodes'][key]
         if not node.get('imported'):continue
-        if node['imported']=='xray':ensure_router()
-        # Selecting an unchanged standby as primary keeps its running tunnel.
         # Archive nodes are reconstructed from a whitelist and never include a box.
         if 'outboundBox' in node:continue
+        if node['imported']=='xray':ensure_router()
         item=data['outbounds'][key]
         store_outbound(node,item['profile'],item['url'])
 
 
 def serial(st):
-    routes=copy.deepcopy(st)
+    routes=copy.deepcopy(N.server_routes(st))
     if 'dnsOrder' in routes:routes['dnsOrder']=N.dns_order(st)
     data={'version':1,'time':int(time.time()),'gateway':P.gateway(),'published':N.OUTSIDE,'routes':routes,'ssh':{},'peers':link_keys(st),'amnezia':live_files()}
     if routes.pop('xray',None):data['xray']=open_xray(st)
@@ -326,9 +329,14 @@ def restore_ssh(data,fresh,ids):
             store_ssh(node,data['ssh'][key])
 
 def routing_info(st):
+    st=N.server_routes(st)
     result=dict(servers=len(st['nodes']),prefixes=len(st['rules']),default=st['default'],dns=dict(mode='auto'))
+    off=sum(N.exit_off(st,k) for k in st['nodes'])
+    if off:result['serversOff']=off
     if 'domainRouting' in st:
         d=st['domainRouting']
+        disabled=sum(not r.get('enabled',True) or r['target']=='paused' for r in d['rules'])
+        if disabled:result['rulesOff']=disabled
         personal=sum(bool(r['client']) for r in d['rules'])
         result.update(lists=len(d['lists']),personal=personal,shared=len(d['rules'])-personal,
                       enabled=d['enabled'],direct=N.domain_direct(d),ech=d.get('ech',True))
@@ -552,7 +560,7 @@ def global_ip(value,v):
     check(a.version==v and a.is_global and not a.is_multicast and '%' not in str(a),'Некорректный IP в архиве.')
     return str(a)
 def plan(data,st,c):
-    check(not st.get('xray') and not st['nodes'] and not st['active'] and not st['rules'] and not st['default'] and not P.pending() and not N.LEG.exists(),'Перенос доступен на новом входе без подключённых выходов и приглашений.')
+    check(not st.get('xray') and not st['nodes'] and not st['rules'] and not st['default'] and not P.pending() and not N.LEG.exists(),'Перенос доступен на новом входе без подключённых выходов и приглашений.')
     check(data['version']==1,'Неизвестная версия архива.')
     current=live_files()
     subnet,port,count=conf_info(current)
@@ -591,14 +599,17 @@ def route_plan(data,st,c,*,local):
     valid_xray(data.get("xray",{}))
     old=data['routes']
     profiles=data.get('outbounds',{})
-    check(isinstance(old,dict) and all(isinstance(old.get(k),dict) for k in ('nodes','active','rules')) and
+    check(isinstance(old,dict) and all(isinstance(old.get(k),dict) for k in ('nodes','rules')) and
+          (isinstance(old.get('active'),dict) or old.get('routingVersion')==2) and
           isinstance(data.get('peers'),dict) and isinstance(profiles,dict) and
           set(data['peers']).isdisjoint(profiles) and set(data['peers'])|set(profiles)==set(old['nodes']),
           'Неполная копия маршрутов.')
     check(len(old['nodes'])<=32 and len(old['rules'])<=128,'Превышен лимит панели.')
     access=data.get('ssh',{})
     check(isinstance(access,dict) and set(access)<=set(data['peers']) and '0' not in access,'Неверный список доступов SSH.')
-    fresh=dict(rev=st['rev'],nodes={},active={},default=old['default'],rules={},next=1)
+    old=N.server_routes(old)
+    check(old.get('routingVersion')==2,'Неизвестный формат назначения серверов.')
+    fresh=dict(rev=st['rev'],nodes={},routingVersion=2,default=old['default'],rules={},next=1)
     ids={};links=[];names=set();addresses=set();uids=set();places=None if local else P.candidates(st)
     for key,row in sorted(old['nodes'].items(),key=lambda item:item[0]=='0'):
         oldn=int(key)
@@ -678,16 +689,16 @@ def route_plan(data,st,c,*,local):
         remapped=[ids[n] for n in N.dns_order(old)]
         if 'dnsOrder' in old or remapped!=N.dns_order(fresh):fresh['dnsOrder']=remapped
     for oldn,n in ids.items():
-        off=old['nodes'][str(oldn)].get('disabled',False)
+        original=old['nodes'][str(oldn)]
+        off=original.get('disabled',False)
         check(type(off) is bool,'Проверьте состояние сервера в резервной копии.')
         if off:fresh['nodes'][str(n)]['disabled']=True
-    for key,val in old['active'].items():
-        check(type(val) is int and val in ids and fresh['nodes'][str(ids[val])]['code']==key,'Не найден активный узел.')
-        fresh['active'][c.code(key)]=ids[val]
-    check(fresh['default'] is None or fresh['default'] in fresh['active'],'Не найден основной выход.')
+    def destination(value):
+        check(isinstance(value,str) and value in old['nodes'],'Не найден сервер для префикса или выхода без префикса.')
+        return str(ids[int(value)])
+    if old['default'] is not None:fresh['default']=destination(old['default'])
     for key,val in old['rules'].items():
-        check(val in fresh['active'],'Не найдено направление префикса.')
-        fresh['rules'][c.prefix(key)]=val
+        fresh['rules'][c.prefix(key)]=destination(val)
     if 'domainRouting' in old:
         # An archive cannot silently enable direct traffic.
         routes=copy.deepcopy(N.domain_settings(old['domainRouting']))
@@ -699,7 +710,8 @@ def route_plan(data,st,c,*,local):
                 numbers=N.target_nodes(target)
                 if numbers:
                     body,separator,delay=target.partition('@')
-                    obj[key]=body.split(':',1)[0]+':'+','.join(str(ids[n]) for n in numbers)+separator+delay
+                    tail=',direct' if N.direct_reserve(target) else ''
+                    obj[key]=body.split(':',1)[0]+':'+','.join(str(ids[n]) for n in numbers)+tail+separator+delay
             for rule in routes['rules']:remap(rule,'target')
             for key in ('default','confirmed','unknown'):
                 if key in routes:remap(routes,key)
@@ -708,6 +720,7 @@ def route_plan(data,st,c,*,local):
                 dns=routes['dns']
                 dns['servers']=[ids[n] for n in dns['servers']]
         fresh['domainRouting']=dict(routes,enabled=False)
+        N.check_targets(fresh)
     return fresh,links
 
 # Route settings never call write_files, syncconf or full migration.
@@ -790,10 +803,7 @@ def compare_nodes(st,source,peers,access=None,profiles=None):
     current=link_keys(st)
     result={}
     for key,node in source['nodes'].items():
-        primary=source['active'].get(node['code'])==int(key)
-        previous=st['active'].get(node['code'])
-        other=st['nodes'].get(str(previous))
-        matches=[k for k,v in st['nodes'].items() if k==key or v['name'].lower()==node['name'].lower()
+        matches=[k for k,v in st['nodes'].items() if k==key
                  or (node.get('imported') and v.get('uid')==node['uid'])
                  or (not node.get('imported') and not v.get('imported') and
                      (v['ip']==node['ip'] or node['v6'] and v.get('v6')==node['v6']))]
@@ -803,9 +813,9 @@ def compare_nodes(st,source,peers,access=None,profiles=None):
                 same_keys=outbound_record(node,profiles[key])==dict(profile=profile,url=url)
             except P.PairError:same_keys=False
         else:same_keys=key in current and current[key]==peers.get(key)
-        identical=same_keys and all(st['nodes'][key].get(f)==node[f] for f in ('code','name','ip','v6','transport'))
+        identical=same_keys and all(st['nodes'][key].get(f)==node.get(f) for f in ('ip','v6','transport'))
         if identical and N.exit_off(st,key)==N.exit_off(source,key):
-            action='activate' if primary and previous!=int(key) else 'same'
+            action='same' if all(st['nodes'][key][f]==node[f] for f in ('name','code')) else 'metadata'
             matches=[]
         else:action='replace' if matches else 'add'
         ssh=(access or {}).get(key)
@@ -813,11 +823,10 @@ def compare_nodes(st,source,peers,access=None,profiles=None):
             try:same='sshAccess' in st['nodes'][key] and open_ssh(st['nodes'][key])==ssh
             except P.PairError:same=False
             if not same:action='access'
-        result[key]=dict(key=key,name=node['name'],ip=node['ip'],code=node['code'],primary=primary,
+        result[key]=dict(key=key,name=node['name'],ip=node['ip'],code=node['code'],
                          sshKind=ssh['kind'] if ssh else None,
                          action=action,conflicts=matches,
-                         differentKeys=key in st['nodes'] and not same_keys,
-                         switches=server_label(other) if primary and other and previous!=int(key) else None)
+                         differentKeys=key in st['nodes'] and not same_keys)
         if node.get('disabled'):result[key]['disabled']=True
         if node.get('imported'):
             result[key].update(imported=node['imported'],subscription=node['subscription'])
@@ -848,12 +857,15 @@ def merge_selection(selection,st,source,options,links,c):
     for key in servers:
         node=source['nodes'][key]
         opt=options[key]
-        if opt['action'] not in ('activate','access'):
+        if opt['action']=='metadata':
+            fresh['nodes'][key].update(name=node['name'],code=node['code'])
+        elif opt['action']!='access':
             fresh['nodes'][key]=node
             fresh['next']=max(fresh['next'],int(key)+1)
-        if opt['primary'] and opt['action']!='access':fresh['active'][node['code']]=int(key)
-        changed.append(dict(name=server_label(node),action=opt['action'],primary=opt['primary'],sshKind=opt['sshKind'],
+        changed.append(dict(name=server_label(node),action=opt['action'],sshKind=opt['sshKind'],
                             disabled=N.exit_off(source,key),replaced=[server_label(st['nodes'][k]) for k in opt['conflicts']]))
+    check(len({v['name'].casefold() for v in fresh['nodes'].values()})==len(fresh['nodes']),
+          'Имя из копии уже занято другим сервером. Сначала переименуйте его в панели.')
     if servers:
         # A partial restore preserves local history and appends the imported
         # servers in their original order, independently of checkbox order.
@@ -861,16 +873,12 @@ def merge_selection(selection,st,source,options,links,c):
         order.extend(n for n in N.dns_order(source) if str(n) in servers and str(n) not in keep)
         if 'dnsOrder' in source or 'dnsOrder' in st or order!=N.dns_order(fresh):
             fresh['dnsOrder']=order
-    for code,n in fresh['active'].items():
-        check(fresh['nodes'].get(str(n),{}).get('code')==code and
-              (str(n) not in removed or source['active'].get(code)==n),
-              'Замена отключит основной сервер направления '+code+'. Сначала выберите ему замену или снимите галочку.')
-    def destination_label(state,code):
-        if code is None:return 'Блокировка'
-        if code not in state['active']:
-            name=source['nodes'][str(source['active'][code])]['name']
-            raise P.PairError('Для '+code+' нужен основной сервер. Отметьте «'+name+'» или снимите выбор этого направления.')
-        return state['nodes'][str(state['active'][code])]['name']+' · '+code
+    def destination_label(state,key):
+        if key is None:return 'Блокировка'
+        if state is fresh:
+            check(key in fresh['nodes'] and (key in servers or options[key]['action'] in ('same','metadata','access')),
+                  'Выберите также сервер «'+source['nodes'][key]['name']+'» из копии.')
+        return state['nodes'][key]['name']
     routes=[]
     if selection.get('domains'):
         check('domainRouting' in source,'В этой копии нет списков доменов.')
@@ -879,7 +887,7 @@ def merge_selection(selection,st,source,options,links,c):
             key=str(number)
             purpose='резерва DNS' if number in source['domainRouting'].get('dns',{}).get('servers',()) else 'правил'
             check(key in fresh['nodes'] and (key in servers or (key in keep and
-                  options[key]['action'] in ('same','activate','access'))),
+                  options[key]['action'] in ('same','metadata','access'))),
                   'Для '+purpose+' из копии выберите также сервер «'+source['nodes'][key]['name']+'».')
         fresh['domainRouting']=copy.deepcopy(source['domainRouting'])
         state='включено' if N.domain_enabled(fresh) else 'выключено'
@@ -904,15 +912,14 @@ def merge_selection(selection,st,source,options,links,c):
         routes.append(['Без префикса',destination_label(st,st['default']),destination_label(fresh,source['default'])])
         fresh['default']=source['default']
     check(len(fresh['nodes'])<=32 and len(fresh['rules'])<=128,'Превышен лимит серверов или префиксов.')
-    # The country is shared by its existing prefixes. Disclose effective changes
-    # even when the user only selected a server, never rewrite those rules.
+    # При замене слота явно показываем затронутые прежние назначения.
     affected=[]
-    for code,n in st['active'].items():
-        if n==fresh['active'][code] and str(n) not in removed:continue
-        names=[k+'-' for k,v in st['rules'].items() if v==code and k not in rules]
-        if st['default']==code and not selection['default']:names.append('без префикса')
-        affected.append(dict(code=code,before=server_label(st['nodes'][str(n)]),
-                        after=server_label(fresh['nodes'][str(fresh['active'][code])]),rules=names))
+    for key in sorted(removed):
+        names=[p+'-' for p,v in st['rules'].items() if v==key and p not in rules]
+        if st['default']==key and not selection['default']:names.append('без префикса')
+        if not names:continue
+        check(key in fresh['nodes'],'Сначала переназначьте префиксы сервера «'+st['nodes'][key]['name']+'».')
+        affected.append(dict(before=server_label(st['nodes'][key]),after=server_label(fresh['nodes'][key]),rules=names))
     pending=P.pending()
     if pending:
         check(not any(v['ip']==pending['ip'] or v['name'].lower()==pending['name'].lower() for v in fresh['nodes'].values())
@@ -939,7 +946,7 @@ def settings(q,st,c):
     if op=='settings_reset':
         check(q.get('confirm')=='ОЧИСТИТЬ','Для подтверждения введите ОЧИСТИТЬ.')
         check(q.get('pendingId')==(P.view() or {}).get('id'),'Приглашение изменилось. Проверьте список ещё раз.')
-        empty=dict(nodes={},active={},rules={},default=None,next=1,rev=st['rev'])
+        empty=dict(nodes={},routingVersion=2,rules={},default=None,next=1,rev=st['rev'])
         return replace_settings(st,empty,[],set(),reset=True)
     data=read_archive(q)
     try:
@@ -981,7 +988,7 @@ def settings(q,st,c):
     if selected.get('xray'):restore_xray(data,merged)
     restore_ssh(data,merged,selected['servers'])
     restore_outbounds(data,merged,selected['servers'])
-    if selected['servers'] and all(options[k]['action']=='access' for k in selected['servers']) and not (
+    if selected['servers'] and all(options[k]['action'] in ('metadata','access') for k in selected['servers']) and not (
             selected['rules'] or selected['default'] or selected.get('domains') or selected.get('xray')):
         merged['rev']+=1
         N.save(merged)

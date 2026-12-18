@@ -133,7 +133,8 @@ def api(root):
     st=N.settings()
     d=dict(enabled=True,default='client',confirmed='client',unknown='block',
            lists=[dict(id='test',name='Docs',domains=['example.org'],subdomains=True)],
-           rules=[dict(list='test',client='',target='country:IL'),dict(list='test',client=cz,target='country:CZ')])
+           rules=[dict(list='test',client='',target='node:1'),dict(list='test',client=cz,target='node:3')])
+    for n in (1,3):N.health.record(n,st['nodes'][str(n)],True)
     st['domainRouting']=d;N.save(st)
     rows=T.open_xray(st);saved=link(a)
     model=json.loads(N.xray_config(st,rows)[0])
@@ -141,17 +142,17 @@ def api(root):
     rules=[r for r in model['route']['rules'] if r.get('domain_suffix')]
     assert rules[0]['auth_user']==[a] and rules[0]['outbound']=='exit3'
     assert rules[1]['auth_user']==sorted(rows) and rules[1]['outbound']=='exit1'
-    for ref,code in [(cz,'CZ'),(il,'IL')]:
-        assert run('domain_preview',config=d,ref=ref,host='www.example.org')['target']=='country:'+code
+    for ref,code in [(cz,'3'),(il,'1')]:
+        assert run('domain_preview',config=d,ref=ref,host='www.example.org')['target']=='node:'+code
     # One selection in the editor produces one normal rule per owner. A
     # client's own gateway must still follow that client on both transports.
     multi=dict(d,rules=[dict(list='test',client='',target='block')]+[
         dict(list='test',client=ref,target='client') for ref in (cz,il)])
-    for ref,code in [(cz,'CZ'),(il,'IL')]:
+    for ref,code in [(cz,'3'),(il,'1')]:
         result=run('domain_preview',config=multi,ref=ref,host='www.example.org')
-        assert result['target']=='country:'+code
+        assert result['target']=='node:'+code
     for server in (1,4):
-        sample=dict(st,active=dict(st['active'],IL=server),domainRouting=multi)
+        sample=dict(st,rules=dict(st['rules'],IL=str(server)),domainRouting=multi)
         for raw,field,left,right in [
             (N.domain_config(sample,N.read_peers())[0],'source_ip_cidr',addr+'/32','10.8.1.1/32'),
             (N.xray_config(sample,rows)[0],'auth_user',a,b)
@@ -220,7 +221,7 @@ def api(root):
     who['previous']='IL-Tablet'
     assert active()[a]==('IL-Tablet',cz) and link(a)==saved
     assert N.assignments(N.settings(),N.read_peers())[addr]==1
-    assert run('domain_preview',config=d,ref=cz,host='elsewhere.org')['target']=='country:IL'
+    assert run('domain_preview',config=d,ref=cz,host='elsewhere.org')['target']=='node:1'
     assert routed()[0]['outbound']=='exit3'
     run('client_pause',**who)
     assert set(active())=={b}
@@ -276,7 +277,7 @@ def statistics(root):
     traffic={key:(30,200),other:(0,0)}
     handshake={key:(100,),other:(0,)}
     def stats(field,n):return traffic if field=='transfer' else handshake
-    def clients():return N.client_rows(dict(rules={'CZ':'CZ'},default=None))
+    def clients():return N.client_rows(dict(rules={'CZ':'3'},default=None))
     with patch.object(N,'usage',N.ClientUsage(store)),patch.object(N,'_named_peers',return_value=peers),patch.object(N,'_peer_stats',stats):
         meter.events(event(b'1',first.encode(),90,3,7)+event(b'2',shared.encode(),112,5,10))
         meter.events(event(b'3',foreign.encode(),81,2,4)+event(b'4',b'unknown',999,999,999))

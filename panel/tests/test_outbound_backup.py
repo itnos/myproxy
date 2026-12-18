@@ -4,6 +4,100 @@ from pathlib import Path
 from unittest.mock import patch
 from test_settings import C,N,P,T,fixture,key,public,choice,refused
 
+def route_roundtrip(root,enabled):
+    state,events,clients,files=fixture(root)
+    owner=next(iter(T.profile_parts(files)[1]))
+    state['nodes']['4'].update(name='Тестовый сервер',code='AU',disabled=True)
+    state['nodes']['3']['code']=''
+    state.update(dnsOrder=[4,3,1],rules={'IL1':'1','IL2':'4','CZ':'3','HOME':'4'},default='1')
+    state['domainRouting']=dict(enabled=enabled,ech=False,default='chain:4,3,direct@120',
+        unknown='chain:3,1@300',confirmed='direct',dns=dict(servers=[1,4,3],delay=300),
+        lists=[dict(id='site',name='Сайт',domains=['example.org','1.1.1.1'],subdomains=True),
+               dict(id='ads',name='Реклама',domains=['example.net'],subdomains=False)],
+        rules=[dict(list='site',client=owner,target='block',enabled=False),
+               dict(list='site',client='',target='chain:4,1@120'),
+               dict(list='ads',client='',target='node:3',enabled=False)])
+    N.save(state)
+    def run(op,**kw):
+        return C.run(dict(op=op,rev=N.settings()['rev'],**kw))
+    with patch.object(C,'probe',side_effect=AssertionError('probe')),patch.object(N,'apply',side_effect=AssertionError('apply')):
+        run('server_edit',id=4,name='Тестовый сервер',code='RU')
+    saved=N.settings()
+    assert C.routing_stamp(state)==C.routing_stamp(saved) and state!=saved
+    routes=saved['domainRouting']
+    key=secrets.token_urlsafe(24)
+    exports=[dict(format='json'),dict(format='encrypted',phrase=key)]
+    snapshots=[]
+    for args in exports:
+        result=run('export',**args)
+        args['archive']=result['archive']
+        doc=T.read_archive(args)
+        snapshots.append(doc)
+        assert doc['routes']==saved
+        stats=result['routing']
+        assert stats['enabled']==enabled and stats['serversOff']==1 and stats['rulesOff']==2
+        assert stats['direct'] and not stats['ech'] and stats['dns']==routes['dns']
+    assert {**snapshots[0],'time':snapshots[1]['time']}==snapshots[1]
+    view=json.loads(exports[0]['archive'])['overview']
+    assert {'Имя':'Тестовый сервер','Страна':'RU','Состояние':'Выключен'} in view['Серверы']
+    assert view['Правила'][0]['Состояние']=='Выключено'
+    assert 'Напрямую' in view['Если правило не подошло']['Домен виден']
+    for args in exports:
+        run('settings_reset',confirm='ОЧИСТИТЬ')
+        empty=N.settings()
+        assert not empty['nodes'] and not empty['rules'] and 'domainRouting' not in empty
+        preview=run('settings_preview',**args)
+        assert preview['rules']==saved['rules'] and preview['default']=='1'
+        assert preview['routing']==stats
+        sel=dict(choice(['1','3','4'],list(saved['rules']),True),domains=True)
+        refused(run,'settings_plan',selection=dict(sel,resumeRouting=True),**args)
+        if enabled:sel.update(resumeRouting=True,allowDirect=True)
+        else:refused(run,'settings_plan',selection=dict(sel,resumeRouting=True,allowDirect=True),**args)
+        plan=run('settings_plan',selection=sel,**args)
+        events.clear()
+        with patch.object(N,'apply') as apply:
+            run('settings_restore',selection=sel,token=plan['token'],confirm=True,**args)
+        assert apply.call_count==1 and ('start',4) not in events and ('start',1) in events
+        restored=N.settings()
+        assert restored['domainRouting']==routes
+        for k in ('rules','default','dnsOrder','routingVersion','nodes'):assert restored[k]==saved[k],k
+        assert T.link_keys(restored)==snapshots[0]['peers']
+        assert N.classify('HOME-A',restored)=='4' and N.classify('Alex',restored)=='1'
+        assert N.domain_decision(routes,owner,'a.example.org')==('chain:4,1@120','Сайт')
+        assert N.domain_decision(routes,owner,'example.net')==('chain:4,3,direct@120',None)
+        with patch.object(N,'health',N.ExitHealth()):
+            N.health.record(1,restored['nodes']['1'],True)
+            if enabled:assert N.route_node(restored,'chain:4,1@120',3)==1
+        assert T.live_files()==files
+    # Прежняя копия с двумя серверами одной страны. Их номера и порядок
+    # в словаре не определяют, какой сервер был назначен для IL.
+    legacy=copy.deepcopy(snapshots[0])
+    orig=legacy['routes']
+    orig.pop('routingVersion')
+    orig['nodes']['1']['code']=orig['nodes']['4']['code']='IL'
+    orig['nodes']['3']['code']='CZ'
+    orig.update(active={'IL':4,'CZ':3},rules={'HOME':'IL','CZ':'CZ'},default='IL')
+    old=orig['domainRouting']
+    old.update(default='country:IL',unknown='country:ZZ',confirmed='country:CZ',
+               rules=[dict(list='site',client=owner,target='country:IL'),
+                      dict(list='ads',client='',target='node:1')])
+    old_args=(dict(format='encrypted',archive=T.seal(legacy,key),phrase=key) if enabled
+              else dict(format='json',archive=T.plain_copy(legacy)))
+    run('settings_reset',confirm='ОЧИСТИТЬ')
+    preview=run('settings_preview',**old_args)
+    assert preview['default']=='4' and preview['rules']=={'HOME':'4','CZ':'3'}
+    sel=dict(choice(['1','3','4'],['HOME','CZ'],True),domains=True,resumeRouting=enabled)
+    review=run('settings_plan',selection=sel,**old_args)
+    with patch.object(N,'apply'):
+        run('settings_restore',selection=sel,token=review['token'],confirm=True,**old_args)
+    result=N.settings()
+    assert result['routingVersion']==2 and 'active' not in result and result['default']=='4'
+    assert result['rules']==preview['rules'] and N.exit_off(result,4)
+    assert result['domainRouting']==dict(old,default='node:4',unknown='block',confirmed='node:3',
+        rules=[dict(old['rules'][0],target='node:4'),old['rules'][1]])
+    print('PASS JSON и шифрованная копия, серверы, подписи, префиксы, прямой резерв, порядок, задержки, DNS, ECH и выключенные правила. Маршрутизация',enabled)
+
+
 def scenario(root,ech):
     current,events,clients,files=fixture(root)
     testid='3e53197c-72c4-401c-b6f5-56a329b27f37'
@@ -136,7 +230,10 @@ Endpoint = 1.0.0.1:5500
     # Slot 4 is only referenced as a DNS backup. A different server in the
     # same slot is not a match even if every ordinary destination is present.
     changed=copy.deepcopy(current)
-    changed['nodes']['4']['name']='Other'
+    changed['nodes']['4'].update(name='Other',code='RU')
+    N.save(changed)
+    assert plan(dict(choice(),domains=True))['routes']
+    changed['nodes']['4']['ip']='8.8.4.5'
     N.save(changed)
     assert 'резерва DNS' in refused(plan,dict(choice(),domains=True))
     assert 'резерва DNS' in refused(plan,choice(['4']))
@@ -245,15 +342,30 @@ Endpoint = 1.0.0.1:5500
     T.live_files=lambda:copy.deepcopy(first[0])
     T.write_files=lambda value:first.__setitem__(0,copy.deepcopy(value))
     P.candidates=lambda st:list(range(1,221))
-    move_request=dict(format='encrypted',archive=locked,phrase=phrase) if ech else {}
+    moving=copy.deepcopy(data)
+    routes=moving['routes']
+    routes['rules'].update(IL1='1',IL2='4',HOME='6')
+    routes['nodes']['6']['name']='Тестовый сервер'
+    site=routes['domainRouting']
+    site['default']='chain:5,1,6,direct@120'
+    site['rules'].append(dict(list='a',client=next(iter(T.profile_parts(files)[1])),enabled=False,target='block'))
+    move_request=(dict(format='encrypted',archive=T.seal(moving,phrase),phrase=phrase) if ech
+                  else dict(format='json',archive=T.plain_copy(moving)))
     preview=run('preview',**move_request)
+    assert preview['routing']['rulesOff']==1 and preview['routing']['serversOff']==2
+    assert preview['routing']['direct'] and preview['routing']['enabled']
     assert preview['routing']['dns']==d['dns'] and preview['routing']['ech'] is ech
     assert not vault.exists() and all(x not in json.dumps(preview) for x in (private,secret,testid))
+    confirm=dict(confirm=P.gateway(),clients=[v['id'] for v in preview['profiles']],token=preview['token'])
     with patch.object(N,'apply'):
-        run('restore',confirm=P.gateway(),clients=[v['id'] for v in preview['profiles']],token=preview['token'],**move_request)
+        refused(run,'restore',resumeRouting=True,**confirm,**move_request)
+        assert not N.settings()['nodes'] and not vault.exists()
+        run('restore',resumeRouting=ech,allowDirect=ech,**confirm,**move_request)
     migrated=N.settings()
+    assert migrated['rules']==routes['rules'] and migrated['default']==routes['default']
+    assert migrated['nodes']['6']['name']=='Тестовый сервер'
     assert N.exit_off(migrated,3) and N.exit_off(migrated,6) and not N.exit_off(migrated,5)
-    assert migrated['domainRouting']==dict(d,enabled=False)
+    assert migrated['domainRouting']==dict(site,enabled=ech)
     assert migrated['dnsOrder']==current['dnsOrder']
     assert T.open_outbound(migrated['nodes']['5'])==(xray,url)
     assert T.open_outbound(migrated['nodes']['6'])==(awg,'')
@@ -264,23 +376,43 @@ Endpoint = 1.0.0.1:5500
     source['nodes']['0']=source['nodes'].pop('1')
     source['dnsOrder']=[6,4,3,5,0]
     legacy['peers']['0']=dict(legacy['peers'].pop('1'),oldport=51822)
-    source['active']['IL']=0
-    source['domainRouting'].update(default='chain:5,0,6@300',unknown='node:0')
+    source.pop('routingVersion')
+    source.update(active={'IL':0,'CZ':3},rules={'IL':'IL','CZ':'CZ','WORK':'CZ'},default='IL')
+    source['domainRouting'].update(default='chain:5,0,6,direct@300',unknown='node:0')
     source['domainRouting']['dns']=dict(servers=[4,0,5],delay=300)
     source['domainRouting']['rules'][0]['target']='chain:0,6,5@120'
+    source['domainRouting']['rules'].append(dict(list='a',client='a'*24,target='country:IL',enabled=False))
     P.candidates=lambda st:list(range(2,221))
     T.live_files=lambda:copy.deepcopy(blank)
     empty=dict(rev=1,nodes={},active={},rules={},default=None,next=1)
     summary,links,_,_,moved=T.plan(legacy,empty,C)
-    assert moved['active']['IL']==2 and not {'5','6'}&{str(pair[0]) for pair in links}
+    assert moved['rules']['IL']==moved['default']=='2' and 'active' not in moved and not {'5','6'}&{str(pair[0]) for pair in links}
     restored=moved['domainRouting']
-    assert restored['default']=='chain:5,2,6@300' and restored['unknown']=='node:2'
+    assert restored['default']=='chain:5,2,6,direct@300' and restored['unknown']=='node:2'
     assert restored['rules'][0]['target']=='chain:2,6,5@120'
+    assert restored['rules'][1]==dict(list='a',client='a'*24,target='node:2',enabled=False)
     assert restored['dns']==dict(servers=[4,2,5],delay=300)
     assert summary['routing']['dns']==restored['dns'] and summary['routing']['enabled'] and not restored['enabled']
     assert source['domainRouting']['dns']['servers']==[4,0,5]
     assert moved['dnsOrder']==[6,4,3,5,2]
     assert summary['routing']['ech'] is restored['ech'] is ech
+    # Выполнить сам перенос, включая запись на новом входе, а не только расчёт.
+    reset()
+    first[0]=copy.deepcopy(blank)
+    T.live_files=lambda:copy.deepcopy(first[0])
+    move_request=(dict(format='encrypted',archive=T.seal(legacy,phrase),phrase=phrase) if ech
+                  else dict(format='json',archive=T.plain_copy(legacy)))
+    preview=run('preview',**move_request)
+    with patch.object(N,'apply'):
+        run('restore',confirm=P.gateway(),clients=[v['id'] for v in preview['profiles']],
+            token=preview['token'],resumeRouting=True,allowDirect=True,**move_request)
+    relocated=N.settings()
+    assert relocated['rules']==moved['rules'] and relocated['default']=='2'
+    assert relocated['dnsOrder']==moved['dnsOrder'] and '0' not in relocated['nodes']
+    assert relocated['domainRouting']==dict(restored,enabled=True)
+    assert T.open_outbound(relocated['nodes']['5'])==(xray,url)
+    assert T.open_outbound(relocated['nodes']['6'])==(awg,'')
+    T.live_files=lambda:copy.deepcopy(blank)
     for mode in (auto,only):
         source['domainRouting']['dns']=mode
         summary,_,_,_,moved=T.plan(legacy,empty,C)
@@ -302,3 +434,4 @@ if __name__=='__main__':
         with tempfile.TemporaryDirectory() as d,patch('subprocess.run',side_effect=AssertionError('External command')), \
                 patch.object(N,'domain_binary'),patch('socket.getaddrinfo',side_effect=AssertionError('Network lookup')):
             scenario(Path(d),enabled)
+            with tempfile.TemporaryDirectory() as root:route_roundtrip(Path(root),enabled)

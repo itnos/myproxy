@@ -56,7 +56,7 @@ print('PASS stop without VPN, automatic discovery with another name and differen
 
 def check_client_stats():
     import subprocess
-    state=dict(default=None,rules={'CZ':'CZ'})
+    state=dict(default=None,rules={'CZ':'2'},nodes={'2':{}})
     data=json.dumps([dict(clientId=k,userData=dict(clientName=n))
                      for k,n in [('pub_one','CZ-Mobile'),('pub_two','Tablet'),('pub_three','Offline')]])
     def read(*args,**kwargs):
@@ -73,7 +73,7 @@ def check_client_stats():
         zero,missing,active=clients
         assert zero['address']=='10.8.1.2' and zero['downloadBytes']==zero['uploadBytes']==zero['lastHandshake']==0
         assert missing['downloadBytes'] is None and missing['lastHandshake'] is None
-        assert active['address']=='10.8.1.10' and active['code']=='CZ' and active['lastHandshake']==1700000000
+        assert active['address']=='10.8.1.10' and active['serverId']=='2' and active['lastHandshake']==1700000000
         assert active['uploadBytes']==203 and active['downloadBytes']==4700000000
         def partial(*args,**kwargs):
             if args[-1]=='transfer':raise subprocess.TimeoutExpired('docker',3)
@@ -81,6 +81,6 @@ def check_client_stats():
         calls.side_effect=partial
         clients=N.client_rows(state)
         assert clients[-1]['downloadBytes'] is None and clients[-1]['lastHandshake']==1700000000
-        assert N.read_peers()==before and N.assignments(dict(state,active={'CZ':2}),before)=={'10.8.1.10':2,'10.8.1.2':None,'10.8.1.3':None}
+        assert N.read_peers()==before and N.assignments(state,before)=={'10.8.1.10':2,'10.8.1.2':None,'10.8.1.3':None}
 check_client_stats()
 print('PASS client counters by peer, traffic direction, IP ordering, unavailable stats and unchanged routing')

@@ -87,7 +87,7 @@ owners={'10.8.1.1':('CZ-One','a'*24),'10.8.1.2':('IL-Two','b'*24)}
 links={owner:dict(client=owner,uuid=str(uuid.uuid4()),paused=False) for _,owner in owners.values()}
 d=dict(enabled=True,default='direct',unknown='direct',lists=[dict(id='x',name='X',domains=['front.example','1.1.1.1'],subdomains=True)],
        rules=[dict(list='x',client='',target='direct')],dns=dict(servers=[],delay=60))
-st=dict(nodes={'1':{},'2':{}},active=dict(CZ=1,IL=2),rules=dict(CZ='CZ',IL='IL'),default=None,domainRouting=d)
+st=dict(nodes={'1':{},'2':{}},routingVersion=2,rules=dict(CZ='1',IL='2'),default=None,domainRouting=d)
 for val in ('true',0,1,None,{},[]):
     try:N.domain_settings(dict(d,ech=val))
     except N.DomainError:pass

@@ -88,21 +88,21 @@ def clients(root):
     assert row['clientId']==key and row['userData']['clientName']=='CZ-Tablet' and row['userData']['creationDate']
     assert runtime[key]==client['client_ip']
     item=N.client_rows(N.settings())[-1]
-    assert item['code']=='CZ' and item['ref']==N._ref(key)
+    assert item['serverId']=='3' and item['ref']==N._ref(key)
     assert item['entry']==created['endpoint']
     print('PASS shared table, new /32, key pair, guest-only vpn URL, QR sequence, router configuration and AWG fields')
     # Simulate a change made in the official app while the browser was open.
     q=dict(ref=item['ref'],previous=item['name'],address=item['address'])
     domains=dict(enabled=False,default='client',unknown='client',
                  lists=[dict(id='test',name='Test',domains=['example.org'],subdomains=True)],
-                 rules=[dict(client=q['ref'],list='test',target='country:IL')])
+                 rules=[dict(client=q['ref'],list='test',target='node:1')])
     N.save(dict(N.settings(),domainRouting=domains))
     rows=json.loads(files[0]['clientsTable'])
     rows[-1]['userData'].update(clientName='IL-Changed',extra='keep')
     files[0]['clientsTable']=json.dumps(rows)
     rejected(request,'client_pause',**q)
     q['previous']='IL-Changed'
-    assert N.client_rows(N.settings())[-1]['code']=='IL'
+    assert N.client_rows(N.settings())[-1]['serverId']=='1'
     assert N.client_rows(N.settings())[-1]['entry']==created['endpoint']
     conf=files[0][T.FILES[0]]
     request('client_rename',name='CZ-New',**q)

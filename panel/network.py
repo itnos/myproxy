@@ -23,8 +23,44 @@ def use_ingress(data):
     FOLDER=d['folder'];INSIDE=d['inside'];OUTSIDE=d['outside']
 if not _http_worker and Path(__file__).resolve().parent==BASE and (ROOT/'ingress.json').is_file():
     use_ingress(json.loads((ROOT/'ingress.json').read_text()))
+def server_routes(st):
+    """Старые назначения читаем по сохранённому номеру, никогда по подписи узла."""
+    if 'active' not in st:return st
+    legacy=st['active']
+    domain_check(isinstance(legacy,dict) and 'routingVersion' not in st and
+                 all(isinstance(k,str) and re.fullmatch('[A-Z]{2}',k) and
+                     type(n) is int and 0<=n<=220 and str(n) in st['nodes'] for k,n in legacy.items()),
+                 'Проверьте прежние назначения серверов.')
+    def assigned(k):
+        domain_check(isinstance(k,str) and k in legacy,'В старом маршруте нет назначенного сервера.')
+        return str(legacy[k])
+    result=dict(st,routingVersion=2,rules={p:assigned(k) for p,k in st['rules'].items()},
+                default=assigned(st['default']) if st['default'] is not None else None)
+    del result['active']
+    if 'domainRouting' in st:
+        def resolve(t):
+            if isinstance(t,str) and re.fullmatch('country:[A-Z]{2}',t):
+                # Отсутствовавшее направление было закрыто. Позднее добавление
+                # сервера с такой же подписью не должно открыть его.
+                return 'node:'+assigned(t[8:]) if t[8:] in legacy else 'block'
+            return t
+        policy=dict(st['domainRouting'])
+        for k in ('default','unknown','confirmed'):
+            if k in policy:policy[k]=resolve(policy[k])
+        if 'ipPolicy' in policy:policy['ipPolicy']={k:resolve(v) for k,v in policy['ipPolicy'].items()}
+        policy['rules']=[dict(r,target=resolve(r['target'])) for r in policy['rules']]
+        result['domainRouting']=policy
+    return result
+
+def gateway(st,key):
+    return int(key) if isinstance(key,str) and key in st['nodes'] else None
+
+def gateways(st):
+    return {int(k) for k in (*st['rules'].values(),st['default']) if k is not None}
+
 def settings():
-    return json.loads(CONF.read_text())
+    # Миграция в памяти. Файл заменяется атомарно при следующем сохранении.
+    return server_routes(json.loads(CONF.read_text()))
 def save(st):
     put(CONF,json.dumps(st,ensure_ascii=False,sort_keys=True)+'\n')
 def ifname(n): return 'mpawg'+str(n) if n else 'awg-link'
@@ -281,7 +317,7 @@ class ClientUsage:
 
 usage=ClientUsage()
 class ExitUsage:
-    """One series per tunnel identity, independent of the currently selected country."""
+    """Один счётчик на туннель. Переименование и смена подписи его не сбрасывают."""
     def __init__(self):
         self.lock=threading.Lock()
         self.loaded=False
@@ -363,7 +399,7 @@ def client_rows(st):
         last=handshakes.get(key,(None,))[0]
         ref=_ref(key)
         paused=ref in st.get('paused',())
-        rows.append(dict(address=addr,name=name,ref=ref,paused=paused,code=classify(name,st),
+        rows.append(dict(address=addr,name=name,ref=ref,paused=paused,serverId=classify(name,st),
                          entry=st.get('clientEntries',{}).get(ref),
                          **usage.describe(ref,key in traffic,last,ref not in missing)))
     return rows
@@ -376,12 +412,11 @@ def exit_off(st,n):
 def assignments(st,peers):
     result={}
     for addr,(name,ident) in peers.items():
-        code=classify(name,st)
-        gateway=st['active'].get(code)
+        primary=gateway(st,classify(name,st))
         # With site rules, retain the client's identity. Each matching rule
         # independently chooses its own eligible exit or rejects the traffic.
-        blocked=ident in st.get('paused',()) or (not domain_enabled(st) and exit_off(st,gateway))
-        result[addr]=None if blocked else gateway
+        blocked=ident in st.get('paused',()) or (not domain_enabled(st) and exit_off(st,primary))
+        result[addr]=None if blocked else primary
     return result
 def classifier(choices,panel=None):
     # A private nft table in the network namespace sees the /32 before Docker SNAT.
@@ -484,27 +519,33 @@ def domain_item(raw,subdomains):
     return domain_name(value)
 
 def target_nodes(value):
-    if not isinstance(value,str) or len(value)>140:return ()
+    if not isinstance(value,str) or len(value)>144:return ()
     key,_,ids=value.partition(':')
     if key not in ('node','chain'):return ()
     ids,sep,delay=ids.partition('@')
     if sep and (key!='chain' or delay not in ('120','300')):return ()
     parts=ids.split(',')
-    if not (1<=len(parts)<=32 and (len(parts)==1)==(key=='node')):return ()
+    if (len(parts)==1)!=(key=='node'):return ()
+    # Прямой выход допускается только последним, вне нумерации VPN-серверов.
+    if key=='chain' and parts[-1]=='direct':parts.pop()
+    if not 1<=len(parts)<=32:return ()
     if any(not re.fullmatch('0|[1-9][0-9]{0,2}',x) for x in parts):return ()
     numbers=tuple(map(int,parts))
     if len(set(numbers))!=len(numbers) or max(numbers)>220:return ()
     return numbers
 
-def domain_target(value):
-    return isinstance(value,str) and (value in ('client','direct','block') or
-                re.fullmatch('country:[A-Z]{2}',value) is not None or bool(target_nodes(value)))
+def direct_reserve(value):
+    return bool(target_nodes(value)) and value.partition('@')[0].endswith(',direct')
 
-def fixed_targets(st):
+def domain_target(value,*,allow_reserve=False):
+    return isinstance(value,str) and (value in ('client','direct','block') or
+                bool(target_nodes(value)) and (allow_reserve or not direct_reserve(value)))
+
+def fixed_targets(st,*,active_only=False):
     d=st.get('domainRouting')
     if not d:return set()
     values=[d['default'],d['unknown'],d.get('confirmed'),*d.get('ipPolicy',{}).values()]
-    values.extend(r['target'] for r in d['rules'])
+    values.extend(r['target'] for r in d['rules'] if not active_only or r.get('enabled',True))
     return {t for t in values if target_nodes(t)}
 
 def referenced_nodes(st):
@@ -521,7 +562,7 @@ def _identity(n,row):
     return R.hashof(json.dumps(data).encode())
 
 def monitored(st):
-    expected={n for t in fixed_targets(st) for n in target_nodes(t)} if domain_enabled(st) else set()
+    expected={n for t in fixed_targets(st,active_only=True) for n in target_nodes(t)} if domain_enabled(st) else set()
     expected.update(int(k) for k,v in st.get('nodes',{}).items() if v.get('imported'))
     return {n for n in expected if not exit_off(st,n)}
 
@@ -562,7 +603,14 @@ class ExitHealth:
             eligible=set(old['eligible'] if old else ())
             if good and (not confirmed or stable>=RETURN_SECONDS):eligible.update(DELAYS)
             if not good:eligible={t for t in eligible if stable<t}
-            self.rows[n]=dict(key=key,at=now,good=good,confirmed=confirmed or good,since=since,eligible=frozenset(eligible),
+            # Для прямого резерва нужен подтверждённый сбой. При запуске,
+            # смене сервера или пропуске проверок отсутствие данных не даёт
+            # разрешения. После сбоя ждём устойчивого возврата приоритета.
+            failed=set(old['failed'] if old else ())
+            if not good:failed.update(t for t in DELAYS if stable>=t)
+            failed.difference_update(eligible)
+            self.rows[n]=dict(key=key,at=now,good=good,confirmed=confirmed or good,since=since,
+                              eligible=frozenset(eligible),failed=frozenset(failed),
                               ip=external or (old and old['ip']))
     def read(self,n,row,delay=60):
         with self.lock:res=self.rows.get(n)
@@ -640,7 +688,7 @@ def dns_policy(st):
 def dns_nodes(st):
     policy=dns_policy(st)
     if not policy:return set()
-    return {n for n in set(policy['servers']) | set(st['active'].values()) if not exit_off(st,n)}
+    return {n for n in set(policy['servers']) | gateways(st) if not exit_off(st,n)}
 
 def dns_probe(n):
     # The socket is pinned before any packet is sent. Never call the host
@@ -697,6 +745,13 @@ def observed(tracker,expected,st):
               tracker.read(n,st['nodes'][str(n)],delay)[0] in ('up','checking')) for delay in DELAYS}
         live['responding']=frozenset(n for n in expected if str(n) in st['nodes'] and
             tracker.read(n,st['nodes'][str(n)],300)[0]=='up')
+        default=st.get('domainRouting',{}).get('default')
+        if tracker is health and direct_reserve(default):
+            delay=target_delay(default)
+            now=tracker.clock()
+            live['failed']=frozenset(n for n in target_nodes(default) if n in expected and
+                (res:=tracker.rows.get(n)) and str(n) in st['nodes'] and res['key']==_identity(n,st['nodes'][str(n)])
+                and now-res['at']<=95 and delay in res['failed'])
     return live
 
 def snapshot(st):
@@ -747,7 +802,8 @@ def _watch(tracker,select_nodes,probe):
                     n,row,previous=batch[future]
                     result=future.result()
                     key,next_at,generation=due[n]
-                    if row!=settings()['nodes'].get(str(n)):continue
+                    current=settings()['nodes'].get(str(n))
+                    if current is None or current.get('disabled') or _identity(n,current)!=key:continue
                     with tracker.lock:
                         # За время проверки сервер могли выключить и включить
                         # снова или уже получить более свежий ответ вручную.
@@ -756,7 +812,7 @@ def _watch(tracker,select_nodes,probe):
                         current=tracker.rows[n]
                         if not result and tracker.read(n,row)[0]=='pending':
                             due[n]=(key,min(next_at,time.monotonic()+START_RETRY),generation)
-                        if not previous or previous['good']!=current['good'] or previous['eligible']!=current['eligible']:
+                        if not previous or previous['good']!=current['good'] or previous['eligible']!=current['eligible'] or previous['failed']!=current['failed']:
                             recheck.set()
             except Exception:pass
             time.sleep(2)
@@ -785,7 +841,7 @@ def domain_settings(d):
     domain_check(isinstance(d,dict) and set(d)-{'ipPolicy','confirmed','dns','ech'}=={'enabled','default','unknown','lists','rules'} and
                  not ('ipPolicy' in d and 'confirmed' in d) and
                  type(d.get('ech',True)) is bool and
-                 type(d['enabled']) is bool and domain_target(d['default']) and
+                 type(d['enabled']) is bool and domain_target(d['default'],allow_reserve='confirmed' in d) and
                  domain_target(d['unknown']) and isinstance(d['lists'],list) and
                  isinstance(d['rules'],list))
     if not dns_auto(d):
@@ -824,8 +880,9 @@ def domain_settings(d):
         lists[group['id']]=dict(group,name=name,domains=list(items))
     domain_check(sum(len(g['domains']) for g in lists.values())<=3000,'Во всех списках вместе доступно до 3000 записей.')
     for rule in d['rules']:
-        domain_check(isinstance(rule,dict) and set(rule)=={'list','client','target'} and
-                     all(isinstance(v,str) for v in rule.values()) and rule['list'] in lists and
+        domain_check(isinstance(rule,dict) and set(rule)-{'enabled'}=={'list','client','target'} and
+                     type(rule.get('enabled',True)) is bool and
+                     all(isinstance(rule[k],str) for k in ('list','client','target')) and rule['list'] in lists and
                      (not rule['client'] or re.fullmatch('[a-f0-9]{24}',rule['client'])) and
                      (domain_target(rule['target']) or 'confirmed' in d and rule['target']=='paused'))
         key=(rule['list'],rule['client'])
@@ -849,7 +906,8 @@ def separate_routes(d):
 
 def domain_direct(d):
     if 'ipPolicy' in d:return d['ipPolicy']['confirmed']=='direct'
-    return 'direct' in (d['default'],d['unknown'],d.get('confirmed')) or any(r['target']=='direct' for r in d['rules'])
+    return (direct_reserve(d['default']) or 'direct' in (d['default'],d['unknown'],d.get('confirmed')) or
+            any(r['target']=='direct' and r.get('enabled',True) for r in d['rules']))
 
 def domain_matchers(d):
     # Match the real destination address, never resolved DNS lists or a
@@ -891,20 +949,23 @@ def domain_decision(d,client,hostname,destination=''):
 
 def domain_order(d):
     # Never let an old direct exception or a shared CDN address bypass verification.
-    rules=(r for r in d['rules'] if r['target']!='paused' and ('ipPolicy' not in d or r['target']!='direct'))
+    rules=(r for r in d['rules'] if r.get('enabled',True) and r['target']!='paused' and ('ipPolicy' not in d or r['target']!='direct'))
     return sorted(rules,key=lambda r:not r['client'])
 
 def route_node(st,target,client):
     if target=='client':n=client
     elif target=='direct':n=DIRECT
-    elif target.startswith('country:'):n=st['active'].get(target[8:])
     elif target_nodes(target):
         ids=target_nodes(target)
         if not all(str(i) in st['nodes'] for i in ids):return None
-        n=select_available(snapshot(st)['_healthy'],target,ids,target_delay(target),st)
+        live=snapshot(st)['_healthy']
+        n=select_available(live,target,ids,target_delay(target),st)
+        if (n is None and direct_reserve(target) and target==st['domainRouting']['default'] and
+                all(exit_off(st,i) or i in live.get('failed',()) for i in ids)):
+            n=DIRECT
     else:n=None
     if n is not None:
-        need(type(n) is int and (0<=n<=220 or n==DIRECT and target=='direct'),'Node ID')
+        need(type(n) is int and (0<=n<=220 or n==DIRECT and (target=='direct' or direct_reserve(target))),'Node ID')
     return None if exit_off(st,n) else n
 
 def domain_config(st,peers):
@@ -1864,7 +1925,7 @@ def xray_access(st,rows,peers):
         owner=link.get('client')
         if not owner or owner not in clients or link['paused'] or owner in st.get('paused',()):continue
         name=clients[owner]
-        if classify(name,st) in st['active']:result[ref]=(name,owner)
+        if gateway(st,classify(name,st)) is not None:result[ref]=(name,owner)
     return result
 
 def xray_config(st,rows,clients=None,panel=None):
@@ -2167,7 +2228,7 @@ def apply(st,force=False):
     if not domain_enabled(st):
         data=classifier(assignments(st,peers),panel)
         nft(data,ns,check=True)
-    required=set(st['active'].values())|monitored(st)|dns_nodes(st)
+    required=gateways(st)|monitored(st)|dns_nodes(st)
     for n in checked_exits(st)-{0}:
         try:
             if force or cmd(*ns,'ip','link','show','dev',b(n),soft=True) is None:
@@ -2186,10 +2247,10 @@ def apply(st,force=False):
             domain_policy(ns,True)
         nft(data,ns)
     sync_xray(st,peers)
-    chosen={t:route_node(st,t,None) for t in fixed_targets(st)} if domain_enabled(st) else {}
+    chosen={t:route_node(st,t,None) for t in fixed_targets(st,active_only=True)} if domain_enabled(st) else {}
     policy=dns_policy(st)
     if policy:
-        for primary in set(st['active'].values()):
+        for primary in gateways(st):
             chosen[dns_key(primary,policy)]=dns_node(st,primary)
     _applied.clear()
     _applied.update(chosen)
