@@ -32,7 +32,7 @@ def answer():
         with open(sys.argv[2],'a') as f:f.write(tag)
         q=msg[12:msg.index(b'\\0',12)+5]
         if q[-4:]!=bytes.fromhex('00010001'):continue
-        data=msg[:2]+bytes.fromhex('81800001000100000000')+q+bytes.fromhex('c00c000100010000003c0004')+socket.inet_aton('8.8.4.'+tag)
+        data=msg[:2]+bytes.fromhex('81800001000100000000')+q+bytes.fromhex('c00c000100010000003c0004')+socket.inet_aton('8.8.9.9' if q.startswith(b'\\x05panel\\x07example\\x00') else '8.8.4.'+tag)
         sock.sendto(data,addr)
 threading.Thread(target=answer,daemon=True).start()
 def tls():
@@ -61,7 +61,7 @@ print('ready',flush=True)
 s.serve_forever()
 """
 def create(n,log):
-    child=run(['unshare','-n','sleep','90'])
+    child=run(['unshare','-n','sleep','150'])
     for _ in range(60):
         if os.readlink('/proc/'+str(child.pid)+'/ns/net')!=os.readlink('/proc/self/ns/net'):break
         time.sleep(.02)
@@ -198,6 +198,8 @@ def test(base):
     st['domainRouting']=policy
     print('PASS VLESS independent switch, immediate fallback, DNS, all off and re-enable',flush=True)
     N.R.route=lambda *_:('mpawg3','8.8.9.9')
+    import panel_https
+    panel_https.xray(base,st,rows,peers,start,request)
     direct=dict(st,domainRouting=dict(policy,default='direct',unknown='direct'))
     raw,bindings=N.xray_config(direct,rows,peers)
     N.nft(N.xray_guard(bindings))

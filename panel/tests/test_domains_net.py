@@ -362,6 +362,8 @@ try:
            rules=[rule('service','client'),rule('service','country:IL','1'*24),rule('home','direct'),rule('lost','country:DE')])
     st=dict(rules=dict(CZ='CZ',IL='IL'),nodes={'1':{},'2':{}},default=None,active=dict(CZ=1,IL=2),domainRouting=d,paused=['4'*24])
     cz='CZ 10.221.1.1';il='IL 10.221.2.1';entry='entry 9.9.9.1'
+    import panel_https
+    panel_https.amnezia(N.ROOT,st,cs,ns,wan,test)
     ech_checks()
     # Third exit stays in reserve. The default and shared rule both allow
     # direct access, so an incorrect fall-through is immediately visible.

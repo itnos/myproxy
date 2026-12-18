@@ -95,15 +95,16 @@ def startup(n,action):
         nft(outbound_guard(n,c)); host_policy(n)
     elif action=='up': R.ready(c)
     else: raise ValueError()
-def ns_rules(n,ns,remove=False):
+def ns_rules(n,ns,remove=False,destination='default'):
     table=50000+n
     for i,sel in enumerate(['fwmark '+hex(int(mark(n))),'from '+stub(n)+'/32']):
         pos=9000+4*n+2*i
         policy(pos+1,sel+' unreachable',ns,remove)
         policy(pos,sel+' lookup '+str(table),ns,remove)
     if not remove:
-        cmd(*ns,'ip','-4','route','replace','default','via',gate(n),'dev',b(n),'table',table)
-def attach(n,pid,ns,wan=None):
+        cmd(*ns,'ip','-4','route','replace',destination,'via',gate(n),'dev',b(n),'table',table)
+def attach(n,pid,ns,wan=None,*,panel=None):
+    need((n==PANEL)==bool(panel),'Panel interface')
     need((n==DIRECT)==bool(wan),"Direct interface")
     alias='myproxy-bridge-'+str(n)
     dev=cmd('ip','-j','link','show','dev',a(n),soft=True)
@@ -115,13 +116,13 @@ def attach(n,pid,ns,wan=None):
         cmd('ip','link','add',a(n),'type','veth','peer','name',b(n))
         cmd('ip','link','set',a(n),'alias',alias)
         cmd('ip','link','set',b(n),'netns',pid)
-    if not wan:host_policy(n)
+    if not wan and n!=PANEL:host_policy(n)
     for prefix,iface,addr in [([],a(n),gate(n)),(ns,b(n),stub(n))]:
         cmd(*prefix,'ip','addr','replace',addr+'/30','dev',iface)
         cmd(*prefix,'ip','link','set',iface,'mtu','1376','up')
         cmd(*prefix,'sysctl','-qw','net.ipv4.conf.'+iface+'.rp_filter=2')
-    forwarding(n,wan=wan)
-    ns_rules(n,ns)
+    if n!=PANEL:forwarding(n,wan=wan)
+    ns_rules(n,ns,destination=public_v4(panel)+'/32' if panel else 'default')
 def detach(n,ns):
     stop_import(n)
     health.forget(n)
@@ -382,13 +383,20 @@ def assignments(st,peers):
         blocked=ident in st.get('paused',()) or (not domain_enabled(st) and exit_off(st,gateway))
         result[addr]=None if blocked else gateway
     return result
-def classifier(choices):
+def classifier(choices,panel=None):
     # A private nft table in the network namespace sees the /32 before Docker SNAT.
     lines=['add table inet mp_select','delete table inet mp_select','table inet mp_select {',
            ' chain choose { type filter hook prerouting priority -151; policy accept;',
            f'  iifname != "{AWGIF}" return','  meta nfproto != ipv4 counter drop']
     checks=[' chain verify { type filter hook forward priority -31; policy accept;']
     nat=[' chain bind { type nat hook postrouting priority 89; policy accept;']
+    permitted=sorted(str(ip.IPv4Address(addr)) for addr,n in choices.items() if n is not None)
+    if panel and permitted:
+        # Без маршрутизации по сайтам сохраняем те же ограничения по клиенту.
+        target=f"ip saddr {{ {', '.join(permitted)} }} ip daddr {public_v4(panel)} tcp dport 443"
+        lines.append(f'  {target} counter meta mark set {mark(PANEL)} return')
+        checks.append(f'  iifname "{AWGIF}" {target} oifname "{b(PANEL)}" meta mark {mark(PANEL)} return')
+        nat.append(f'  oifname "{b(PANEL)}" {target} snat ip to {stub(PANEL)}')
     for n in sorted(set(choices.values())-{None}):
         sources=', '.join(str(ip.IPv4Address(key)) for key,v in choices.items() if v==n)
         test='ip saddr { '+sources+' }'
@@ -1004,6 +1012,102 @@ def domain_binary(download=False):
 PRIVATE_NETS='0.0.0.0/8,10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.168.0.0/16,198.18.0.0/15,224.0.0.0/4,240.0.0.0/4'
 NON_PUBLIC_V4=tuple(map(ip.IPv4Network,PRIVATE_NETS.split(',')+[
     '192.0.2.0/24','198.51.100.0/24','203.0.113.0/24','192.88.99.0/24']))
+# Отдельный путь к HTTPS этого входа. Номер не входит в диапазон выходов.
+PANEL=222
+PANEL_SITE=Path('/etc/nginx/conf.d/myproxy-ip.conf')
+
+def panel_address():
+    # Адрес берётся только из установки этого VPS, не из правил или копии.
+    try:
+        file=ROOT/'gateway'
+        if file.is_symlink() or PANEL_SITE.is_symlink():return None
+        address=public_v4(file.read_text().strip())
+        with PANEL_SITE.open() as f:
+            if f.readline(96)!='# myproxy-ip '+address+'\n':return None
+            if 'listen 443 ssl default_server;' not in f.read():return None
+        routes=json.loads(cmd('ip','-j','-4','route','get',address,timeout=3))
+        if routes and routes[0].get('type')=='local':return address
+    except (OSError,ValueError,TypeError,AttributeError,IndexError,KeyError,RuntimeError,subprocess.TimeoutExpired,DomainError):
+        pass
+    return None
+
+def panel_guard(address):
+    # Пакеты с этого интерфейса не могут проходить через VPS в другую сеть.
+    inlet=a(PANEL)
+    return f"""add table inet mp_panel
+delete table inet mp_panel
+table inet mp_panel {{
+ chain local_https {{
+  type filter hook input priority -27; policy accept;
+  iifname "{inlet}" ip saddr {stub(PANEL)} ip daddr {public_v4(address)} fib daddr type local tcp dport 443 ct state {{ new, established }} counter return
+  iifname "{inlet}" counter drop
+ }}
+ chain no_forward {{
+  type filter hook forward priority -27; policy accept;
+  iifname "{inlet}" counter drop
+  oifname "{inlet}" counter drop
+ }}
+}}
+"""
+
+def panel_link(pid,ns,address):
+    if not address:return None
+    try:
+        # Не трогаем чужие интерфейсы. Сначала защита, затем создание пары.
+        existing=cmd('ip','-j','link','show','dev',a(PANEL),soft=True)
+        if existing:
+            need(json.loads(existing)[0].get('ifalias')=='myproxy-bridge-'+str(PANEL),'Panel link conflict')
+        elif cmd(*ns,'ip','link','show','dev',b(PANEL),soft=True) is not None:
+            return None
+        if not existing:
+            # Не добавляем даже локальный маршрут, если подсеть или таблица заняты.
+            subnet=ip.IPv4Network(gate(PANEL)+'/30',strict=False)
+            for prefix in ([],ns):
+                for row in json.loads(cmd(*prefix,'ip','-j','-4','route','show','table','main')):
+                    dest=row.get('dst','default')
+                    if dest!='default' and subnet.overlaps(ip.IPv4Network(dest,strict=False)):return None
+            if cmd(*ns,'ip','-4','route','show','table',50000+PANEL,soft=True):return None
+            for pref in range(9000+4*PANEL,9000+4*PANEL+4):
+                if cmd(*ns,'ip','-4','rule','show','pref',pref):return None
+        nft(panel_guard(address))
+        attach(PANEL,pid,ns,panel=address)
+        return address
+    except (OSError,ValueError,IndexError,TypeError,AttributeError,RuntimeError,subprocess.TimeoutExpired):
+        # Ошибка дополнительного пути не должна остановить обычные выходы.
+        print('MyProxy: не удалось подготовить доступ к панели через Amnezia',flush=True)
+        return None
+
+def panel_routes(model,address,xray=False):
+    """Доставляем локально только уже разрешённые правилами подключения."""
+    if not address:return False
+    address=public_v4(address)
+    dest=dict(network='tcp',port=443,ip_cidr=[address+'/32'])
+    rules=[]
+    added=False
+    for rule in model['route']['rules']:
+        # Сохраняем порядок, идентификатор владельца и все запреты. В одном
+        # правиле sing-box домен и IP объединяются через ИЛИ, поэтому здесь И.
+        if (rule.get('action')=='route' and 'port' not in rule and 'protocol' not in rule
+                and not rule['outbound'].endswith('-None')):
+            match={k:v for k,v in rule.items() if k not in ('action','outbound')}
+            rules.append(dict(type='logical',mode='and',rules=[dest,match],action='route',
+                              outbound='panel',override_address=address,override_port=443))
+            added=True
+        rules.append(rule)
+    if not added:return False
+    # Входной адрес назначен внешнему интерфейсу. В Xray закрепляем IP,
+    # а локальную доставку через lo проверяем в nft, без SO_BINDTODEVICE.
+    out=dict(type='direct',tag='panel',routing_mark=int(mark(PANEL)),
+             inet4_bind_address=address if xray else stub(PANEL))
+    if not xray:out['bind_interface']=b(PANEL)
+    candidate=dict(model,route=dict(model['route'],rules=rules),outbounds=[*model['outbounds'],out])
+    if len(json.dumps(candidate,separators=(',',':')))>4_000_000:
+        print('MyProxy: для доступа к панели через VPN не хватает места в правилах',flush=True)
+        return False
+    model.update(candidate)
+    return True
+
+
 def domain_classifier(permitted):
     if not permitted:return classifier({})
     addresses=', '.join(str(ip.IPv4Address(addr)) for addr in sorted(permitted))
@@ -1546,9 +1650,12 @@ def domain_start(exe,ns,raw):
     stop_domains()
     raise DomainError('Не запустился sing-box. Проверьте доступ к TUN и утилиту setpriv на сервере.')
 
-def apply_domains(st,pid,ns,peers):
+def apply_domains(st,pid,ns,peers,panel=None):
     global _domain_key
     raw,permitted,direct=domain_config(st,peers)
+    if panel:
+        model=json.loads(raw)
+        if panel_routes(model,panel):raw=json.dumps(model,sort_keys=True,separators=(',',':'))
     data=domain_classifier(permitted)
     nft(data,ns,check=True)
     key=(pid,R.hashof(raw.encode()),tuple(sorted((addr,peers[addr][1]) for addr in permitted)))
@@ -1737,6 +1844,11 @@ def xray_guard(bindings):
     nets=', '.join(map(str,NON_PUBLIC_V4))
     for dev,addr,flag in bindings.values():
         check='  meta mark '+str(flag)+' '
+        if flag==int(mark(PANEL)):
+            address=public_v4(addr)
+            head.append(check+f'oifname "lo" ip saddr {address} ip daddr {address} fib daddr type local tcp dport 443 counter return')
+            head.append(check+'counter drop')
+            continue
         if flag==int(mark(DIRECT)):head.append(check+'meta l4proto { tcp, udp } th dport 53 counter drop')
         head.extend([check+'meta nfproto != ipv4 drop',check+'ip daddr { '+nets+' } drop',
                      check+'fib daddr type local drop',check+'ip saddr != '+addr+' drop',
@@ -1755,7 +1867,7 @@ def xray_access(st,rows,peers):
         if classify(name,st) in st['active']:result[ref]=(name,owner)
     return result
 
-def xray_config(st,rows,clients=None):
+def xray_config(st,rows,clients=None,panel=None):
     if not rows:return None,{}
     allowed=xray_access(st,rows,read_peers() if clients is None else clients)
     if not allowed:return None,{}
@@ -1812,6 +1924,8 @@ def xray_config(st,rows,clients=None):
         if not enabled and r['action']=='sniff':continue
         rules.append(r)
     model['route']['rules']=rules
+    if panel_routes(model,panel,xray=True):
+        bindings[PANEL]=('lo',panel,int(mark(PANEL)))
     return json.dumps(model,sort_keys=True,separators=(',',':')),bindings
 
 def xray_ready(st):
@@ -1853,7 +1967,7 @@ def sync_xray(st,peers=None):
     import transfer
     try:
         links=transfer.open_xray(st)
-        raw,bindings=xray_config(st,links,peers)
+        raw,bindings=xray_config(st,links,peers,panel_address())
         if raw is None:
             stop_xray()
             _xray_idle=bool(st.get('xray'))
@@ -2049,8 +2163,9 @@ def apply(st,force=False):
     if '0' not in st['nodes']: nft(host_block(paths,port))
     guard_legacy(st,paths,port)
     peers=read_peers()
+    panel=panel_link(pid,ns,panel_address()) if peers else None
     if not domain_enabled(st):
-        data=classifier(assignments(st,peers))
+        data=classifier(assignments(st,peers),panel)
         nft(data,ns,check=True)
     required=set(st['active'].values())|monitored(st)|dns_nodes(st)
     for n in checked_exits(st)-{0}:
@@ -2062,7 +2177,7 @@ def apply(st,force=False):
             # Сбой проверки неназначенного сервера не отключает рабочие маршруты.
             health.record(n,st['nodes'][str(n)],None)
     if domain_enabled(st):
-        apply_domains(st,pid,ns,peers)
+        apply_domains(st,pid,ns,peers,panel)
     else:
         if _domain_proc is not None or domain_wan().exists():
             nft(classifier({}),ns)

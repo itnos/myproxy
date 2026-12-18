@@ -176,11 +176,61 @@ def independent(d,strict,st,peers,one,two):
     print('PASS independent choices, 45 legacy combinations and paused rules')
     return new
 
+def panel_access(st,peers,one,two):
+    address='9.9.9.1'
+    with tempfile.TemporaryDirectory() as td,patch.object(N,'ROOT',Path(td)),patch.object(N,'PANEL_SITE',Path(td)/'nginx.conf'):
+        gateway=N.ROOT/'gateway'
+        text='# myproxy-ip '+address+'\nserver {\n    listen 443 ssl default_server;\n}\n'
+        N.PANEL_SITE.write_text(text)
+        with patch.object(N,'cmd',return_value='[{"type":"local"}]') as lookup:
+            for invalid in ('127.0.0.1','10.0.0.1','9.9.9.1/32','8.8.8.8','panel.example',''):
+                gateway.write_text(invalid)
+                assert N.panel_address() is None
+            gateway.write_text(address)
+            N.PANEL_SITE.write_text(text.replace('443','444'))
+            assert N.panel_address() is None and not lookup.called
+            N.PANEL_SITE.write_text(text)
+            assert N.panel_address()==address
+            lookup.return_value='[{"type":"unicast"}]'
+            assert N.panel_address() is None
+            lookup.side_effect=RuntimeError('route')
+            assert N.panel_address() is None
+    choices=N.assignments(dict(st,paused=[one]),peers)
+    raw=N.classifier(choices,address)
+    assert '10.8.1.1' not in raw and '10.8.1.3' not in raw
+    assert '10.8.1.2' in raw and 'tcp dport 443' in raw
+    assert N.classifier({},address)==N.classifier({})
+    d=dict(enabled=True,default='client',unknown='block',ech=True,dns=dict(servers=[],delay=60),
+           lists=[dict(id='site',name='Example',domains=['example.org'],subdomains=True)],
+           rules=[dict(list='site',client=one,target='block'),dict(list='site',client='',target='direct')])
+    model=json.loads(N.domain_config(dict(st,domainRouting=d),peers)[0])
+    old=model['route']['rules']
+    assert not N.panel_routes(model,None)
+    assert N.panel_routes(model,address)
+    rules=model['route']['rules']
+    assert [r for r in rules if r.get('outbound')!='panel']==old
+    for i,r in enumerate(rules):
+        if r.get('outbound')!='panel':continue
+        assert r['mode']=='and' and r['override_address']==address and r['override_port']==443
+        exact,match=r['rules']
+        assert exact==dict(network='tcp',port=443,ip_cidr=[address+'/32'])
+        assert match=={k:v for k,v in rules[i+1].items() if k not in ('action','outbound')}
+        assert rules[i+1]['action']=='route' and 'port' not in match
+    assert next(i for i,r in enumerate(rules) if r.get('domain_suffix') and r['action']=='reject')<next(
+        i for i,r in enumerate(rules) if r.get('outbound')=='panel')
+    for disabled in (dict(st,paused=[one,two]),dict(st,nodes={'1':dict(disabled=True),'2':{}})):
+        assert all(v is None for v in N.assignments(disabled,peers).values())
+        base=json.loads(N.domain_config(dict(disabled,domainRouting=d),peers)[0])
+        assert not N.panel_routes(base,address)
+    print('PASS локальный адрес панели, приоритет запретов, пауза, выключенные выходы, DNS и другие маршруты')
+
+
 def main():
     one,two,blocked='a'*24,'b'*24,'c'*24
     peers={'10.8.1.1':('CZ-Alex',one),'10.8.1.2':('CZ-Test',two),'10.8.1.3':('ZZ-New',blocked)}
     st=dict(nodes={'1':{},'2':{}},active=dict(CZ=1,IL=2),rules=dict(CZ='CZ',IL='IL'),default='CZ',rev=9)
     assert not N.domain_enabled(st)
+    panel_access(st,peers,one,two)
     rule_recipients(st,peers,one,two)
     d=dict(enabled=False,default='client',unknown='block',lists=[
         dict(id='a',name='Microsoft',domains='Microsoft.COM. OFFICE.com,*.microsoft.com;live.com\nпример.рф',subdomains=True),

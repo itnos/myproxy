@@ -4,8 +4,13 @@ from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import network as N
 from network import cmd
-assert os.readlink('/proc/self/ns/net')!=os.readlink('/proc/1/ns/net')
-assert len(json.loads(cmd('ip','-j','link')))==1
+if not __debug__ or os.readlink('/proc/self/ns/net')==os.readlink('/proc/1/ns/net'):
+    raise SystemExit('Только в отдельном сетевом пространстве имён.')
+# В чистом пространстве имён ядро может создать выключенные туннели.
+assert not cmd('ip','route') and not cmd('ip','-6','route')
+assert all(v['ifname']=='lo' or (v['operstate']=='DOWN' and 'UP' not in v['flags']
+           and v['ifname'] in {'tunl0','gre0','gretap0','erspan0','ip_vti0','ip6_vti0','sit0','ip6tnl0','ip6gre0'})
+           for v in json.loads(cmd('ip','-j','link')))
 cmd('ip','link','set','lo','up')
 def child():
     proc=subprocess.Popen(['unshare','-n','sleep','75'])
