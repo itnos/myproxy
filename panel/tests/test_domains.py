@@ -226,12 +226,106 @@ def panel_access(st,peers,one,two):
     print('PASS локальный адрес панели, приоритет запретов, пауза, выключенные выходы, DNS и другие маршруты')
 
 
+def route_checks(st,peers,one,two):
+    """Тестируем потерю связи, доступ, смену правил и отсутствие записи в конфигурацию."""
+    from contextlib import ExitStack
+    from unittest.mock import Mock
+    q=dict(op='route_probe',rev=st['rev'],ref=one,host='www.example.org',scheme='https',via='amnezia')
+    group=dict(id='example',name='Demo',subdomains=True,domains=['example.org'])
+    d=dict(enabled=True,confirmed='direct',unknown='direct',default='block',dns=dict(servers=[],delay=60),
+           lists=[group],rules=[dict(list='example',client='',target='node:1'),dict(list='example',client=one,target='node:2')])
+    state=dict(st,domainRouting=d)
+    for ref,expected in [(one,'node:2'),(two,'node:1')]:
+        assert C.probe_expected(state,ref,1,q['host'],'8.8.8.8','https')['target']==expected
+    for proto,want in [('http','direct'),('https','node:1')]:
+        assert C.probe_expected(state,one,1,'8.8.8.8','8.8.8.8',proto)['target']==want
+    offline=dict(state,nodes={'1':{},'2':dict(disabled=True)})
+    assert C.probe_expected(offline,one,1,q['host'],'8.8.8.8','https')['unavailable']=='node:2'
+    # Включается на стенде. Копия sing-box соединяется только с локальными приёмниками.
+    binary=os.environ.get('MYPROXY_TEST_SING_BOX')
+    if binary:
+        rules=json.loads(N.domain_config(state,peers)[0])['route']['rules']
+        for source,host,expected in [('10.8.1.1',q['host'],2),('10.8.1.2',q['host'],1),
+                                     ('10.8.1.1','other.org',None),('10.8.1.1','8.8.8.8',N.DIRECT)]:
+            first=('HEAD / HTTP/1.1\r\nHost: '+host+'\r\nConnection: close\r\n\r\n').encode()
+            tag=N.probe_selection(Path(binary).resolve(),rules,source+'/32','8.8.8.8',80,first)
+            assert N.probe_target(tag,'8.8.8.8',80,first)==expected
+    web=W.app.test_client()
+    def check(body,origin=W.ORIGIN):
+        return web.post('/api/manage',json=body,base_url=W.ORIGIN,headers={'X-MP':'1','Origin':origin}).status_code
+    assert check(q)==401
+    with patch.object(W,'authorized',return_value=True),patch.object(W,'send_control',return_value={}) as api:
+        assert check(q,'https://other.example')==403
+        assert check(dict(q,config=d))==403 and not api.called
+        assert check(q)==200 and api.call_args.args[0]==q
+    with ExitStack() as stack:
+        def mock(obj,name,value):
+            return stack.enter_context(patch.object(obj,name,return_value=value))
+        mock(C.U,'running',False)
+        mock(C.T,'journal',Mock(exists=lambda:False))
+        current=mock(N,'settings',state)
+        mock(N,'read_peers',peers)
+        mock(N,'domain_binary','/test/sing-box')
+        mock(N,'xray_binding',('test','10.1.2.3',1))
+        mock(C.E,'_local_ips',{N.ip.IPv4Address('9.9.9.9')})
+        mock(N,'namespace',(123,[],[],53))
+        mock(N,'panel_address',None)
+        mock(N,'domain_ready',True)
+        mock(C,'cmd','ok')
+        raw,permitted,_=N.domain_config(state,peers)
+        key=(123,N.R.hashof(raw.encode()),tuple(sorted((a,peers[a][1]) for a in permitted)))
+        stack.enter_context(patch.object(N,'_domain_proc',object()))
+        stack.enter_context(patch.object(N,'_domain_key',key))
+        call=mock(N,'probe_run',None)
+        save=mock(N,'save',None)
+        apply=mock(N,'apply',None)
+        for changes in [dict(rev=0),dict(scheme='ftp'),dict(via='custom'),dict(config=d),
+                        dict(ref='f'*24),dict(host='127.0.0.1'),dict(host='169.254.169.254'),
+                        dict(host='9.9.9.9'),dict(host='example.org/path'),dict(host='1.1.1.1',destination='8.8.8.8')]:
+            reject(C.run,dict(q,**changes))
+        current.return_value=dict(state,paused=[one])
+        reject(C.run,q)
+        current.return_value=state
+        with patch.object(N,'_domain_key',None):reject(C.run,q)
+        assert not call.called
+        dns=dict(addresses=['8.8.8.8'])
+        call.side_effect=[dns]
+        reject(C.run,dict(q,destination='1.1.1.1'))
+        call.side_effect=[dict(addresses=['8.8.8.8','10.1.2.3'])]
+        reject(C.run,q)
+        for payload,want in [
+            (dict(outcome='response',actual='node:2',status=429),'match'),
+            (dict(outcome='response',actual='node:2',status=None),'unconfirmed'),
+            (dict(outcome='unconfirmed',issue='timeout'),'unconfirmed'),
+            (dict(outcome='blocked',actual='block'),'different'),
+            (dict(outcome='different',actual='node:1'),'different')]:
+            call.side_effect=[dns,payload]
+            result=C.run(q)
+            assert result['outcome']==want and result['saved']['target']=='node:2'
+            assert 'config' not in result and call.call_args.kwargs['identity']=='10.8.1.1/32'
+        call.side_effect=[{}]
+        assert C.run(q)['issue']=='dns'
+        call.side_effect=[dns,dict(outcome='blocked',actual='block')]
+        assert C.run(dict(q,host='other.org'))['outcome']=='blocked'
+        current.return_value=offline
+        raw=N.domain_config(offline,peers)[0]
+        with patch.object(N,'_domain_key',(123,N.R.hashof(raw.encode()),key[2])):
+            call.side_effect=[dns,dict(outcome='blocked',actual='block')]
+            answer=C.run(q)
+            assert answer['outcome']=='unconfirmed' and answer['issue']=='unavailable'
+        current.side_effect=[state,state,dict(state,rev=state['rev']+1)]
+        call.side_effect=[dns,dict(outcome='response',actual='node:2',status=200)]
+        reject(C.run,q)
+        assert not save.called and not apply.called
+    print('PASS сверка маршрута, права, DNS, блокировка, смена ревизии и отсутствие ложного подтверждения')
+
 def main():
     one,two,blocked='a'*24,'b'*24,'c'*24
     peers={'10.8.1.1':('CZ-Alex',one),'10.8.1.2':('CZ-Test',two),'10.8.1.3':('ZZ-New',blocked)}
     st=dict(nodes={'1':{},'2':{}},routingVersion=2,rules=dict(CZ='1',IL='2'),default='1',rev=9)
     for n in (1,2):N.health.record(n,st['nodes'][str(n)],True)
     assert not N.domain_enabled(st)
+    route_checks(st,peers,one,two)
     panel_access(st,peers,one,two)
     rule_recipients(st,peers,one,two)
     d=dict(enabled=False,default='client',unknown='block',lists=[

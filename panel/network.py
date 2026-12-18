@@ -3,7 +3,8 @@ import ipaddress as ip, json, os, re, sys, time, hashlib, subprocess
 from pathlib import Path
 import collections,threading
 _http_worker=__name__=='__main__' and sys.argv[1:]==['http-ip']
-if not _http_worker:
+_probe_worker=__name__=='__main__' and sys.argv[1:]==['route-probe']
+if not (_http_worker or _probe_worker):
     import relay as R
     from relay import cmd, need, put
 ROOT=Path('/etc/myproxy-panel')
@@ -21,7 +22,7 @@ def use_ingress(data):
     d=checked(data)
     CT=d['name'];AWGIF=d['interface'];CONFNAME=d['config']
     FOLDER=d['folder'];INSIDE=d['inside'];OUTSIDE=d['outside']
-if not _http_worker and Path(__file__).resolve().parent==BASE and (ROOT/'ingress.json').is_file():
+if not (_http_worker or _probe_worker) and Path(__file__).resolve().parent==BASE and (ROOT/'ingress.json').is_file():
     use_ingress(json.loads((ROOT/'ingress.json').read_text()))
 def server_routes(st):
     """Старые назначения читаем по сохранённому номеру, никогда по подписи узла."""
@@ -2260,8 +2261,221 @@ def status(n):
     if not raw: return None
     last=int(raw.split()[1])
     return int(time.time())-last if last else None
+
+# Одноразовая проверка. Рабочие процессы не получают новых слушателей.
+def probe_socket(binding,addr,port,kind):
+    import socket
+    dev,source,flag=binding
+    sock=socket.socket(socket.AF_INET,kind)
+    try:
+        sock.settimeout(3)
+        sock.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,dev.encode()+b'\0')
+        sock.setsockopt(socket.SOL_SOCKET,socket.SO_MARK,flag)
+        sock.bind((source,0))
+        sock.connect((addr,port))
+        actual=sock.getsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,32).rstrip(b'\0').decode()
+        domain_check(actual==dev and sock.getsockname()[0]==source and
+                     sock.getsockopt(socket.SOL_SOCKET,socket.SO_MARK)==flag)
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+def probe_dns(host,binding):
+    # Тот же сервер DNS, что у Xray. Без системного резолвера и прямого резерва.
+    import socket,struct
+    token=os.urandom(2)
+    name=b''.join(bytes([len(v)])+v.encode('ascii') for v in host.split('.'))+b'\0'
+    question=name+b'\0\1\0\1'
+    packet=token+struct.pack('!5H',0x0100,1,0,0,0)+question
+    with probe_socket(binding,'1.1.1.1',53,socket.SOCK_DGRAM) as sock:
+        sock.send(packet)
+        data=sock.recv(4096)
+    flags,qd,count=struct.unpack_from('!3H',data,2)
+    domain_check(data[:2]==token and (flags&0xfa0f)==0x8000 and qd==1 and
+                 data[12:len(packet)].lower()==question and 0<count<=128)
+    offset=len(packet)
+    addresses=[]
+    for i in range(count):
+        # Пропускаем имя записи, не разыменовывая указатели DNS.
+        while True:
+            n=data[offset]
+            offset+=1
+            if n>=192:
+                offset+=1
+                break
+            if not n:break
+            domain_check(n<=63)
+            offset+=n
+        kind,cls,ttl,size=struct.unpack_from('!HHIH',data,offset)
+        offset+=10
+        domain_check(offset+size<=len(data))
+        if kind==1 and cls==1:
+            domain_check(size==4)
+            addresses.append(public_v4(str(ip.IPv4Address(data[offset:offset+size]))))
+        offset+=size
+    domain_check(bool(addresses))
+    return addresses
+
+def probe_selection(exe,rules,identity,address,port,first):
+    """Один запрос к копии загруженных правил. Все выходы ведут на локальные приёмники."""
+    import contextlib,select,socket,tempfile
+    def scope(rule):
+        new=dict(rule)
+        if 'rules' in rule:new['rules']=[scope(v) for v in rule['rules']]
+        for field in ('source_ip_cidr','auth_user'):
+            if field not in rule:continue
+            allowed=identity in new.pop(field)
+            new['source_ip_cidr']=['127.0.0.1/32' if allowed else '127.0.0.2/32']
+        return new
+    loop='127.0.0.1'
+    with contextlib.ExitStack() as stack:
+        def listener():
+            s=stack.enter_context(socket.socket())
+            s.bind((loop,0))
+            s.listen(1)
+            return s
+        outputs={}
+        def mark(rule,tag):
+            if tag not in outputs:outputs[tag]=listener()
+            rule.update(action='route',outbound='local',override_address=loop,override_port=outputs[tag].getsockname()[1])
+        rewritten=[]
+        for item in rules:
+            rule=scope(item)
+            action=rule.get('action')
+            if action=='resolve':continue  # IPv4 уже получен через DNS клиента.
+            if action=='reject':
+                rule.pop('method',None)
+                mark(rule,'block')
+            elif action=='route':mark(rule,rule['outbound'])
+            else:domain_check(action=='sniff')
+            rewritten.append(rule)
+        domain_check(rules[-1].get('action')=='reject')
+        with listener() as tmp:entry=tmp.getsockname()
+        model=dict(log=dict(disabled=True),inbounds=[dict(type='direct',tag='probe',listen=loop,
+                   listen_port=entry[1],network='tcp',override_address=address,override_port=port)],
+                   outbounds=[dict(type='direct',tag='local',bind_interface='lo' if sys.platform=='linux' else 'lo0')],
+                   route=dict(rules=rewritten))
+        with tempfile.TemporaryFile() as fp:
+            fp.write(json.dumps(model,separators=(',',':')).encode());fp.seek(0)
+            argv=[str(exe),'run','-c','stdin']
+            if sys.platform=='linux':argv=['setpriv','--pdeathsig=KILL',*argv]
+            p=subprocess.Popen(argv,stdin=fp,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,cwd='/')
+        try:
+            deadline=time.monotonic()+4
+            while p.poll() is None and time.monotonic()<deadline:
+                try:client=socket.create_connection(entry,.25)
+                except OSError:time.sleep(.04);continue
+                with client:
+                    client.sendall(first)
+                    ready=select.select(list(outputs.values()),[],[],max(0,deadline-time.monotonic()))[0]
+                    if len(ready)!=1:break
+                    with ready[0].accept()[0] as result:
+                        result.settimeout(.8)
+                        if result.recv(len(first),socket.MSG_WAITALL)!=first or p.poll() is not None:break
+                    return next(tag for tag,sock in outputs.items() if sock is ready[0])
+        finally:
+            if p.poll() is None:p.kill()
+            p.wait(timeout=2)
+    raise DomainError('Не удалось подтвердить выбор выхода.')
+
+def probe_target(tag,address,port,first):
+    # Те же проверки необозначенного IP и ECH, что в обработчике соединений.
+    import asyncio
+    if tag=='block':return None
+    if re.fullmatch('exit[0-9]+',tag):return int(tag[4:])
+    domain_check(re.fullmatch(r'(http-ip|ech|ech-unknown)-(None|[0-9]+)-(None|[0-9]+)',tag))
+    mode,yes,no=tag.rsplit('-',2)
+    if mode=='http-ip':
+        allowed=verified_http(first,address,port) is not None
+    else:
+        async def inspect():
+            reader=asyncio.StreamReader()
+            reader.feed_data(first)
+            reader.feed_eof()
+            clear,head=await inspect_stream(reader)
+            return clear and not (mode=='ech-unknown' and head[:1]==b'\x16')
+        allowed=asyncio.run(inspect())
+    choice=yes if allowed else no
+    return None if choice=='None' else int(choice)
+
+def probe_exchange(q):
+    """Проверяем тот же ClientHello, который затем передадим сайту."""
+    import socket,ssl
+    host=q['host']
+    address=public_v4(q['address'])
+    port=q['port']
+    request=('HEAD / HTTP/1.1\r\nHost: '+host+'\r\nUser-Agent: MyProxy-Route/1\r\nConnection: close\r\n\r\n').encode('ascii')
+    first=request
+    if port==443:
+        incoming,outgoing=ssl.MemoryBIO(),ssl.MemoryBIO()
+        tls=ssl.create_default_context().wrap_bio(incoming,outgoing,server_hostname=host)
+        try:tls.do_handshake()
+        except ssl.SSLWantReadError:pass
+        first=outgoing.read()
+    tag=probe_selection(q['exe'],q['rules'],q['identity'],address,port,first)
+    selected=probe_target(tag,address,port,first)
+    if selected is None:return dict(outcome='blocked',actual='block')
+    domain_check(0<=selected<=DIRECT)
+    actual='direct' if selected==DIRECT else 'node:'+str(selected)
+    # При расхождении не отправляем даже заголовки через неразрешённый выход.
+    if actual!=q['expected']:return dict(outcome='different',actual=actual)
+    binding=q['bindings'].get(str(selected))
+    if not binding:return dict(outcome='unconfirmed',selected=actual,issue='binding')
+    try:
+        with probe_socket(binding,address,port,socket.SOCK_STREAM) as sock:
+            sock.sendall(first)
+            if port==443:
+                def transfer(operation):
+                    while True:
+                        try:
+                            result=operation()
+                            if outgoing.pending:sock.sendall(outgoing.read())
+                            return result
+                        except ssl.SSLWantReadError:
+                            if outgoing.pending:sock.sendall(outgoing.read())
+                            chunk=sock.recv(16384)
+                            if not chunk:raise EOFError()
+                            incoming.write(chunk)
+                transfer(tls.do_handshake)
+                transfer(lambda:tls.write(request))
+            line=b''
+            while b'\n' not in line and len(line)<1024:
+                chunk=transfer(lambda:tls.read(1024)) if port==443 else sock.recv(1024)
+                if not chunk:break
+                line+=chunk
+            response=re.match(rb'HTTP/1\.[01] ([2-5][0-9]{2})(?: [^\r\n]*)?\r?\n',line)
+            if response:return dict(outcome='response',actual=actual,status=int(response[1]))
+            issue='http'
+    except ssl.SSLError:issue='tls'
+    except TimeoutError:issue='timeout'
+    except (OSError,EOFError):issue='connection'
+    return dict(outcome='unconfirmed',selected=actual,issue=issue)
+
+def probe_worker():
+    if os.getuid()==0:raise RuntimeError('Unexpected user')
+    q=json.load(sys.stdin)
+    try:
+        if q['stage']=='dns':return dict(addresses=probe_dns(q['host'],q['binding']))
+        return probe_exchange(q)
+    except Exception:
+        return dict(outcome='unconfirmed',issue='dns' if q['stage']=='dns' else 'engine')
+
+def probe_run(ns,stage,**request):
+    # Отдельный непривилегированный процесс с жёстким пределом времени.
+    try:
+        payload=json.dumps(dict(stage=stage,**request),separators=(',',':'))
+        raw=cmd(*ns,'setpriv','--reuid=nobody','--regid=nogroup','--clear-groups',
+            '--bounding-set=-all,+net_raw','--inh-caps=+net_raw','--ambient-caps=+net_raw',
+            '--no-new-privs',sys.executable,'-I','-B','-S',str(Path(__file__).resolve()),'route-probe',
+            data=payload,masked=True,timeout=5 if stage=='dns' else 13)
+        return json.loads(raw)
+    except (OSError,RuntimeError,ValueError,subprocess.TimeoutExpired):
+        return dict(outcome='unconfirmed',issue='dns' if stage=='dns' else 'engine')
+
 if __name__=='__main__':
-    if _http_worker:http_worker()
+    if _probe_worker:print(json.dumps(probe_worker()))
+    elif _http_worker:http_worker()
     elif sys.argv[1]=='fresh':
         p=ROOT/'fresh.nft'
         if p.exists(): nft(p.read_text())

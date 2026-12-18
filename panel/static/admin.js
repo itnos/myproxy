@@ -82,13 +82,19 @@
   const logout=async()=>{
     try{await fetch('/api/logout',{method:'POST',mode:'same-origin',referrerPolicy:'strict-origin',redirect:'error',headers:{'Content-Type':'application/json','X-MP':'1'},body:'{}'})}finally{location.replace('/')}
   }
+  class MissingReply extends Error {}
   async function api(data,path='/api/manage',signal){
     const r=await fetch(path,{signal,method:'POST',mode:'same-origin',referrerPolicy:'strict-origin',redirect:'error',headers:{'Content-Type':'application/json','X-MP':'1'},body:JSON.stringify({...data,rev:db?.rev})})
+      .catch(e=>{
+        if(signal?.aborted)throw e
+        throw new MissingReply('Связь с панелью прервалась.')
+      })
     if(r.status===401){location.replace('/#login');throw Error('Войдите снова.')}
     if(r.status===429)throw Error('Слишком много запросов. Повторите чуть позже.')
-    if(!r.headers.get('Content-Type')?.includes('application/json'))throw Error('Служба недоступна. Проверьте состояние ещё раз.')
-    const result=await r.json()
-    if(!r.ok)throw Error(result.error||'Операция не завершена.')
+    const ResponseError=r.ok||r.status>=500?MissingReply:Error
+    if(!r.headers.get('Content-Type')?.includes('application/json'))throw new ResponseError('Служба недоступна. Проверьте состояние ещё раз.')
+    const result=await r.json().catch(()=>{throw new ResponseError('Ответ панели получен не полностью.')})
+    if(!r.ok)throw new ResponseError(result?.error||'Операция не завершена.')
     if(!signal)signedIn=Date.now()
     return result
   }
@@ -1741,6 +1747,46 @@
       return ()=>mode()==='fixed'?order.value():mode()
     }
     const appliedMessage=()=>d.enabled?'Сохранено. Правила применены.':'Сохранено. Маршрутизация выключена.'
+    // Сервер сортирует ключи JSON. Порядок самих правил и резервных серверов важен.
+    function samePolicy(a,b){
+      if(a===b)return true
+      if(!a||!b||typeof a!=='object'||typeof b!=='object'||Array.isArray(a)!==Array.isArray(b))return false
+      const keys=Object.keys(a)
+      return keys.length===Object.keys(b).length&&keys.every(k=>samePolicy(a[k],b[k]))
+    }
+    async function savePolicy(config,allowDirect){
+      const rev=db.rev
+      try{
+        const result=await api({op:'domains',config,allowDirect},'/api/transfer')
+        if(result?.saved)return result
+      }catch(e){
+        if(!(e instanceof MissingReply))throw e
+      }
+      // Запись могла завершиться до обрыва. Повторяем только чтение.
+      say('wait','Ответ на сохранение не получен. Сверяю настройки с сервером…')
+      let recorded=false
+      for(const delay of [300,900,2000]){
+        await new Promise(resolve=>setTimeout(resolve,delay))
+        const request=new AbortController()
+        const timer=setTimeout(()=>request.abort(),4000)
+        let current
+        try{current=await api({op:'state'},'/api/manage',request.signal)}
+        catch(e){
+          if(request.signal.aborted||e instanceof MissingReply)continue
+          throw e
+        }finally{clearTimeout(timer)}
+        if(!current||current.rev===rev)continue
+        if(current.rev!==rev+1||!samePolicy(current.domainRouting,config))
+          throw Error('На сервере уже другая версия настроек. Черновик остался в форме. Сверьте его с сохранёнными настройками.')
+        recorded=true
+        if(current.sync===true){
+          signedIn=Date.now()
+          return {saved:true,rev:current.rev,config:current.domainRouting,verified:current}
+        }
+      }
+      if(recorded)throw Error('Настройки записаны. Применение маршрутов пока не подтверждено. Проверьте состояние панели.')
+      throw Error('Не удалось подтвердить сохранение. Проверьте настройки в новой вкладке. Повторно запрос не отправлялся.')
+    }
     // Изменения остаются в форме до подтверждения от контроллера.
     async function saveRules(rules,{consent=false,status,remove='',onStart}={}){
       if(loading)return false
@@ -1759,8 +1805,7 @@
           status.textContent=d.enabled?'Применяю…':'Сохраняю…'
         }
         try{
-          const result=await api({op:'domains',config,allowDirect:direct},'/api/transfer')
-          if(!result.saved)throw Error('Сервер не подтвердил сохранение.')
+          const result=await savePolicy(config,direct)
           // Используем именно ту ревизию, в которой сохранили правила.
           const latest=result.config&&Number.isInteger(result.rev)?result:await api({op:'state'})
           db.rev=latest.rev
@@ -1957,9 +2002,10 @@
     }
 
     function checkRule(){
-      back('Расчёт маршрута')
-      detail('Показывает маршрут по настройкам. Доступность сайта не проверяется.')
+      back('Проверка маршрута')
+      detail('«Рассчитать» покажет маршрут и изменения в черновике. «Проверить маршрут» отправит запрос с сервера по сохранённым правилам.')
       const who=select('Клиент',clients)
+      const via=select('Подключение',[['amnezia','Amnezia'],['xray','Xray']])
       const host=input('Домен, IPv4 или ссылка','','text',4096)
       host.placeholder='https://1.1.1.1/cdn-cgi/trace'
       function parseHost(){
@@ -1979,20 +2025,89 @@
       fields.append(hint)
       const answer=txt('','mp-readout')
       answer.hidden=true
-      dest.oninput=who.onchange=()=>{answer.hidden=true}
+      const live=make('section','mp-probe')
+      live.hidden=true
+      live.setAttribute('role','status')
+      const reset=()=>{answer.hidden=live.hidden=true;notice('error','')}
+      dest.oninput=via.onchange=reset
+      who.onchange=()=>{
+        reset()
+        via.value='amnezia'
+        via.parentElement.hidden=!db.xray?.some(x=>x.client===who.value&&!x.paused)
+      }
+      who.onchange()
+      function showProbe(r){
+        const target=r.saved?.target
+        const blocked=r.outcome==='blocked'&&target==='block'&&!r.saved.unavailable&&r.actual==='block'
+        const matched=r.outcome==='match'&&target&&target!=='block'&&r.actual===target&&
+          Number.isInteger(r.status)&&r.status>=200&&r.status<600
+        const different=r.outcome==='different'
+        const ok=matched||blocked
+        live.dataset.status=ok?'ok':different?'different':'unknown'
+        const heading=make('div','mp-probe-title')
+        const badge=make('span','',ok?'✓':different?'!':'?')
+        badge.setAttribute('aria-hidden','true')
+        heading.append(badge,make('strong','',matched?'Маршрут совпадает':blocked?'Правило блокировки совпадает':
+          different?'Маршрут отличается':'Маршрут не подтверждён'))
+        const link=make('span','mp-mono',r.scheme+'://'+r.host+(r.address&&r.address!==r.host?' · '+r.address:''))
+        const columns=make('div','mp-probe-columns')
+        function column(title,value,detail){
+          const box=make('div')
+          box.append(make('small','',title),make('b','',value))
+          if(detail)box.append(make('small','',detail))
+          columns.append(box)
+        }
+        const label=t=>t==='block'?'Блокировка':routeLabel(t)
+        const reference=r.saved?.name?'Список «'+r.saved.name+'»':isIP(r.host)?'Выход для IP':'Нет подходящего правила'
+        column('По сохранённым правилам',target?label(r.saved.unavailable||target):'Нет данных',r.issue==='dns'?'Только по имени, IP неизвестен':target?reference:'')
+        column(different?'Выбор маршрутизатора':'Фактически',ok||different?label(r.actual):'Не подтверждено',
+          blocked?'Запрос остановлен':matched?'Ответ сайта · HTTP '+r.status:r.selected==='block'?'Соединение заблокировано':
+            r.selected?'Выбран выход «'+label(r.selected)+'»':'')
+        live.replaceChildren(heading,link,columns)
+        if(r.saved?.chain&&!r.saved.unavailable)live.append(txt('Приоритет · '+viaServer(r.saved.chain)+waitLabel(r.saved.chain)))
+        if(matched){
+          const id=serverIds(r.actual)[0]
+          const ip=r.actual==='direct'?db.endpoint?.ip:exitIp(db.nodes[id])
+          if(ip)live.append(txt('IP выхода по данным панели · '+ip))
+          if(r.status>=300){
+            const note=r.status===429?'Сайт ограничил частоту запросов.':r.status===403?'Сайт отказал в доступе.':
+              r.status===405?'Сайт не поддерживает запрос HEAD.':r.status<400?'Сайт ответил перенаправлением. Новый адрес не проверялся.':
+              'Сайт ответил с ошибкой. Доступность страницы не подтверждена.'
+            live.append(txt(note,'mp-probe-note'))
+          }
+        }else if(blocked||different){
+          live.append(txt(blocked?'При проверке сработало правило блокировки. Запрос на сайт не отправлялся.':
+            'Из-за расхождения запрос на сайт остановлен.'))
+        }else if(r.issue==='unavailable'){
+          live.append(txt('Нет доступного выхода по этому правилу. Запрос на сайт не отправлялся.'))
+        }else{
+          const issues={
+            dns:'Не удалось получить IPv4 сайта через DNS клиента.',
+            tls:'Не удалось установить защищённое соединение или проверить сертификат сайта.',
+            http:'Сайт не прислал корректный ответ HTTP.',
+            timeout:'Время ожидания ответа истекло.',
+            connection:'Соединение через выбранный выход не установлено.',
+            binding:'Для этого выхода нельзя проверить сетевой интерфейс.',
+            engine:'Маршрутизатор не подтвердил выбор выхода.'
+          }
+          live.append(txt((issues[r.issue]||issues.engine)+' Это не подтверждает блокировку.'))
+        }
+        live.hidden=false
+      }
       host.oninput=()=>{
         const {address:value,scheme}=parseHost()||{}
-        answer.hidden=true
+        reset()
         dest.value=''
         dest.parentElement.hidden=!ipRules||!value||isIP(value)
         hint.textContent=value===undefined?'Введите домен, IPv4 или ссылку HTTP/HTTPS без логина, пароля и нестандартного порта.':
-          !value?'Пустое поле проверяет выход без видимого домена и без совпадения по IP.':
+          !value?'Без адреса доступен только расчёт для соединения без домена. Для проверки введите сайт или IP.':
           scheme?(isIP(value)?'IPv4':'Домен')+' · '+value+' · '+scheme.toUpperCase()+'. Путь страницы не влияет на маршрут.':
-          isIP(value)?'Покажем выходы для HTTP и HTTPS по этому IP.':
-          ipRules?'Без IP проверим только имя. Если адрес есть в списках, он тоже может повлиять на выход.':'Если приложение скроет имя, результат может отличаться.'
+          isIP(value)?'Расчёт покажет HTTP и HTTPS. Проверка по умолчанию использует HTTPS. Для HTTP введите http:// перед IP.':
+          ipRules?'Проверим HTTPS по IPv4 из DNS. Для расчёта можно указать адрес вручную.':'Проверим HTTPS. Для HTTP введите http:// перед доменом.'
       }
       host.oninput()
-      main('Рассчитать',()=>task(async()=>{
+      const calculate=bt('Рассчитать',()=>task(async()=>{
+        reset()
         const parsed=parseHost()
         if(!parsed)throw Error(hint.textContent)
         const {address,scheme}=parsed
@@ -2066,8 +2181,24 @@
         if((result.confirmed||result.saved?.confirmed)&&scheme!=='https')answer.append(txt(
           'Для HTTP без правила из списка MyProxy проверяет совпадение адреса и порта. После перехода на HTTPS маршрут может измениться.'))
         answer.hidden=false
-      }))
-      fields.append(answer)
+      },'Рассчитываю маршрут…'),'mp-switch')
+      const check=bt('Проверить маршрут',()=>task(async()=>{
+        reset()
+        const parsed=parseHost()
+        if(!parsed?.address)throw Error('Укажите домен, IPv4 или ссылку HTTP/HTTPS без пароля и нестандартного порта.')
+        const query={op:'route_probe',ref:who.value,host:parsed.address,scheme:parsed.scheme||'https',via:via.value}
+        if(!dest.parentElement.hidden&&dest.value.trim())query.destination=dest.value.trim()
+        const result=await api(query)
+        if(result.rev!==db.rev)throw Error('Настройки изменились. Обновите страницу.')
+        showProbe(result)
+      },'Проверяю сохранённый маршрут и ответ сайта…'),'mp-mainbtn')
+      const actions=make('div','mp-route-actions')
+      actions.append(calculate,check)
+      const help=make('details','mp-failover-help')
+      help.append(make('summary','','Как проходит проверка?'),
+        txt('MyProxy проверяет маршрут клиента на копии правил, загруженных в sing-box. Если выход совпал с расчётом, сервер запрашивает только заголовки главной страницы сайта. Путь, параметры ссылки и данные входа не передаются.'),
+        txt('Тест использует IPv4 и TCP без ECH. На устройстве другой DNS, ECH или HTTP/3 могут изменить маршрут. IP выхода в панели может отличаться от адреса, который увидит конкретный сайт.'))
+      fields.append(actions,live,answer,help)
     }
     const cases={
       default:{
@@ -2363,11 +2494,12 @@
       if(clients.length)actions.append(bt('Рассчитать маршрут',checkRule,'mp-switch'))
       const save=bt('Сохранить',()=>task(async()=>{
         if(directEnabled()&&!approved)throw Error('Подтвердите прямой выход или выберите другой маршрут.')
-        await api({op:'domains',config:d,allowDirect:directEnabled()&&approved},'/api/transfer')
+        state.hidden=true
+        const result=await savePolicy(d,directEnabled()&&approved)
         const message=appliedMessage()
-        // Reload normalized lists and rev before the next preview or save.
-        async function reloadEditor(){
-          try{db=await api({op:'state'})}
+        // После сверки уже есть актуальная версия, включая нормализованные списки.
+        async function reloadEditor(verified){
+          try{db=verified||await api({op:'state'})}
           catch{
             state.hidden=false
             state.textContent='Настройки сохранены. Не удалось получить свежие данные.'
@@ -2379,7 +2511,7 @@
           }
           domainEditor({saved:message})
         }
-        await reloadEditor()
+        await reloadEditor(result.verified)
       },'Проверяю и сохраняю настройки. При первом включении загрузка с GitHub может занять до трёх минут…'),'mp-mainbtn')
       actions.append(save)
       const state=txt('','mp-route-draft')

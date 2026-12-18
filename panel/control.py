@@ -704,6 +704,132 @@ def refresh_subscriptions():
         finally:busy.release()
 
 
+def probe_plan(st,peers,source,via):
+    """Отдаём для проверки только правила с отпечатком работающего экземпляра."""
+    ref=peers[source][1]
+    panel=N.panel_address()
+    if via=='amnezia':
+        pid,ns,_,_=N.namespace()
+        raw,permitted,_=N.domain_config(st,peers)
+        model=json.loads(raw)
+        if panel and N.panel_routes(model,panel):raw=json.dumps(model,sort_keys=True,separators=(',',':'))
+        key=(pid,R.hashof(raw.encode()),tuple(sorted((a,peers[a][1]) for a in permitted)))
+        process=N._domain_proc
+        def fresh():return process is N._domain_proc and key==N._domain_key and N.domain_ready(ns)
+        identity=source+'/32'
+        bindings={str(n):(N.b(n),N.stub(n),int(N.mark(n))) for n in [*map(int,st['nodes']),N.DIRECT] if n}
+        table=[*ns,'nft','list','table','inet','mp_select']
+    else:
+        ns=[]
+        rows=T.open_xray(st)
+        raw,interfaces=N.xray_config(st,rows,peers,panel)
+        require(raw,'У клиента нет активной подписки Xray.')
+        model=json.loads(raw)
+        owners={u['name']:rows[u['name']]['client'] for u in model['inbounds'][0]['users']}
+        identity=next((k for k,v in owners.items() if v==ref),None)
+        require(identity,'У клиента нет активной подписки Xray.')
+        key=R.hashof((raw+json.dumps(owners,sort_keys=True)).encode())
+        process=N._xray_proc
+        def fresh():return process is N._xray_proc and key==N._xray_key and N.xray_ready(st)
+        bindings={str(n):v for n,v in interfaces.items() if n!=N.PANEL}
+        table=['nft','list','table','inet','mp_xray']
+    require(process is not None and fresh() and cmd(*table,soft=True,timeout=3),
+            'Маршруты ещё не синхронизированы. Повторите проверку через несколько секунд.')
+    # Сверяем также привязку выходов. Для проверок ECH и HTTP она задаётся
+    # обработчиком отдельно и берётся из той же таблицы интерфейсов.
+    for out in model['outbounds']:
+        if out['type']=='direct' and out['tag'].startswith('exit'):
+            num=out['tag'][4:]
+            if num=='0' and via=='amnezia':continue
+            require(bindings.get(num)==(out.get('bind_interface'),out.get('inet4_bind_address'),out.get('routing_mark')),
+                    'Не удалось подтвердить привязку выхода к интерфейсу.')
+    # Процесс проверки не получает ключи или реквизиты подписок.
+    return ns,fresh,dict(rules=model['route']['rules'],identity=identity,bindings=bindings)
+
+def probe_expected(st,ref,primary,host,address,scheme):
+    d=N.separate_routes(st['domainRouting'])
+    literal=N.is_ipv4_item(host)
+    target,name=N.domain_decision(d,ref,host,'' if literal else address)
+    if literal and not name and scheme=='http':target=d['confirmed']
+    n=N.route_node(st,target,primary)
+    if literal and scheme=='https' and d.get('ech',True) and n==N.DIRECT:
+        target='client'
+        n=N.route_node(st,target,primary)
+    choice=dict(target='block' if n is None else 'direct' if n==N.DIRECT else 'node:'+str(n),
+                name=name,chain=target if target.startswith('chain:') else None)
+    if n is None and target!='block':
+        # Запрет из-за отсутствия доступного выхода не подтверждает работу сервера.
+        choice['unavailable']='node:'+str(primary) if target=='client' else target
+    return choice
+
+def route_probe(q):
+    require(set(q)-{'destination'}=={'op','rev','ref','host','scheme','via'} and type(q['rev']) is int
+            and q['via'] in ('amnezia','xray') and q['scheme'] in ('http','https')
+            and isinstance(q['ref'],str) and re.fullmatch('[a-f0-9]{24}',q['ref'])
+            and isinstance(q['host'],str) and 0<len(q['host'])<=253,'Проверьте клиента и адрес сайта.')
+    ref,scheme,via=q['ref'],q['scheme'],q['via']
+    value=q['host'].strip()
+    literal=N.is_ipv4_item(value)
+    host=N.public_v4(value) if literal else N.domain_name(value)
+    destination=q.get('destination','')
+    require(isinstance(destination,str) and (not destination or not literal and len(destination)<=15),
+            'Укажите только один IPv4.')
+    if destination:destination=N.public_v4(destination)
+    try:E._host(host)
+    except ValueError:raise Reject('Проверка доступна только для публичных адресов IPv4 и доменов.') from None
+    require(not host.endswith(('.onion','.home.arpa','.lan','.localdomain')),'Нужен публичный адрес сайта.')
+    with lock:
+        st=N.snapshot(N.settings())
+        require(st['rev']==q['rev'],'Настройки изменились. Обновите страницу.')
+        require(N.domain_enabled(st),'Проверка доступна после включения и сохранения маршрутизации.')
+        peers=N.read_peers()
+        source=next((a for a,item in peers.items() if item[1]==ref),None)
+        require(source,'Клиент не найден. Обновите страницу.')
+        primary=N.assignments(st,peers).get(source)
+        require(primary is not None,'Клиент на паузе или у него нет маршрута. Запрос не отправлялся.')
+        ns,fresh,plan=probe_plan(st,peers,source,via)
+        dns=N.applied_dns(st,primary)
+    def unchanged():
+        require(N.settings()['rev']==st['rev'] and fresh() and not U.running()
+                and not T.journal().exists(),'Во время проверки маршруты изменились. Запустите проверку ещё раз.')
+    result=dict(scheme=scheme,host=host,via=via,rev=st['rev'])
+    # Для домена допускаем только адреса из ответа DNS выбранного клиента.
+    if literal:addresses=[host]
+    else:
+        answer=N.probe_run([],'dns',host=host,binding=N.xray_binding(dns)) if dns is not None else {}
+        addresses=answer.get('addresses')
+        if not addresses:
+            with lock:unchanged()
+            return dict(result,outcome='unconfirmed',issue='dns',saved=probe_expected(st,ref,primary,host,'',scheme))
+    local=E._local_ips()
+    if ns:
+        local.update(ip.ip_address(a['local']) for dev in json.loads(cmd(*ns,'ip','-j','-4','addr',timeout=3))
+                     for a in dev.get('addr_info',[]) if a.get('local'))
+    local.update(ip.ip_address(v['ip']) for v in st['nodes'].values() if v.get('ip') and N.is_ipv4_item(v['ip']))
+    for value in addresses:
+        addr=ip.IPv4Address(N.public_v4(value))
+        require(E._public(addr) and addr not in local,'Проверка адресов самой панели и серверов VPN недоступна.')
+    require(not destination or destination in addresses,'Указанный IPv4 отсутствует в ответе DNS. Очистите поле IP для проверки по адресу из DNS.')
+    address=destination or addresses[0]
+    saved=probe_expected(st,ref,primary,host,address,scheme)
+    result.update(address=address,saved=saved)
+    exe=N.domain_binary()
+    with lock:unchanged()
+    response=N.probe_run(ns,'site',exe=str(exe),host=host,address=address,port=443 if scheme=='https' else 80,
+                         expected=saved['target'],**plan)
+    with lock:unchanged()
+    actual=response.get('actual')
+    outcome=response.get('outcome')
+    status=response.get('status')
+    if outcome=='response' and type(status) is int and 200<=status<=599 and actual==saved['target'] and actual!='block':
+        return dict(result,outcome='match',actual=actual,status=status)
+    if outcome=='blocked' and actual=='block' and saved['target']=='block':
+        if saved.get('unavailable'):
+            return dict(result,outcome='unconfirmed',selected='block',issue='unavailable')
+        return dict(result,outcome='blocked',actual=actual)
+    if outcome in ('different','blocked') and actual and actual!=saved['target']:
+        return dict(result,outcome='different',actual=actual)
+    return dict(result,outcome='unconfirmed',selected=response.get('selected'),issue=response.get('issue','engine'))
 
 def domains(q):
     with lock:
@@ -787,7 +913,7 @@ def run(q):
         require(set(q)=={'op','token'},'Нет доступа.')
         return xray_sub(q.get('token'))
     if op=='server_status':return server_status(N.settings())
-    if op in ('outbound_preview','outbound_add','outbound_refresh','xray_save','xray_remove','xray_link','xray_original','xray_pause','xray_resume','xray_test','xray_rotate','add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','update_check','update_install','addresses','domains','domain_preview','settings_restore','restore'):
+    if op in ('outbound_preview','outbound_add','outbound_refresh','xray_save','xray_remove','xray_link','xray_original','xray_pause','xray_resume','xray_test','xray_rotate','add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','update_check','update_install','addresses','domains','domain_preview','route_probe','settings_restore','restore'):
         if not busy.acquire(False): raise Reject('Уже выполняется другая операция. Повторите чуть позже.')
         try:
             require(not U.running(),'Идёт обновление панели. Дождитесь завершения.')
@@ -797,6 +923,7 @@ def run(q):
             if op.startswith('xray_'):return xray_manage(q)
             if op.startswith('ssh_'):return manage_ssh(q)
             if op in ('settings_restore','restore'):return restore_routes(q)
+            if op=='route_probe':return route_probe(q)
             if op in ('domains','domain_preview'):return domains(q)
             if op=='addresses':return I.save_endpoint(q,sys.modules[__name__])
             if op=='update_check':return U.check()
