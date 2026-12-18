@@ -1,4 +1,4 @@
-import sys, os, tempfile, secrets, time
+import sys, os, tempfile, secrets, time, base64
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import network as N, control as C
@@ -61,7 +61,7 @@ def main():
         assert api('transfer',op='export').status_code==401
         settings=('settings_reset','settings_preview','settings_plan','settings_restore','clients_preview','clients_restore')
         for op in settings+('addresses','client_delete','client_prepare'):assert api('transfer',op=op).status_code==401
-        packet=dict(pub='test',token='test',id='test',used=[])
+        packet=dict(pub=base64.b64encode(bytes(range(32))).decode(),token='T'*32,id='a'*20,used=[])
         assert api('enroll',**packet).status_code==403
         with patch.object(W,'send_control',return_value=dict(ok=True)) as send:
             resp=client.post('/api/enroll',base_url=W.ORIGIN,json=packet,headers={'X-MP-Enroll':'1','X-Real-IP':'192.0.2.5'})

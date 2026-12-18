@@ -45,7 +45,10 @@ def set_password(password):
     return db
 def err(text='Нет доступа.',code=403):
     return jsonify(error=text),code
-def login_id(): return digest(request.host+'|'+request.cookies.get(admin,''))
+def login_id():
+    cookies=request.cookies.getlist(admin)
+    if len(cookies)!=1 or not re.fullmatch('[a-zA-Z0-9_-]{48}',cookies[0]):return None
+    return digest(request.host+'|'+cookies[0])
 def authorized(touch=True):
     now=time.time()
     sid=login_id()
@@ -67,24 +70,63 @@ def issue_session(now,db):
     res=jsonify(ok=True,change_required=limited)
     res.set_cookie(admin,sid,httponly=True,secure=True,samesite='Strict',path='/')
     return res
+def request_object(*,public=False):
+    # Один объект на запрос. Не допускаем разные трактовки одного и того же поля.
+    def unique(pairs):
+        obj=dict(pairs)
+        if len(pairs)!=len(obj):raise ValueError()
+        return obj
+    def invalid(value):raise ValueError()
+    def check_text(value):
+        if '\x00' in value or re.search(r'[\ud800-\udfff]',value):raise ValueError()
+    try:
+        raw=request.get_data(cache=False).decode('utf-8')
+        value=json.loads(raw,object_pairs_hook=unique,parse_constant=invalid,parse_float=invalid)
+        if type(value) is not dict:return None
+        stack=[(value,1)]
+        while stack:
+            item,depth=stack.pop()
+            if depth>(3 if public else 32):return None
+            if type(item) is dict:
+                for key,v in item.items():
+                    check_text(key)
+                    stack.append((v,depth+1))
+            elif type(item) is list:
+                stack.extend((v,depth+1) for v in item)
+            elif isinstance(item,str):check_text(item)
+        return value
+    except (ValueError,OverflowError,RecursionError):
+        return None
+
+def allowed_origin():
+    origin=request.headers.get('Origin')
+    if origin!='https://'+request.host or request.headers.get('X-MP')!='1':return False
+    if request.headers.get('Sec-Fetch-Site','same-origin')!='same-origin':return False
+    if origin==ORIGIN:return True
+    try:return request.host==ingress.site_name()
+    except (OSError,ingress.Stop):return False
+
 @app.before_request
 def check():
     if request.method=='POST':
-        if request.mimetype!='application/json':return err()
-        if request.path=='/api/enroll':
-            if request.headers.get('Origin') or request.cookies or request.headers.get('X-MP-Enroll')!='1':return err()
-        else:
-            origin=request.headers.get('Origin')
-            if origin!='https://'+request.host or request.headers.get('X-MP')!='1':return err()
-            if origin!=ORIGIN:
-                try:
-                    if request.host!=ingress.site_name():return err()
-                except (OSError,ingress.Stop):return err()
-        limit=app.config['MAX_CONTENT_LENGTH'] if request.path=='/api/transfer' else 12288
-        if request.content_length is None or request.content_length>limit: abort(413)
+        if (request.mimetype!='application/json' or request.query_string or
+                request.headers.get('Content-Encoding','identity').lower()!='identity'):return err()
+        if request.endpoint=='enroll':
+            # Установщик обращается по IPv4 и не использует браузерный сеанс.
+            if ('https://'+request.host!=ORIGIN or 'Origin' in request.headers or
+                    'Cookie' in request.headers or 'Sec-Fetch-Site' in request.headers or
+                    request.headers.get('X-MP-Enroll')!='1'):return err()
+        elif not allowed_origin():return err()
+        limit={'transfer':app.config['MAX_CONTENT_LENGTH'],'login':6144,'enroll':2048,
+               'logout':256}.get(request.endpoint,12288)
+        if request.content_length is None or request.content_length>limit:abort(413)
+
 @app.after_request
 def headers(response):
     response.headers['Cache-Control']='private, no-store'
+    response.headers['X-Content-Type-Options']='nosniff'
+    response.headers['Referrer-Policy']='no-referrer'
+    response.headers['Cross-Origin-Resource-Policy']='same-origin'
     return response
 @app.get('/private/<asset>')
 def private_asset(asset):
@@ -98,7 +140,7 @@ def private_asset(asset):
     return send_from_directory(str(STATIC),asset,conditional=False)
 @app.post('/api/login')
 def login():
-    q=request.get_json(silent=True)
+    q=request_object(public=True)
     if not isinstance(q,dict): return err()
     addr=request.headers.get('X-Real-IP','local')
     with guard:
@@ -118,6 +160,7 @@ def login():
         action=q.get('action','login')
         password=q.get('password','')
         if action=='change':
+            if set(q)!={'action','password','confirm'}:return err(code=400)
             pending=sessions.get(login_id())
             if not db['must_change'] or not pending or pending['scope']!='change' or now>=db['until']:
                 return err('Сеанс смены пароля завершён. Войдите снова.',401)
@@ -126,7 +169,8 @@ def login():
             if password!=q.get('confirm'): return err('Пароли не совпадают.',400)
             db=set_password(password)
         elif action=='login':
-            if q.get('username')!='admin' or not isinstance(password,str) or not 10<=len(password)<=192:
+            if (set(q)-{'action','username','password'} or q.get('username')!='admin' or
+                    not isinstance(password,str) or not 10<=len(password)<=192):
                 return failed()
             if db['must_change'] and now>=db['until']: return failed()
             try: ph.verify(db['hash'],password)
@@ -142,11 +186,13 @@ def logout():
     return res
 @app.post('/api/manage')
 def manage():
-    q=request.get_json(silent=True)
+    # Для анонимного обращения не разбираем тело и не вызываем контроллер.
+    active=authorized(touch=False)
+    q=request_object() if active else None
     # A visible dashboard must still time out when the administrator is away.
     poll=isinstance(q,dict) and (q.get('op')=='server_status' or
                                  (q.get('op')=='state' and q.get('background') is True))
-    if not authorized(touch=not poll):
+    if not active or (not poll and not authorized()):
         res=err('Сеанс завершён. Войдите снова.',401)
         # Older admin tabs redirect to / on a 401 during a web restart.
         # This one-shot display hint contains no session or account data.
@@ -173,15 +219,38 @@ def manage():
         allowed={'op','rev','target','token'} if q['op']=='update_install' else {'op','rev'}
         if set(q)!=allowed:return err('Неверный формат обновления.',400)
     return send_control(q)
+_enroll_slot=threading.BoundedSemaphore(1)
+
+def enrollment(q,source):
+    import base64,ipaddress
+    if not isinstance(q,dict) or set(q)!={'id','pub','token','used'}:return None
+    for name,pattern in [('id','[0-9a-f]{20}'),('token','[a-zA-Z0-9_-]{32}'),('pub','[A-Za-z0-9+/]{43}=')]:
+        if not isinstance(q[name],str) or not re.fullmatch(pattern,q[name]):return None
+    used=q['used']
+    if (not isinstance(used,list) or len(used)>220 or
+        not all(type(n) is int and 1<=n<=220 for n in used) or len(set(used))!=len(used)):return None
+    try:
+        source=str(ipaddress.IPv4Address(source))
+        key=base64.b64decode(q['pub'],validate=True)
+    except ValueError:return None
+    if len(key)!=32 or not any(key) or base64.b64encode(key).decode()!=q['pub']:return None
+    return {'op':'enroll','from':source,'id':q['id'],'pub':q['pub'],'token':q['token'],'used':used}
+
 @app.post('/api/enroll')
 def enroll():
-    q=request.get_json(silent=True)
-    if not isinstance(q,dict) or set(q)!={'id','pub','token','used'} or any(not isinstance(q[k],str) for k in ('id','pub','token')):return err()
-    return send_control(dict(q,op='enroll',**{'from':request.headers.get('X-Real-IP','')}))
+    q=enrollment(request_object(public=True),request.headers.get('X-Real-IP',''))
+    if q is None:return err()
+    if not _enroll_slot.acquire(False):return err(code=429)
+    try:
+        result=send_control(q)
+        if isinstance(result,tuple) and result[1]!=200:return err()
+        return result
+    finally:_enroll_slot.release()
+
 @app.post('/api/transfer')
 def transfer():
     if not authorized():return err('Нужен вход в панель.',401)
-    q=request.get_json(silent=True)
+    q=request_object()
     if isinstance(q,dict) and q.get('op') in ('outbound_preview','outbound_add','outbound_refresh'):
         fields={'outbound_preview':{'source'},'outbound_add':{'token','items'},'outbound_refresh':{'id'}}
         if set(q)!={'op','rev'}|fields[q['op']]:return err('Проверьте параметры импорта.',400)
@@ -216,9 +285,17 @@ def transfer():
         return err('Выберите отдельный пароль архива.')
     return send_control(q)
 def send_control(q):
+    # Проверяем границу привилегий ещё раз непосредственно перед отправкой.
+    # Публичным обработчикам доступны только два фиксированных сообщения.
+    if request.endpoint=='enroll':
+        if q.get('op')!='enroll' or set(q)!={'op','from','id','pub','token','used'}:return err()
+    elif request.endpoint=='xray_sub':
+        if q!={'op':'xray_sub','token':request.view_args.get('token')}:return err()
+    elif (request.endpoint not in ('manage','transfer') or not authorized(touch=False)
+          or q.get('op') in ('enroll','xray_sub')):return err(code=401)
     try:
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
-            s.settimeout(6 if q.get('op')=='server_status' else 440)
+            s.settimeout({'server_status':6,'xray_sub':8,'enroll':80}.get(q['op'],440))
             s.connect(SOCKET)
             s.sendall(json.dumps(q,ensure_ascii=False).encode()+b'\n')
             for field in ('password','credential','keyPass','source'):q.pop(field,None)
@@ -234,14 +311,14 @@ _xray_slots=threading.BoundedSemaphore(2)
 def fetch_xray(url):
     import http.client,ipaddress,urllib.request as u,urllib.parse
     from http.cookiejar import CookieJar
+    import exit_profile as profiles
     deadline=time.monotonic()+22
     class PublicHTTPS(u.HTTPSHandler):
         def https_open(self,req):
             target=ingress.xray_url(req.full_url)
             answers=socket.getaddrinfo(target.hostname,443,socket.AF_INET,socket.SOCK_STREAM)
             addresses=[ipaddress.IPv4Address(a[4][0]) for a in answers]
-            if not addresses or any(not a.is_global or a.is_multicast or a.is_reserved or
-                                    str(a)==os.environ['MP_IP'] for a in addresses):
+            if not addresses or any(not profiles._public(a) or str(a)==os.environ['MP_IP'] for a in addresses):
                 raise ValueError()
             # Connect to an already validated numeric address while keeping
             # the original TLS name for SNI and certificate verification.
@@ -250,7 +327,9 @@ def fetch_xray(url):
                 def connect(address,timeout,source_address=None):
                     sock=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
                     try:
-                        sock.settimeout(min(timeout,max(.1,deadline-time.monotonic())))
+                        remaining=deadline-time.monotonic()
+                        if remaining<=0:raise TimeoutError()
+                        sock.settimeout(min(timeout,remaining))
                         sock.connect((str(addresses[0]),443))
                         return sock
                     except Exception:
@@ -259,24 +338,38 @@ def fetch_xray(url):
                 conn._create_connection=connect
                 return conn
             return self.do_open(pinned,req)
-    class Redirect(u.HTTPRedirectHandler):
-        max_redirections=3
-        def redirect_request(self,req,fp,code,msg,headers,newurl):
-            ingress.xray_url(newurl)
-            if time.monotonic()>=deadline:raise TimeoutError()
-            return super().redirect_request(req,fp,code,msg,headers,newurl)
-    opener=u.build_opener(u.ProxyHandler({}),PublicHTTPS(),Redirect(),u.HTTPCookieProcessor(CookieJar()))
-    ingress.xray_url(url)
-    with opener.open(u.Request(url,headers={'User-Agent':'Happ/3.0','Accept-Encoding':'identity'}),timeout=10) as r:
-        if r.status!=200:raise ValueError()
-        raw=bytearray()
-        while True:
-            chunk=r.read1(65536)
-            if not chunk:break
-            raw.extend(chunk)
-            if len(raw)>5_000_000 or time.monotonic()>deadline:raise ValueError()
-        usage=r.headers.get('subscription-userinfo','')
-        return json.loads(raw),usage if re.fullmatch(r'[A-Za-z0-9=; ]{1,256}',usage) else ''
+    class ManualRedirect(u.HTTPErrorProcessor):
+        # Не читаем тело перенаправления. Проверяем новый URL перед следующим запросом.
+        def https_response(self,req,response):return response
+    opener=u.build_opener(u.ProxyHandler({}),PublicHTTPS(),ManualRedirect(),u.HTTPCookieProcessor(CookieJar()))
+    for hop in range(4):
+        ingress.xray_url(url)
+        profiles.subscription_url(url)
+        remaining=deadline-time.monotonic()
+        if remaining<=0:raise TimeoutError()
+        req=u.Request(url,headers={'User-Agent':'Happ/3.0','Accept-Encoding':'identity'})
+        with opener.open(req,timeout=min(10,remaining)) as r:
+            if r.status in (301,302,303,307,308):
+                targets=r.headers.get_all('Location',[])
+                if hop==3 or len(targets)!=1:raise ValueError()
+                dest=targets[0]
+                if not (0<len(dest)<=4096 and dest.isascii() and dest.isprintable()):raise ValueError()
+                url=urllib.parse.urljoin(url,dest)
+                continue
+            if r.status!=200 or r.headers.get('Content-Encoding','identity').lower()!='identity':raise ValueError()
+            if r.length is not None and r.length>5_000_000:raise ValueError()
+            raw=bytearray()
+            while time.monotonic()<deadline:
+                chunk=r.read1(65536)
+                if not chunk:
+                    if not raw or r.length not in (None,0):raise ValueError()
+                    usage=r.headers.get('subscription-userinfo','')
+                    return json.loads(raw),usage if re.fullmatch(r'[A-Za-z0-9=; ]{1,256}',usage) else ''
+                raw.extend(chunk)
+                if len(raw)>5_000_000:raise ValueError()
+            raise TimeoutError()
+    raise ValueError()
+
 
 def xray_profile(src,relay):
     # Rebuild routing, do not inherit provider bypasses, local DNS, remote
@@ -343,14 +436,15 @@ def xray_profiles(source,relay):
 @app.get('/xray/<token>/sub')
 def xray_sub(token):
     import base64
-    if request.query_string or not re.fullmatch('[a-f0-9]{64}',token):return '',404
+    if (request.query_string or request.content_length or 'Transfer-Encoding' in request.headers or
+            not re.fullmatch('[a-f0-9]{64}',token)):return '',404
     def read():
         reply,code=send_control(dict(op='xray_sub',token=token))
         return reply.get_json() if code==200 else None
-    relay=read()
-    if not relay:return '',404
     if not _xray_slots.acquire(False):return '',503
     try:
+        relay=read()
+        if not relay:return '',404
         source,usage=fetch_xray(relay['url'])
         output=xray_profiles(source,relay)
         if relay!=read():return '',404

@@ -758,7 +758,9 @@ def run(q):
     op=q['op']
     if op=='update_status':return dict(version=U.current(),update=U.status())
     require(not T.journal().exists(),'Служба завершает изменение настроек. Обновите данные чуть позже.')
-    if op=='xray_sub':return xray_sub(q.get('token'))
+    if op=='xray_sub':
+        require(set(q)=={'op','token'},'Нет доступа.')
+        return xray_sub(q.get('token'))
     if op=='server_status':return server_status(N.settings())
     if op in ('outbound_preview','outbound_add','outbound_refresh','xray_save','xray_remove','xray_link','xray_original','xray_pause','xray_resume','xray_test','xray_rotate','add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','update_check','update_install','addresses','domains','domain_preview','settings_restore','restore'):
         if not busy.acquire(False): raise Reject('Уже выполняется другая операция. Повторите чуть позже.')
@@ -971,17 +973,68 @@ def monitor():
             if stamp is not None or ticks==0: print('Waiting for Amnezia ingress or route guard',flush=True)
             ticks=1; stamp=None
         N.recheck.wait(5)
+# Сокет используется сайтом и локальной проверкой после обновления.
+# Размер файла копии ограничен и в nginx, и в веб-службе.
+MAX_FRAME=13*1024*1024
+
+def read_request(stream):
+    def unique(pairs):
+        obj=dict(pairs)
+        if len(obj)!=len(pairs):raise ValueError()
+        return obj
+    def invalid(value):raise ValueError()
+    line=stream.readline(MAX_FRAME+1)
+    message='Неверный формат запроса.'
+    require(0<len(line)<=MAX_FRAME and line.endswith(b'\n'),message)
+    try:
+        q=json.loads(line.decode('utf-8'),object_pairs_hook=unique,parse_constant=invalid,parse_float=invalid)
+    except (ValueError,RecursionError,OverflowError):
+        raise Reject(message) from None
+    require(type(q) is dict and isinstance(q.get('op'),str) and
+            re.fullmatch('[a-z][a-z_]{0,39}',q['op']),message)
+    if 'rev' in q:require(type(q['rev']) is int and q['rev']>=0,message)
+    if q['op'] in ('enroll','xray_sub'):require(len(line)<=4096,message)
+    return q
+
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
-        self.connection.settimeout(450)
-        try: res=run(json.loads(self.rfile.readline(13*1024*1024)))
-        except (Reject,P.PairError,U.UpdateError,I.Stop,N.DomainError) as e: res={'error':str(e)}
+        try:
+            self.connection.settimeout(8)
+            try:request=read_request(self.rfile)
+            except (ConnectionError,socket.timeout):return
+            self.connection.settimeout(450)
+            res=run(request)
+        except (Reject,P.PairError,U.UpdateError,I.Stop,N.DomainError) as e:res={'error':str(e)}
         except Exception as e:
             print('Request failed:',type(e).__name__,getattr(e.__traceback__,'tb_lineno',0),flush=True)
             res={'error':'Операция не завершена. Обновите список и проверьте доступность VPS и туннелей.'}
-        self.wfile.write(json.dumps(res,ensure_ascii=False).encode()+b'\n')
+        try:self.wfile.write(json.dumps(res,ensure_ascii=False).encode()+b'\n')
+        except (ConnectionError,socket.timeout):pass
+
 class Server(socketserver.ThreadingUnixStreamServer):
     daemon_threads=True
+    slots=threading.BoundedSemaphore(12)
+    def verify_request(self,request,client_address):
+        # В Linux проверяем реального отправителя, а не только права группы сокета.
+        if not sys.platform.startswith('linux'):return True
+        import struct
+        try:
+            size=struct.calcsize('iII')
+            _,uid,_=struct.unpack('iII',request.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,size))
+            return uid in (0,os.geteuid()) or uid==pwd.getpwnam('myproxy').pw_uid
+        except (OSError,KeyError,struct.error):return False
+    def process_request(self,request,client_address):
+        if not self.slots.acquire(False):
+            self.shutdown_request(request)
+            return
+        try:super().process_request(request,client_address)
+        except Exception:
+            self.slots.release()
+            raise
+    def process_request_thread(self,request,client_address):
+        try:super().process_request_thread(request,client_address)
+        finally:self.slots.release()
+
 if __name__=='__main__':
     os.umask(0o077)
     init()

@@ -77,7 +77,9 @@ def api(root):
     N.check_xray_port=lambda:None
     N.sync_xray=lambda *args:None
     N.apply_domains=lambda *args:None
-    def run(op,**kwargs):return C.run(dict(op=op,rev=N.settings()['rev'],**kwargs))
+    def run(op,**kwargs):
+        if op!='xray_sub':kwargs['rev']=N.settings()['rev']
+        return C.run(dict(op=op,**kwargs))
     source='https://vpn.example.org/u/provider-secret'
     refused(run,'xray_save',url=source,name='CZ-A')
     refused(run,'xray_save',url=source,client='f'*24)

@@ -75,10 +75,10 @@
   const summary=t=>fields.append(txt(t,'mp-readout'))
   const main=(text,f)=>fields.append(bt(text,f,'mp-mainbtn'))
   const logout=async()=>{
-    try{await fetch('/api/logout',{method:'POST',headers:{'Content-Type':'application/json','X-MP':'1'},body:'{}'})}finally{location.replace('/')}
+    try{await fetch('/api/logout',{method:'POST',mode:'same-origin',redirect:'error',headers:{'Content-Type':'application/json','X-MP':'1'},body:'{}'})}finally{location.replace('/')}
   }
   async function api(data,path='/api/manage',signal){
-    const r=await fetch(path,{signal,method:'POST',headers:{'Content-Type':'application/json','X-MP':'1'},body:JSON.stringify({...data,rev:db?.rev})})
+    const r=await fetch(path,{signal,method:'POST',mode:'same-origin',redirect:'error',headers:{'Content-Type':'application/json','X-MP':'1'},body:JSON.stringify({...data,rev:db?.rev})})
     if(r.status===401){location.replace('/#login');throw Error('Войдите снова.')}
     if(r.status===429)throw Error('Слишком много запросов. Повторите чуть позже.')
     if(!r.headers.get('Content-Type')?.includes('application/json'))throw Error('Служба недоступна. Проверьте состояние ещё раз.')

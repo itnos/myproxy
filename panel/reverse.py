@@ -88,10 +88,14 @@ def invite(q,st,c):
 def verify(q,d):
     why='Приглашение недействительно, использовано или не подходит этому IP.'
     key=q.get('token')
-    check(d and d['until']>time.time() and q.get('id')==d['id'] and q.get('from')==d['ip'] and
-          isinstance(key,str) and len(key)==32 and hmac.compare_digest(hashlib.sha256(key.encode()).hexdigest(),d['digest']),why)
-    pk=q.get('pub','')
-    check(isinstance(pk,str) and re.fullmatch('[A-Za-z0-9+/]{43}=',pk) and any(base64.b64decode(pk)),why)
+    check(set(q)=={'op','id','pub','token','used','from'} and q['op']=='enroll' and
+          d and d['until']>time.time() and q['id']==d['id'] and q['from']==d['ip'] and
+          isinstance(key,str) and re.fullmatch('[a-zA-Z0-9_-]{32}',key) and
+          hmac.compare_digest(hashlib.sha256(key.encode()).hexdigest(),d['digest']),why)
+    pk=q['pub']
+    check(isinstance(pk,str) and re.fullmatch('[A-Za-z0-9+/]{43}=',pk),why)
+    decoded=base64.b64decode(pk,validate=True)
+    check(len(decoded)==32 and any(decoded) and base64.b64encode(decoded).decode()==pk,why)
     return pk
 def configure(n,cfg,sk,pub,keys):
     N.configure(n)
@@ -118,7 +122,7 @@ def claim(q,st,c):
     d=pending()
     their_key=verify(q,d)
     used=q.get('used')
-    check(type(used) is list and len(used)<=220 and all(type(i) is int and 1<=i<=220 for i in used),'Неверный список сетей.')
+    check(type(used) is list and len(used)<=220 and all(type(i) is int and 1<=i<=220 for i in used) and len(set(used))==len(used),'Неверный список сетей.')
     n=next((i for i in candidates(st) if i not in used),None)
     check(n is not None,'Не удалось выбрать общую свободную подсеть.')
     addr=c.netparse(d['ip'],st)

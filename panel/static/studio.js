@@ -161,7 +161,7 @@
     const timeout=setTimeout(()=>request.abort(),15000)
     let r,j
     try {
-      r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json','X-MP':'1'},body:JSON.stringify(data),signal:request.signal})
+      r=await fetch('/api/login',{method:'POST',mode:'same-origin',redirect:'error',headers:{'Content-Type':'application/json','X-MP':'1'},body:JSON.stringify(data),signal:request.signal})
       if(r.status>=500) throw Error()
       if(r.status!==429) j=await r.json()
     } catch {
