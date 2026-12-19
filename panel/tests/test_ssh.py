@@ -35,9 +35,9 @@ class Mock(P.ServerInterface):
     def check_channel_request(self,kind,chanid):
         return P.OPEN_SUCCEEDED if kind=='session' else P.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
     def check_channel_exec_request(self,channel,cmd):
-        return cmd.startswith(b'python3 -c ') and password.encode() not in cmd
+        return cmd.startswith(b'python3 -IB -c ') and password.encode() not in cmd
 def accept(sock):
-    for attempt in range(5):
+    for attempt in range(6):
         with sock.accept()[0] as s, P.Transport(s) as t:
             t.add_server_key(key)
             try: t.start_server(server=Mock())
@@ -48,6 +48,19 @@ def accept(sock):
             if not chan: continue
             data=json.load(chan.makefile('rb'))
             assert all(x not in json.dumps(data) for x in (password,phrase,text.splitlines()[1]))
+            if data.get('diagnose'):
+                assert set(data)=={'bootstrap','diagnose','peer6'}
+                assert 'def check_ipv6(' in data['bootstrap'] and 'def repair(' not in data['bootstrap']
+                blocked=data['peer6']=='2606:4700:4700::2'
+                chan.sendall(json.dumps(dict(status='missing_gateway' if blocked else 'ok')).encode())
+                chan.send_exit_status(0);chan.shutdown_write();chan.close()
+                chan=t.accept(5)
+                if blocked:
+                    assert chan is None
+                    continue
+                assert chan is not None
+                data=json.load(chan.makefile('rb'))
+                assert all(x not in json.dumps(data) for x in (password,phrase,text.splitlines()[1]))
             if 'move' in data:
                 assert 'def move(' in data['move'] and 'bin' not in data
                 chan.sendall(b'{"moved":true}\n')
@@ -62,10 +75,11 @@ with socket.socket() as s:
     thr=threading.Thread(target=accept,args=(s,),daemon=True);thr.start()
     req={'host':'127.0.0.1','port':s.getsockname()[1],'op':'fingerprint'}
     fp=S.connect(req)['fingerprint']
-    req.update(op='add',fingerprint='mismatch',user='root',password=password,payload={})
+    req.update(op='add',fingerprint='mismatch',user='root',password=password,payload={'peer6':'2606:4700:4700::1'})
     assert 'error' in S.connect(dict(req)) and not authenticated
     req.update(fingerprint=fp)
     assert S.connect(req)['ok'] and len(authenticated)==1
+    assert S.connect(dict(req,password=password,payload={'peer6':'2606:4700:4700::2'},allowUnverified=True))=={'ipv6':'missing_gateway'}
     req.update(op='check',password=text,keyPass=phrase)
     assert S.connect(dict(req))==dict(kind='key') and authenticated[-1]=='key'
     req.update(op='move',payload={'n':1})

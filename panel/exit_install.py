@@ -1,7 +1,48 @@
 """Remote bootstrap for a verified SSH server. Ignore existing profiles and allocate a fresh slot."""
-import base64,json,os,sys,tempfile,types
+import base64,ipaddress,json,os,subprocess,sys,tempfile,types
 from pathlib import Path
+def check_ipv6(q):
+    # Diagnostic only. This path runs without root and before sending tunnel keys or binaries.
+    def read(*args):
+        return subprocess.run(args,stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=6,
+                              env=dict(os.environ,LC_ALL='C'))
+    def public(value):
+        address=ipaddress.IPv6Address(value)
+        return address.is_global and not address.scope_id and address in ipaddress.ip_network('2000::/3')
+    try:
+        peer=q['peer6']
+        if not public(peer):return 'no_ingress'
+        interfaces=read('ip','-j','-6','addr','show','scope','global')
+        if interfaces.returncode:return 'check_failed'
+        addresses=set()
+        failed=waiting=False
+        for link in json.loads(interfaces.stdout):
+            for addr in link.get('addr_info',[]):
+                if addr.get('family')!='inet6' or not public(addr['local']):continue
+                if addr.get('dadfailed'):failed=True
+                elif addr.get('tentative'):waiting=True
+                elif not addr.get('deprecated'):addresses.add((link['ifname'],addr['local']))
+        if not addresses:return 'duplicate' if failed else 'tentative' if waiting else 'no_address'
+        route=read('ip','-j','-6','route','get',peer)
+        if route.returncode:
+            if 'Network is unreachable' not in route.stderr:return 'no_route'
+            defaults=read('ip','-j','-6','route','show','table','all','default')
+            if defaults.returncode or json.loads(defaults.stdout):return 'no_route'
+            return 'missing_gateway'
+        path=json.loads(route.stdout)[0]
+        src=path.get('prefsrc')
+        if (path.get('dev'),src) not in addresses:return 'invalid_source'
+        # A live SSH connection between these exact IPv6 addresses already proves reachability.
+        ssh=os.environ.get('SSH_CONNECTION','').split()
+        if len(ssh)==4 and (ssh[0],ssh[2])==(peer,src):return 'ok'
+        try:
+            if read('ping','-6','-n','-I',src,'-c','2','-W','2',peer).returncode:return 'no_reply'
+        except FileNotFoundError:return 'no_ping'
+        return 'ok'
+    except (OSError,subprocess.SubprocessError,ValueError,KeyError,IndexError,TypeError):return 'check_failed'
+
 def boot(q):
+    if q.get("diagnose"):return dict(status=check_ipv6(q))
     os.umask(0o077)
     R=types.ModuleType('relay')
     sys.modules['relay']=R
@@ -30,7 +71,8 @@ def boot(q):
         sk,pk=E.keypair(Path(tmp))
         E.install(n,c,sk,q['peerkey'],q['shared'],files)
         return dict(n=n,v4=c['v4'],v6=c['v6'],pub=pk)
-try:print(json.dumps(boot(payload)))
-except Exception:
-    print('ERROR')
-    sys.exit(1)
+if 'payload' in globals():
+    try:print(json.dumps(boot(payload)))
+    except Exception:
+        print('ERROR')
+        sys.exit(1)

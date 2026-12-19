@@ -27,6 +27,18 @@ def release():
     return 'https://raw.githubusercontent.com/'+meta['repo']+'/'+meta['ref']+'/setup.sh'
 def command(*args):
     return 'bash <(wget -nv -O- '+release()+') --exit '+shlex.join([gateway(),*map(str,args)])
+def ipv6_command(peer):
+    # Manual console only. Pin both the release tag and the script hash from this panel build.
+    meta=json.loads((N.BASE/'repository.json').read_text())
+    digest=meta.get('ipv6Sha256')
+    if not digest:return None
+    addr=ip.IPv6Address(peer)
+    check(meta['repo']=='itnos/myproxy' and re.fullmatch('[0-9a-f]{64}',digest)
+          and not addr.scope_id and addr.is_global and addr in ip.ip_network('2000::/3'),'Проверьте версию утилиты IPv6.')
+    url=release().removesuffix('setup.sh')+'tools/check_ipv6.py'
+    return ('(set -eu; umask 077; dir=$(mktemp -d); trap \'rm -f -- "$dir/ipv6.py"; rmdir -- "$dir"\' EXIT; '
+            'cd "$dir"; wget -4 --https-only -T 15 -t 2 -nv -O ipv6.py '+shlex.quote(url)+'; '
+            'echo "'+digest+'  ipv6.py" | sha256sum -c -; python3 -IB ipv6.py '+str(addr)+' --interactive)')
 def store(q):
     f=N.ROOT/'pending.json'
     if q is None:f.unlink(missing_ok=True)

@@ -44,6 +44,21 @@ def authenticate(tr,req):
     if not tr.is_authenticated():raise paramiko.AuthenticationException()
     return kind
 
+def remote(tr,payload,sudo=False,timeout=380):
+    with tr.open_session(timeout=10) as chan:
+        chan.settimeout(timeout)
+        command='python3 -IB -c \'import sys,json;payload=json.load(sys.stdin);exec(payload.pop("bootstrap"))\''
+        chan.exec_command(('sudo -n ' if sudo else '')+command)
+        chan.sendall(json.dumps(payload).encode())
+        chan.shutdown_write()
+        output=b''
+        while len(output)<4096:
+            piece=chan.recv(4096)
+            if not piece:break
+            output+=piece
+        if len(output)>2048 or chan.recv_exit_status()!=0:return None
+        return json.loads(output)
+
 def connect(req):
     address=str(ipaddress.ip_address(req['host']))
     with socket.create_connection((address,req['port']),timeout=9) as sock:
@@ -59,30 +74,26 @@ def connect(req):
             kind=authenticate(tr,req)
             if req['op']=='check':return {'kind':kind}
             payload=req['payload']
+            bootstrap=(here/'exit_install.py').read_text()
+            if req['op']=='add':
+                # One pinned connection. Check as the SSH user before setup or key transfer.
+                result=remote(tr,dict(diagnose=True,peer6=payload['peer6'],bootstrap=bootstrap),timeout=30)
+                status=result.get('status') if isinstance(result,dict) else 'check_failed'
+                if status!='ok' and not (status in ('no_reply','no_ping') and req.get('allowUnverified') is True):
+                    return {'ipv6':status}
             payload.update(host=address,relay=(here/'relay.py').read_text(),profile=(here/'exit_profile.py').read_text())
             if req['op']=='move':
                 payload['move']=(here/'reverse_exit.py').read_text()
             else:
                 payload['bin']={n:base64.b64encode((here/'bin'/n).read_bytes()).decode() for n in ('musl','awg','amneziawg-go')}
-            payload['bootstrap']=(here/'exit_install.py').read_text()
-            with tr.open_session(timeout=10) as chan:
-                chan.settimeout(380)
-                command='python3 -c \'import sys,json;payload=json.load(sys.stdin);exec(payload.pop("bootstrap"))\''
-                if req['user']!='root': command='sudo -n '+command
-                chan.exec_command(command)
-                chan.sendall(json.dumps(payload).encode())
-                chan.shutdown_write()
-                output=b''
-                while len(output)<4096:
-                    piece=chan.recv(4096)
-                    if not piece: break
-                    output+=piece
-                if len(output)>2048 or chan.recv_exit_status()!=0:
-                    if req['op']=='move':return {'error':'Не удалось подтвердить переезд. Проверьте канал, адреса и права root или sudo -n на выходе.'}
-                    return {'error':'Установка не завершилась. Проверьте root или sudo -n, IPv6, TUN и наличие свободного канала.'}
-                return dict(json.loads(output),kind=kind)
+            payload['bootstrap']=bootstrap
+            data=remote(tr,payload,sudo=req['user']!='root')
+            if data is None:
+                if req['op']=='move':return {'error':'Не удалось подтвердить переезд. Проверьте канал, адреса и права root или sudo -n на выходе.'}
+                return {'error':'Установка не завершилась. Проверьте root или sudo -n, TUN и наличие свободного канала.'}
+            return dict(data,kind=kind)
 if __name__=='__main__':
     try: print(json.dumps(connect(json.load(sys.stdin))))
     except BadKey as e: print(json.dumps({'error':str(e)}))
     except paramiko.AuthenticationException: print(json.dumps({'error':'Сервер отклонил вход SSH. Проверьте логин, пароль или ключ.'}))
-    except Exception: print(json.dumps({'error':'Нет доступа по SSH или сервер несовместим. При блокировке IPv4 укажите IPv6.'}))
+    except Exception: print(json.dumps({'error':'Нет связи по SSH или VPS не поддерживает установку. Проверьте адрес, порт и доступность SSH.'}))

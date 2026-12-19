@@ -336,7 +336,7 @@ body.private{background:light-dark(#f5f7fb,#101724)}
 #mp-route-lab :is(.mp-ip-question,.mp-ip-close){width:44px;height:44px;flex:none;padding:0;color:var(--ac);border-radius:50%;margin-right:-6px}
 #mp-route-lab .mp-ip-question span{width:23px;height:23px;border:1.5px solid currentColor;display:grid;place-items:center;border-radius:50%;font-weight:650;font-size:15px}
 #mp-route-lab .mp-ip-close{font-size:25px;font-weight:400;color:var(--soft)}
-#mp-route-lab .mp-ip-help{width:min(460px,calc(100vw - 24px));max-width:none;max-height:90vh;max-height:90dvh;margin:auto;padding:0;color:var(--ink);background:var(--sheet);border:1px solid var(--edge);border-radius:18px;box-shadow:0 18px 80px #050d2338;overflow:auto;overscroll-behavior:contain}
+#mp-route-lab dialog.mp-ip-help{width:min(460px,calc(100vw - 24px));max-width:none;max-height:90vh;max-height:90dvh;margin:auto;padding:0;color:var(--ink);background:var(--sheet);border:1px solid var(--edge);border-radius:18px;box-shadow:0 18px 80px #050d2338;overflow:auto;overscroll-behavior:contain}
 #mp-route-lab .mp-ip-help::backdrop{background:rgb(4 11 24 / 66%)}
 #mp-route-lab .mp-ip-body{display:grid;gap:13px;min-width:0;padding:clamp(14px,4vw,22px);overflow-wrap:anywhere}
 #mp-route-lab .mp-ip-body .mp-byline{flex-wrap:nowrap;gap:4px;margin-block:-7px}

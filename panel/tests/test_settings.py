@@ -327,6 +327,18 @@ def add_with_ssh(root):
     st,events,clients,files=fixture(root)
     pin='SHA256:'+key()[:-1]
     private=key()
+    request=dict(op='add',name='FR-Test',host='8.8.4.6',user='root',port=22,code='FR',rev=st['rev'],
+                 fingerprint=pin,credential=secrets.token_urlsafe(20),remember=False,checkIPv6=True)
+    with patch.object(C,'user_ssh',return_value={'ipv6':'missing_gateway'}) as transport, \
+         patch.object(P,'candidates',return_value=[6]),patch.object(P,'keypair',return_value=(private+'\n',public(private))):
+        with patch.object(C,'ingress6',return_value=None):
+            assert C.run(dict(request))=={'ipv6':{'status':'no_ingress'}} and not transport.called
+        assert refused(C.run,dict(request,confirmIPv6={'dev':'eth0'})) and not transport.called
+        assert C.run(dict(request))=={'ipv6':{'status':'missing_gateway'}}
+        assert refused(C.run,dict(request,checkIPv6=False))
+        assert refused(C.run,dict(request,allowUnverified=True,rev=0))
+        assert not events and N.settings()==st
+    print('PASS failed checks leave exits and settings untouched, no gateway repair through SSH')
     for n,remember in [(6,True),(7,False)]:
         value=secrets.token_urlsafe(24)
         data=dict(n=n,v4='8.8.4.'+str(n),v6='2606:4700:4700::'+str(n),pub=public(key()),kind='password')

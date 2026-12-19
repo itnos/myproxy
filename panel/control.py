@@ -113,9 +113,24 @@ def manage_ssh(q):
             st['rev']+=1;N.save(st)
     return {'ok':True}
 
+def ingress6():
+    try:
+        addr=ip.IPv6Address(R.route('-6','2606:4700:4700::1111')[1])
+        if addr.is_global and not addr.scope_id and addr in ip.ip_network('2000::/3'):
+            return str(addr)
+    except (RuntimeError,ValueError,KeyError,IndexError,OSError,sp.SubprocessError):pass
+
+def ipv6_issue(request,status):
+    require(request.get('checkIPv6') is True,'Подключение по IPv6 не удалось. Обновите страницу для диагностики или выберите обратное подключение по IPv4.')
+    require(status in ('no_ingress','no_address','duplicate','tentative','missing_gateway','no_route',
+                       'invalid_source','no_reply','no_ping','check_failed'),'Не удалось проверить IPv6.')
+    return {'ipv6':{'status':status}}
+
 def add(request):
     with lock:
         st=N.settings()
+        local6=ingress6()
+        if not local6:return ipv6_issue(request,'no_ingress')
         ssh=pinned(request,st)
         title=request['name'].strip()
         require(re.fullmatch(r'[A-Za-zА-Яа-яЁё0-9 _.-]{1,32}',title) and all(x['name'].lower()!=title.lower() for x in st['nodes'].values()),'Укажите уникальное имя сервера.')
@@ -124,13 +139,18 @@ def add(request):
         require(not p or p not in st['rules'],'Этот префикс уже используется.')
         login=ssh_login(request)
         require(type(request.get('remember',False)) is bool,'Проверьте выбор сохранения SSH.')
+        allow=request.get('allowUnverified',False)
+        require(type(allow) is bool and 'confirmIPv6' not in request,'Повторите проверку IPv6.')
+        if allow:
+            require(request.get('checkIPv6') is True and request.get('rev')==st['rev'],
+                    'Настройки изменились. Обновите страницу и повторите проверку.')
         if request.get('remember'):T.vault_key(True)
         slots=P.candidates(st)
-        _,local6=R.route('-6','2606:4700:4700::1111')
         private,pub=P.keypair()
         keys=P.shared()
-        ssh.update(**login,payload=dict(peer6=local6,slots=slots,peerkey=pub,shared=keys))
+        ssh.update(**login,allowUnverified=allow,payload=dict(peer6=local6,slots=slots,peerkey=pub,shared=keys))
     data=user_ssh(ssh)
+    if 'ipv6' in data:return ipv6_issue(request,data['ipv6'])
     with lock:
         st=N.settings()
         v4=netparse(data['v4'],st);v6=netparse(data['v6'],st)
@@ -424,11 +444,9 @@ def public(st):
     out['update']=U.status()
     try:out['version']=json.loads((N.BASE/'repository.json').read_text())['ref']
     except (OSError,ValueError,KeyError,TypeError):out['version']=None
-    out['ingress6']=None
-    try:
-        source=ip.IPv6Address(R.route('-6','2606:4700:4700::1111')[1])
-        if source.is_global and not source.scope_id:out['ingress6']=str(source)
-    except (RuntimeError,ValueError,KeyError,IndexError):pass
+    out['ingress6']=ingress6()
+    try:out['ipv6Command']=P.ipv6_command(out['ingress6']) if out['ingress6'] else None
+    except (P.PairError,OSError,ValueError,TypeError,KeyError):out['ipv6Command']=None
     status=server_status(st)
     out['observedAt']=status['observedAt']
     dns_watching=N.dns_nodes(st)

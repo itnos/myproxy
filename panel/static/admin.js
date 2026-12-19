@@ -671,15 +671,15 @@
     const name=input('Для подтверждения введите '+s.name)
     main('Удалить сервер из панели',()=>change({op:'remove',id,confirm:name.value,confirmKey:check?.checked?db.nodes[dest.value]?.fingerprint:null,replacement:dest?.value?+dest.value:null},'Связка '+s.name+' удалена на этом входе.'))
   }
-  function copyBox(label,value){
+  function copyBox(label,value,parent=fields){
     const box=make('textarea','mp-copy')
     box.value=value;box.readOnly=true;box.rows=value.length>90?5:2
-    control(label,box)
+    control(label,box,parent)
     const copy=bt('Скопировать',async()=>{
       try{await navigator.clipboard.writeText(value);copy.textContent='Скопировано'}
       catch{box.focus();box.select();copy.textContent='Скопируйте выделенный текст'}
     })
-    fields.append(copy)
+    parent.append(copy)
   }
   const clock=t=>new Date(t*1000).toLocaleTimeString('ru-RU')
   const revoke=p=>change({op:'revoke',id:p.id},'Приглашение закрыто.')
@@ -709,7 +709,7 @@
   function onboard(){
     screen('Новый выходной сервер','Способ подключения')
     option('Импорт конфига или подписки','AmneziaWG, Xray или ссылка HTTPS',importServers)
-    detail('Панель зайдёт на VPS по SSH и создаст зашифрованный туннель по IPv6. На обоих серверах нужен IPv6.')
+    detail('Для входа по SSH подойдёт IPv4 или IPv6. Перед установкой MyProxy проверит, доступен ли входной сервер с нового VPS по IPv6.')
     main('IPv6 через SSH',()=>serverForm(false))
     detail('При наличии только IPv4 запустите команду из GitHub на выходном VPS. Он сам установит соединение со входом. Нужна доступность HTTPS и двусторонний обмен UDP.')
     if(!db.pending)main('Обратное подключение по IPv4',()=>serverForm(true))
@@ -848,56 +848,129 @@
       await load(result.added?.length===0?'В подписке нет изменений.':'Серверы подписки обновлены.',true)
     },'Проверяю подписку…'))
   }
-  function serverForm(reverse){
-    screen('Новый выходной VPS','1 из 2 · Подключение')
-    const geo=select('Страна',countries,'')
-    const name=input('Имя сервера','','text',32)
+  const ipv6Issues={
+    no_ingress:'У входного сервера MyProxy нет исходящего IPv6. Сначала проверьте его сеть или подключите выход через IPv4.',
+    no_address:'На выходном VPS нет готового публичного IPv6. Проверьте назначение адреса у хостера и в системе.',
+    tentative:'VPS ещё проверяет свой IPv6. Подождите несколько секунд и повторите проверку.',
+    duplicate:'Система обнаружила конфликт IPv6 на VPS. Уточните адрес у хостера.',
+    missing_gateway:'На VPS есть IPv6, но нет маршрута по умолчанию и пути до входа MyProxy. Проверьте шлюз в консоли VPS.',
+    no_route:'Путь до входа MyProxy по IPv6 недоступен. Проверьте таблицы маршрутизации и сетевые правила VPS.',
+    invalid_source:'Маршрут до MyProxy найден, но у него нет подходящего исходящего IPv6. Проверьте адрес интерфейса на VPS.',
+    no_reply:'Маршрут есть, но вход MyProxy не ответил на ping по IPv6. Возможно, на пути запрещён ping. Это не позволяет судить о работе туннеля.',
+    no_ping:'Маршрут есть, но на VPS нет команды ping для проверки связи по IPv6.',
+    check_failed:'Не удалось проверить IPv6. Проверьте доступность Python 3 и команды ip на VPS.'
+  }
+  function ipv6Help(parent){
+    if(!db.ipv6Command)return
+    const help=make('details','mp-ip-help')
+    help.append(make('summary','','Проверить IPv6 в консоли VPS'))
+    help.append(txt('Откройте консоль выходного VPS у хостера или подключитесь к нему по SSH через IPv4. Выполните команду от root. Она загрузит утилиту этой версии MyProxy с GitHub и сверит контрольную сумму.'))
+    copyBox('Команда для выходного VPS',db.ipv6Command,help)
+    help.append(txt('Сначала утилита только проверит сеть. Если найдёт однозначный шлюз, предложит временный маршрут до MyProxy. Для изменения маршрута всего VPS она отдельно попросит подтверждение. Enter отменяет действие. После исправления вернитесь сюда и повторите проверку.'))
+    parent.append(help)
+  }
+  function ipv4Options(parent,q,clear=()=>{}){
+    const over6=q.host.includes(':')
+    const draft={name:q.name,code:q.code,host:over6?'':q.host,port:q.port,user:q.user}
+    if(over6&&db.ingress6)option('Войти по SSH через IPv4','Укажите IPv4 этого же VPS и заново сверьте отпечаток. Туннель по-прежнему будет работать по IPv6.',()=>{
+      clear();serverForm(false,{...draft,ssh4:true})
+    },false,parent)
+    if(db.pending)parent.append(txt('Для обратного подключения сначала завершите или отзовите приглашение для '+db.pending.name+'.'))
+    else option('Продолжить по IPv4','VPS сам подключится к MyProxy по IPv4. В консоли VPS нужно будет выполнить команду и ввести одноразовый код.',()=>{
+      clear();serverForm(true,draft)
+    },false,parent)
+  }
+  function serverForm(reverse,draft={}){
+    screen('Новый выходной VPS',reverse?'Обратное подключение по IPv4':'1 из 2 · Подключение')
+    if(!reverse&&!db.ingress6){
+      summary(ipv6Issues.no_ingress)
+      ipv4Options(fields,{...draft,host:draft.host||''})
+      main('Повторить проверку',()=>task(async()=>{db=await api({op:'state'});serverForm(false,draft)}))
+      return
+    }
+    const geo=select('Страна',countries,draft.code||'')
+    const name=input('Имя сервера',draft.name||'','text',32)
     name.placeholder='Название для панели'
     if(reverse){
-      const host=input('Публичный IPv4 выходного VPS')
+      const host=input('Публичный IPv4 выходного VPS',draft.host||'')
       detail('Одноразовый код будет привязан к этому адресу на 10 минут. Нужны Linux x86_64, systemd, TUN и прямой публичный IPv4.')
       main('Создать приглашение',()=>task(async()=>ticket(await api({op:'invite',host:host.value.trim(),code:geo.value,name:name.value.trim()}))))
       return
     }
-    const host=input('Публичный IPv4 или IPv6 для SSH')
-    if(db.ingress6){
-      const help=make('details','mp-ip-help')
-      help.append(make('summary','','Как узнать IPv6 на Debian или Ubuntu?'))
-      fields.append(help)
-      const hint=txt('Выполните в терминале выходного VPS. Команда покажет IPv6, с которого этот VPS пойдёт именно к вашему входу. Вставьте адрес без скобок и без /125.')
-      help.append(hint)
-      const command='ip -6 route get '+db.ingress6+" | awk '{for (i=1;i<NF;i++) if ($i==\"src\") {print $(i+1); exit}}'"
-      const box=make('textarea','mp-copy');box.readOnly=true;box.value=command;box.rows=4
-      box.setAttribute('aria-label','Команда для проверки IPv6')
-      const copy=bt('Скопировать команду',async()=>{
-        try{await navigator.clipboard.writeText(command);copy.textContent='Скопировано'}
-        catch{box.focus();box.select();copy.textContent='Скопируйте выделенную команду'}
-      })
-      help.append(box,copy,txt('Если адреса нет, проверьте ip -6 addr show scope global и маршрут IPv6. Можно выбрать обратный IPv4.'))
-    }else detail('У входа не найден исходящий IPv6. Проверьте ip -6 route get 2606:4700:4700::1111 или выберите обратный IPv4.')
-    const port=input('Порт SSH','22','text',5);port.inputMode='numeric'
-    const user=input('Пользователь с правами root или sudo -n','root','text',31)
-    detail('Нужен Debian 13 x86_64 с Python 3, systemd, TUN, IPv6 и публичным IPv4. Подойдёт и общий выход MyProxy. Если по IPv4 нет доступа, укажите IPv6.')
+    const host=input(draft.ssh4?'IPv4 этого же VPS для SSH':'Публичный IPv4 или IPv6 для SSH',draft.host||'')
+    detail('Можно указать IPv4 даже при проблемах с IPv6. По SSH MyProxy проверит маршрут с этого VPS до '+db.ingress6+'.')
+    const port=input('Порт SSH',String(draft.port||22),'text',5);port.inputMode='numeric'
+    const user=input('Пользователь с правами root или sudo -n',draft.user||'root','text',31)
+    const help=make('details','mp-ip-help')
+    help.append(make('summary','','Как узнать IPv6 на Debian или Ubuntu?'))
+    help.append(txt('Выполните команду на выходном VPS. Вставьте полученный адрес без скобок и длины сети. Если адреса нет, для SSH укажите IPv4.'))
+    copyBox('Команда для проверки IPv6','ip -6 route get '+db.ingress6+" | awk '{for (i=1;i<NF;i++) if ($i==\"src\") {print $(i+1); exit}}'",help)
+    fields.append(help)
+    ipv6Help(fields)
+    detail('Нужен Debian 13 x86_64 с Python 3, systemd, TUN и публичным IPv4.')
+    const options=make('div','mp-stack')
     main('Получить отпечаток SSH',()=>task(async()=>{
+      options.replaceChildren()
       const q={host:host.value.trim(),port:Number(port.value),user:user.value.trim(),code:geo.value,name:name.value.trim()}
-      const key=await api({op:'fingerprint',host:q.host,port:q.port})
-      screen('Подтверждение VPS','2 из 2 · Установка')
+      if(draft.ssh4&&q.host.includes(':'))throw Error('Укажите IPv4 этого же VPS.')
+      let key
+      try{key=await api({op:'fingerprint',host:q.host,port:q.port})}
+      catch(e){
+        if(e instanceof MissingReply)throw e
+        options.append(txt(e.message,'mp-backup-warning'))
+        if(q.host.includes(':'))options.append(txt('По IPv6 не удалось получить отпечаток SSH. MyProxy ещё не проверял сеть на VPS.'))
+        ipv4Options(options,q)
+        options.scrollIntoView({block:'nearest'})
+        return
+      }
+      screen('Подтверждение VPS','2 из 2 · Проверка и установка')
       summary(q.name+(q.code?' · '+country(q.code):'')+' · '+q.user+'@'+q.host+' · '+q.port)
-      detail('Сверьте отпечаток ключа с консолью хостинга. Серверу будут установлены AmneziaWG и правила пересылки трафика.')
+      detail('Сверьте отпечаток ключа с консолью хостинга. После успешной проверки IPv6 MyProxy установит AmneziaWG и настроит туннель.')
       fields.append(txt(key.algorithm+' · '+key.fingerprint,'mp-readout mp-mono'))
       const agree=make('input');agree.type='checkbox'
       control('Отпечаток совпадает. Это мой VPS.',agree).parentElement.classList.add('check')
       const login=sshInput()
       const remember=toggle('Сохранить доступ SSH','На сервере пароль или ключ хранится зашифрованным. В открытой копии он будет виден. Снимите галочку для разового входа.',true)
-      detail('Установка может занять несколько минут. Действующие маршруты не меняются.')
-      main('Установить и добавить',()=>task(async()=>{
-        if(!agree.checked)throw Error('Сверьте и подтвердите отпечаток SSH.')
-        const pending=api({...q,op:'add',fingerprint:key.fingerprint,remember:remember.checked,...login.read()})
-        login.clear()
-        await pending
-        await load('Сервер добавлен. Его можно выбрать в правиле или назначить для префикса.')
-      },'Устанавливаю. Не закрывайте страницу…'))
+      detail('Если проверка не пройдёт, установка остановится. MyProxy не меняет шлюз IPv6 по SSH.')
+      const result=make('div','mp-stack')
+      result.setAttribute('aria-live','polite')
+      const start=bt('Проверить IPv6 и добавить',()=>install(false),'mp-mainbtn')
+      fields.append(start,result)
+      function install(allowUnverified){
+        return task(async()=>{
+          if(!agree.checked)throw Error('Сверьте и подтвердите отпечаток SSH.')
+          const auth=login.read()
+          result.replaceChildren()
+          let answer
+          try{
+            answer=await api({...q,op:'add',checkIPv6:true,allowUnverified,fingerprint:key.fingerprint,remember:remember.checked,...auth})
+          }catch(e){
+            login.clear()
+            if(e instanceof MissingReply)throw Error(e.message+' Проверьте список серверов перед повторной установкой.')
+            result.append(txt(e.message,'mp-backup-warning'))
+            ipv4Options(result,q,login.clear)
+            result.scrollIntoView({block:'nearest'})
+            return
+          }
+          if(answer.ipv6){
+            const reason=answer.ipv6.status
+            start.textContent='Повторить проверку и добавить'
+            result.append(make('b','','Установка не началась'),txt(ipv6Issues[reason]||ipv6Issues.check_failed,'mp-readout'))
+            if(reason!=='no_ingress')ipv6Help(result)
+            if(reason==='no_reply'||reason==='no_ping'){
+              option('Продолжить по IPv6 без ответа на ping','Только если вы уверены, что IPv6 работает. После установки проверьте IP выхода.',()=>install(true),false,result)
+            }
+            ipv4Options(result,q,login.clear)
+            result.scrollIntoView({block:'nearest'})
+            return
+          }
+          login.clear()
+          if(!Number.isInteger(answer.added))throw Error('Установка не подтверждена. Проверьте список серверов.')
+          await load('Сервер добавлен. Проверьте IP выхода перед назначением маршрутов.')
+        },'Проверяю IPv6. При успехе начнётся установка…')
+      }
     }))
+    fields.append(options)
   }
   function sshKind(kind){return ({password:'пароль',key:'ключ',certificate:'ключ и сертификат'})[kind]||'доступ'}
   function moveExit(id){
