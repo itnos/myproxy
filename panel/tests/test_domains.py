@@ -27,6 +27,9 @@ def rule_recipients(st,peers,one,two):
         assert [v['outbound'] for v in routed]==['exit1','exit2']
         for duplicate in (shared,personal):
             reject(N.domain_settings,dict(d,rules=[*rules,dict(duplicate,target='direct')]))
+            # Выключенное правило сохраняет своё назначение до удаления.
+            reject(N.domain_settings,dict(d,rules=[dict(duplicate,enabled=False),dict(duplicate,target='block')]))
+            assert N.domain_settings(dict(d,rules=[dict(duplicate,enabled=False)]))['rules'][0]['enabled'] is False
         both=N.domain_settings(dict(d,rules=[*rules,other]))
         assert N.domain_decision(both,two,'www.example.org')==('block','Example')
         assert N.domain_decision(both,one,'www.example.org')==('node:1','Example')

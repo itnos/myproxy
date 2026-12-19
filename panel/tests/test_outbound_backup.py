@@ -344,7 +344,8 @@ Endpoint = 1.0.0.1:5500
     P.candidates=lambda st:list(range(1,221))
     moving=copy.deepcopy(data)
     routes=moving['routes']
-    routes['rules'].update(IL1='1',IL2='4',HOME='6')
+    routes['default']='chain:6,5,1@420'
+    routes['rules'].update(IL1='1',IL2='4',HOME='chain:5,6@1800')
     routes['nodes']['6']['name']='Тестовый сервер'
     site=routes['domainRouting']
     site['default']='chain:5,1,6,direct@120'
@@ -396,6 +397,12 @@ Endpoint = 1.0.0.1:5500
     assert source['domainRouting']['dns']['servers']==[4,0,5]
     assert moved['dnsOrder']==[6,4,3,5,2]
     assert summary['routing']['ech'] is restored['ech'] is ech
+    # Нулевой номер исходного туннеля встречается на любой позиции в очереди.
+    grouped=N.server_routes(source)
+    grouped['default']='chain:5,0,6@420'
+    grouped['rules']['IL']='chain:0,4@1800'
+    _,_,_,_,remapped=T.plan(dict(legacy,routes=grouped),empty,C)
+    assert remapped['default']=='chain:5,2,6@420' and remapped['rules']['IL']=='chain:2,4@1800'
     # Выполнить сам перенос, включая запись на новом входе, а не только расчёт.
     reset()
     first[0]=copy.deepcopy(blank)

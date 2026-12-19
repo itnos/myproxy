@@ -22,7 +22,7 @@ def validation():
         reject(N.domain_settings,dict(d,dns=bad))
     for bad in ([1,1],[None],['1'],[False],[2.0],[3,'direct'],[-1],[221],list(range(33)),'direct'):
         reject(N.domain_settings,dict(d,dns=dict(servers=bad,delay=60)))
-    for bad in (0,True,60.,'60',30,600,None):
+    for bad in (0,True,60.,'60',30,59,61,1799,1801,1860,None):
         reject(N.domain_settings,dict(d,dns=dict(servers=[1],delay=bad)))
     N.domain_settings(dict(d,dns=dict(servers=[0,220],delay=300)))
     reject(N.check_targets,dict(st,nodes={'1':{},'2':{}}))
@@ -92,6 +92,7 @@ def timing(delay):
         snap=N.snapshot(st)
         actual=[N.dns_node(snap,n) for n in (1,2)]
         assert actual==expected,(now,actual,expected)
+        N._applied.update(N.routing_health(snap))
         for n,out in enumerate(expected,1):N._applied[N.dns_key(n,d['dns'])]=out
         assert [N.applied_dns(st,n) for n in (1,2)]==expected
         now[0]+=30
@@ -105,14 +106,16 @@ def timing(delay):
     check(tick([3],[3,3]),[3,3])
     for _ in range(delay//30):tick([],[3,3])
     check(tick([],[None,None]),[None,None])
-    for _ in range(4):tick([1,2,3],[None,None])
+    for _ in range(4):tick([1,2,3],[1,2])
     check(tick([1,2,3],[1,2]),[1,2])
     # A freshly replaced server cannot inherit the old DNS result.
     swapped=copy.deepcopy(st)
     swapped['nodes']['1']['uid']='replacement'
     assert N.dns_node(swapped,1)==2
     now[0]+=96
-    assert N.dns_node(st,1) is None
+    assert N.dns_node(st,1)==1
+    assert N.dns_node(N.snapshot(st,previous={}),1) is None
+    assert N.dns_node(swapped,1) is None
 def automatic():
     # Updating an enabled installation without saved reserves uses all exits.
     orig=copy.deepcopy(st)
@@ -141,6 +144,8 @@ def automatic():
     check(N.snapshot(orig),[None,None])
     for n in [1,2,3]:N.dns_health.record(n,orig['nodes'][str(n)],True)
     check(N.snapshot(orig),[1,2])
+    N._applied=N.routing_health(N.snapshot(orig))
+    for i in (1,2):N._applied[N.dns_key(i,N.dns_policy(orig))]=i
     for t in [30,60,90]:
         now[0]=t
         for n in [1,2,3]:N.dns_health.record(n,orig['nodes'][str(n)],n!=1)
@@ -151,9 +156,13 @@ def automatic():
     sample=copy.deepcopy(orig)
     sample['rev']=5
     sample['nodes']['3'].update(code='FR',imported='xray')
-    with patch.object(N,'namespace',return_value=(0,[],[],0)),patch.object(N,'detach'),patch.object(N,'save') as save:
+    def check_before_detach(cfg):
+        assert not detach.called
+        assert N.dns_node(cfg,1)==2
+    with patch.object(N,'namespace',return_value=(0,[],[],0)),patch.object(N,'detach') as detach,patch.object(N,'save') as save, \
+         patch.object(N,'settings',return_value=orig),patch.object(N,'apply',side_effect=check_before_detach) as applied:
         assert C.remove_node(dict(confirm='N3'),sample,3)['ok']
-        assert save.called and sample['dnsOrder']==[1,2]
+        assert applied.called and detach.called and save.called and sample['dnsOrder']==[1,2]
     check(N.snapshot(sample),[2,2])
     # Reusing a low number must not move the new arrival ahead of older exits.
     sample['nodes'].pop('1')

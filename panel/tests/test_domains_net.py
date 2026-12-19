@@ -365,6 +365,79 @@ try:
     for n in (1,2):N.health.record(n,st['nodes'][str(n)],True)
     import panel_https
     panel_https.amnezia(N.ROOT,st,cs,ns,wan,test)
+    # Один обрыв. Клиент 3 использует выход по умолчанию, клиент 2 — CZ-.
+    # Сверяем адрес выхода на стороне тестового HTTPS-сервера.
+    original=N.health
+    ticks=[0]
+    N.health=N.ExitHealth(lambda:ticks[0])
+    state=dict(st,default='chain:1,2',rules={'CZ':'chain:1,2@180'})
+    def measure(t,online):
+        ticks[0]=t
+        for n in (1,2):N.health.record(n,state['nodes'][str(n)],online or n==2)
+        N.apply(state)
+    try:
+        measure(0,True)
+        test(2,'other.test',cz,True);test(3,'other.test',cz,True)
+        # Порядок меняется, набор выходов тот же. Ошибка подготовки
+        # не должна оставить новый выход за старым отпечатком правил.
+        from unittest.mock import patch
+        before=N._applied
+        with patch.object(N,'domain_policy',side_effect=RuntimeError('последний шаг')):
+            try:N.apply(dict(state,default='chain:2,1'))
+            except RuntimeError as e:assert str(e)=='последний шаг'
+            else:raise AssertionError('ожидалась ошибка применения')
+        N.rollback(state,before)
+        assert N._applied['base','']==1
+        test(3,'other.test',cz,True)
+        print('PASS после отката сервер в отчёте совпадает с фактическим выходом',flush=True)
+        cmd('ip','link','set',N.ifname(1),'down')
+        measure(30,False);measure(90,False)
+        test(3,'other.test',il,True);test(2,'other.test',None,True)
+        test(1,'example.com',il,True);test(4,'other.test',None,True)
+        measure(150,False);measure(210,False)
+        test(2,'other.test',il,True)
+    finally:
+        cmd('ip','link','set',N.ifname(1),'up')
+        cmd('ip','route','replace','default','dev',N.ifname(1),'table',49001)
+        N.health=original
+    print('PASS разные пороги при обрыве одного канала, персональное правило и пауза',flush=True)
+    # Оба пути физически доступны. Меняем только результаты проверки,
+    # чтобы ответ сервера показал фактически выбранный выход.
+    N.health=N.ExitHealth(lambda:ticks[0])
+    ip_settings=dict(d,confirmed='chain:1,2@300',unknown='chain:1,2',lists=[],rules=[])
+    state=dict(st,domainRouting=ip_settings)
+    try:
+        measure(0,True)
+        router=N._domain_proc
+        measure(30,False);measure(90,False)
+        assert router is N._domain_proc
+        test(1,'1.1.1.1',cz)
+        test(1,'1.1.1.1',il,True)
+        ip_settings['unknown']=ip_settings['confirmed']
+        N.apply(state)
+        assert N._applied['confirmed']==1 and N._applied['unknown']==2
+        test(1,'1.1.1.1',cz)
+        test(1,'1.1.1.1',il,True)
+        assert router is N._domain_proc
+    finally:N.health=original
+    print('PASS HTTP и HTTPS по IP сохранили разные выходы после выравнивания порогов',flush=True)
+    # У выключенного резерва пока нет интерфейса в пространстве клиента.
+    # Это не мешает ECH у работающих выходов и переключению без перезапуска.
+    N.health=N.ExitHealth(lambda:ticks[0])
+    state=dict(st,default='chain:1,2,3',rules={'CZ':'chain:1,2,3'},
+               nodes={**st['nodes'],'3':dict(disabled=True)},
+               domainRouting=dict(d,ech=True,default='direct',unknown='client',lists=[],rules=[]))
+    try:
+        measure(0,True)
+        router=N._domain_proc
+        assert N._domain_plan is not None
+        synthetic_tls(1,'ech',cz)
+        measure(30,False);measure(90,False)
+        synthetic_tls(1,'ech',il)
+        test(1,'front.example',entry,True)
+        assert router is N._domain_proc
+    finally:N.health=original
+    print('PASS выключенный резерв без интерфейса, ECH и переключение без перезапуска',flush=True)
     ech_checks()
     # Third exit stays in reserve. The default and shared rule both allow
     # direct access, so an incorrect fall-through is immediately visible.
@@ -391,6 +464,8 @@ try:
         N.apply(planned)
     N.apply(planned)
     test(1,'example.com',None)
+    router=N._domain_proc
+    assert N._domain_plan and router
     # First attempt races tunnel startup. A priority rule must use the
     # verified reserve, then switch on the very first real HTTPS reply.
     cmd('ip','link','set',N.ifname(2),'down')
@@ -417,6 +492,7 @@ try:
     flag(2,True);test(1,'example.com',il)
     flag(1,True);test(1,'example.com',il)
     assert st['rules']=={'CZ':'1','IL':'2'}
+    assert N._domain_proc is router and router.poll() is None
     print('PASS priority IL > DE (standby) > CZ > blocked > DE > IL with live HTTPS probes')
 
     # The original client gateway can be switched off too. The two
@@ -529,7 +605,7 @@ try:
     test(1,'unlisted.example',entry)
     udp(9889,'entry')
     dns_link(2,True)
-    dns_after(30,{1:None,2:None})
+    dns_after(30,{1:'IL',2:'IL'})
     dns_after(N.RETURN_SECONDS-30,{1:'IL',2:'IL'})
     dns_link(1,True)
     dns_after(30,{1:'IL',2:'IL'})
@@ -581,7 +657,7 @@ try:
     dns_link(3,False)
     dns_after(60,{1:None,2:None})
     dns_link(1,True)
-    dns_after(30,{1:None,2:None})
+    dns_after(30,{1:'CZ',2:'CZ'})
     dns_after(N.RETURN_SECONDS-30,{1:'CZ',2:'CZ'})
     dns_link(2,True)
     dns_after(N.RETURN_SECONDS,{1:'CZ',2:'IL'})

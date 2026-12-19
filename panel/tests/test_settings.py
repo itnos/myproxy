@@ -276,6 +276,44 @@ def main(root,plain=False):
     assert runtime[other]=='10.8.1.4'
     print('PASS individual missing profile, stale preview, add-only rollback, occupied IP retained, no server key replacement')
 
+def gateway_snapshot(root,plain):
+    old,events,clients,files=fixture(root)
+    old.update(default='chain:1,3,4@420',rules={'WORK':'chain:4,1@1800','HOME':'chain:3,4'})
+    old['nodes']['4']['disabled']=True
+    N.save(old)
+    args=dict(format='json') if plain else dict(phrase=secrets.token_urlsafe(24))
+    args['archive']=C.run(dict(op='export',rev=7,**args))['archive']
+    data=T.read_archive(args)
+    assert data['routes']==old
+    if plain:
+        overview=json.loads(args['archive'])['overview']
+        assert overview['Выход по умолчанию']=='IL-01 → CZ-03 → IL-04 · резерв через 7 мин'
+        assert overview['Префиксы']['WORK-']=='IL-04 → IL-01 · резерв через 30 мин'
+    for key in ('chain:1,4,1','chain:1,5','chain:1,direct','chain:1,3@61','chain:3,4@1860'):
+        bad=dict(data,routes=dict(old,default=key))
+        refused(T.route_plan,bad,old,C,local=True)
+        bad=dict(data,routes=dict(old,rules={'CZ':key}))
+        refused(T.route_plan,bad,old,C,local=True)
+    C.run(dict(op='settings_reset',rev=7,confirm='ОЧИСТИТЬ'))
+    def request(op,**kw):return C.run(dict(op=op,rev=N.settings()['rev'],**args,**kw))
+    def apply(sel):
+        plan=request('settings_plan',selection=sel)
+        request('settings_restore',selection=sel,confirm=True,token=plan['token'])
+        return plan
+    assert request('settings_preview')['default']==old['default']
+    blank=N.settings()
+    refused(apply,choice(['1','3'],default=True))
+    refused(apply,choice(['1'],['WORK']))
+    assert blank==N.settings() and not T.journal().exists()
+    review=apply(choice(['1','3','4'],['HOME'],True))
+    assert '7 мин' in str(review['routes']) and N.settings()['default']==old['default']
+    assert N.settings()['rules']=={'HOME':'chain:3,4'} and N.settings()['nodes']['4']['disabled']
+    events.clear()
+    review=apply(choice(rules=['WORK']))
+    assert '30 мин' in str(review['routes']) and N.settings()['rules']==old['rules']
+    assert not any(e[0] in ('start','detach') for e in events)
+    print('PASS порядок и задержки обычных выходов, выборочное восстановление и проверка всех резервов',args.get('format','encrypted'))
+
 def route_snapshot(root,plain):
     old,events,clients,files=fixture(root)
     person=next(iter(T.profile_parts(files)[1]))
@@ -459,6 +497,6 @@ if __name__=='__main__':
     with tempfile.TemporaryDirectory() as d,patch('subprocess.run',side_effect=AssertionError('External command')):
         access_roundtrip(Path(d))
     for plain in (False,True):
-        for test in (main,route_snapshot):
+        for test in (main,route_snapshot,gateway_snapshot):
             with tempfile.TemporaryDirectory() as d,patch('subprocess.run',side_effect=AssertionError('External command')):
                 test(Path(d),plain)

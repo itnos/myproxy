@@ -53,16 +53,71 @@ def server_routes(st):
         result['domainRouting']=policy
     return result
 
-def gateway(st,key):
-    return int(key) if isinstance(key,str) and key in st['nodes'] else None
+# Одиночное назначение остаётся строкой с номером, как в старых копиях.
+# Для группы используем тот же порядок и время, что в правилах сайтов.
+def gateway_ids(key):
+    if not isinstance(key,str):return ()
+    if re.fullmatch('0|[1-9][0-9]{0,2}',key) and int(key)<=220:return (int(key),)
+    if key.startswith('chain:') and not direct_reserve(key):return target_nodes(key)
+    return ()
+
+def gateway_value(ids,delay):
+    if len(ids)==1:return str(ids[0])
+    return 'chain:'+','.join(map(str,ids))+('@'+str(delay) if delay!=60 else '')
+
+def gateway_groups(st):
+    return {k:ids for k in (*st.get('rules',{}).values(),st.get('default'))
+            if len(ids:=gateway_ids(k))>1}
+
+def configured(st,key):
+    ids=gateway_ids(key)
+    return bool(ids) and all(str(n) in st.get('nodes',{}) for n in ids)
+
+def destinations(st):
+    # Пустая строка зарезервирована под общий выход. Совпадающие списки
+    # двух префиксов могут иметь разный действующий сервер после правки.
+    return {'':st.get('default'),**st.get('rules',{})}
+
+def gateway(st,key,prefix=None):
+    if not configured(st,key):return None
+    if key in st['nodes']:
+        return None if int(key) in st.get('_healthy',{}).get('unusable',_broken_bridges) else int(key)
+    live=snapshot(st)['_healthy']
+    if prefix is None:return live['gateways'].get(key)
+    return live['assigned'].get(prefix) if destinations(st).get(prefix)==key else None
+
+def applied_assignments(st):
+    result={}
+    for prefix,key in destinations(st).items():
+        ids=gateway_ids(key)
+        if not configured(st,key):
+            if prefix or key is not None:result[prefix]=None
+            continue
+        if len(ids)==1:
+            result[prefix]=None if ids[0] in _broken_bridges else key
+            continue
+        n=_applied.get(('base',prefix))
+        result[prefix]=str(n) if n in ids and not exit_off(st,n) else None
+    return result
+
+def applied_gateways(st):
+    # Для старых открытых панелей не выдаём выбор одного клиента за чужой.
+    assigned=applied_assignments(st)
+    result={}
+    for prefix,n in assigned.items():
+        key=destinations(st)[prefix]
+        if len(gateway_ids(key))<2:continue
+        if result.setdefault(key,n)!=n:result[key]=None
+    return result
 
 def gateways(st):
-    return {int(k) for k in (*st['rules'].values(),st['default']) if k is not None}
+    return {n for key in (*st.get('rules',{}).values(),st.get('default')) for n in gateway_ids(key)}
 
 def settings():
     # Миграция в памяти. Файл заменяется атомарно при следующем сохранении.
     return server_routes(json.loads(CONF.read_text()))
 def save(st):
+    need(not {'_healthy','_suspended','_dnsClosed'}.intersection(st),'Runtime snapshot')
     put(CONF,json.dumps(st,ensure_ascii=False,sort_keys=True)+'\n')
 def ifname(n): return 'mpawg'+str(n) if n else 'awg-link'
 def path(n): return ROOT/('n'+str(n))
@@ -172,15 +227,15 @@ def detach(n,ns):
     if path(n).exists():cmd('systemctl','disable','--now',unit)
     forwarding(n,True); host_policy(n,True)
     cmd('nft','delete','table','inet','mp_tunnel_'+str(n),soft=True)
+def client_prefix(name,st):
+    match=re.fullmatch(r'([A-Za-z][A-Za-z0-9]{1,9})-(.+)',name.strip())
+    if match and match[2].strip() and match[1].upper() in st['rules']:return match[1].upper()
+    return ''
+
 def classify(name,st):
-    name=name.strip()
-    if not name:return None
-    # Дефис в имени сам по себе не назначает маршрут. Известный код
-    # сохраняет свой выход даже при недоступности выбранного сервера.
-    match=re.fullmatch(r'([A-Za-z][A-Za-z0-9]{1,9})-(.+)',name)
-    if match and match[2].strip():
-        return st['rules'].get(match[1].upper(),st['default'])
-    return st['default']
+    if not name.strip():return None
+    return st['rules'].get(client_prefix(name,st),st['default'])
+
 def _named_peers():
     rows=json.loads(cmd('docker','exec',CT,'sh','-c','if test -s "$1"; then cat "$1"; else echo "[]"; fi','read',FOLDER+'/clientsTable',masked=True))
     allowed=cmd('docker','exec',CT,'awg','show',AWGIF,'allowed-ips',masked=True)
@@ -396,13 +451,15 @@ def client_rows(st):
     traffic,handshakes=usage.poll()
     missing=_xray_owners if not (_xray_meter and _xray_meter.ready) else ()
     rows=[]
+    active=applied_assignments(st)
     for addr in sorted(peers,key=ip.IPv4Address):
         name,key=peers[addr]
         # Server RX is the client's upload. Keep missing values distinct from zero.
         last=handshakes.get(key,(None,))[0]
         ref=_ref(key)
         paused=ref in st.get('paused',())
-        rows.append(dict(address=addr,name=name,ref=ref,paused=paused,serverId=classify(name,st),
+        route=classify(name,st)
+        rows.append(dict(address=addr,name=name,ref=ref,paused=paused,serverId=active.get(client_prefix(name,st),route) if name.strip() else None,
                          entry=st.get('clientEntries',{}).get(ref),
                          **usage.describe(ref,key in traffic,last,ref not in missing)))
     return rows
@@ -414,8 +471,9 @@ def exit_off(st,n):
 
 def assignments(st,peers):
     result={}
+    if gateway_groups(st):st=snapshot(st)
     for addr,(name,ident) in peers.items():
-        primary=gateway(st,classify(name,st))
+        primary=gateway(st,classify(name,st),client_prefix(name,st))
         # With site rules, retain the client's identity. Each matching rule
         # independently chooses its own eligible exit or rejects the traffic.
         blocked=ident in st.get('paused',()) or (not domain_enabled(st) and exit_off(st,primary))
@@ -426,12 +484,16 @@ def classifier(choices,panel=None):
     lines=['add table inet mp_select','delete table inet mp_select','table inet mp_select {',
            ' chain choose { type filter hook prerouting priority -151; policy accept;',
            f'  iifname != "{AWGIF}" return','  meta nfproto != ipv4 counter drop']
+    # Отдельный контекст NAT на каждый выход. Обратный пакет приходит
+    # с того же mpoutN. Для узла 0 и панели остаётся стандартная зона.
+    zones=[' chain sessions { type filter hook prerouting priority -300; policy accept;']
     checks=[' chain verify { type filter hook forward priority -31; policy accept;']
     nat=[' chain bind { type nat hook postrouting priority 89; policy accept;']
     permitted=sorted(str(ip.IPv4Address(addr)) for addr,n in choices.items() if n is not None)
     if panel and permitted:
         # Без маршрутизации по сайтам сохраняем те же ограничения по клиенту.
         target=f"ip saddr {{ {', '.join(permitted)} }} ip daddr {public_v4(panel)} tcp dport 443"
+        zones.append(f'  iifname "{AWGIF}" {target} return')
         lines.append(f'  {target} counter meta mark set {mark(PANEL)} return')
         checks.append(f'  iifname "{AWGIF}" {target} oifname "{b(PANEL)}" meta mark {mark(PANEL)} return')
         nat.append(f'  oifname "{b(PANEL)}" {target} snat ip to {stub(PANEL)}')
@@ -442,10 +504,21 @@ def classifier(choices,panel=None):
             lines.append('  '+test+' counter return')
             checks.append(f'  iifname "{AWGIF}" '+test+' oifname { "eth0", "eth1" } return')
         else:
+            zones.extend([f'  iifname "{AWGIF}" {test} ct zone set {49000+n}',
+                          f'  iifname "{b(n)}" ip daddr {stub(n)} ct zone set {49000+n}'])
             lines.append('  '+test+' counter meta mark set '+mark(n)+' return')
             checks.append(f'  iifname "{AWGIF}" '+test+' oifname "'+b(n)+'" meta mark '+mark(n)+' return')
             nat.append('  oifname "'+b(n)+'" '+test+' snat ip to '+stub(n))
-    return '\n'.join(lines+['  counter drop',' }']+checks+[f'  iifname "{AWGIF}" counter drop',' }']+nat+[' }','}',''])
+    # Ответы со старого выхода после смены маршрута или паузы отбрасываем.
+    for n in sorted(set(choices.values())-{None}):
+        sources=', '.join(str(ip.IPv4Address(key)) for key,v in choices.items() if v==n)
+        incoming='"'+b(n)+'"' if n else '{ "eth0", "eth1" }'
+        checks.append(f'  oifname "{AWGIF}" iifname {incoming} ip daddr {{ {sources} }} return')
+    if panel and permitted:checks.append(f'  oifname "{AWGIF}" iifname "{b(PANEL)}" ip daddr {{ {", ".join(permitted)} }} return')
+    checks.append(f'  oifname "{AWGIF}" counter drop')
+    zones+=[' }',' chain origin { type filter hook postrouting priority 110; policy accept;',
+            '  oifname { "eth0", "eth1" } ip saddr 10.222.0.0/16 counter drop']
+    return '\n'.join(lines+['  counter drop',' }']+checks+[f'  iifname "{AWGIF}" counter drop',' }']+nat+[' }']+zones+[' }','}',''])
 def guard_legacy(st,paths,port):
     if '0' in st['nodes']:
         c=json.loads(LEG.read_text())
@@ -522,11 +595,11 @@ def domain_item(raw,subdomains):
     return domain_name(value)
 
 def target_nodes(value):
-    if not isinstance(value,str) or len(value)>144:return ()
+    if not isinstance(value,str) or len(value)>145:return ()
     key,_,ids=value.partition(':')
     if key not in ('node','chain'):return ()
     ids,sep,delay=ids.partition('@')
-    if sep and (key!='chain' or delay not in ('120','300')):return ()
+    if sep and (key!='chain' or delay not in DELAY_SUFFIXES):return ()
     parts=ids.split(',')
     if (len(parts)==1)!=(key=='node'):return ()
     # Прямой выход допускается только последним, вне нумерации VPN-серверов.
@@ -556,8 +629,35 @@ def referenced_nodes(st):
     return reserve | {n for t in fixed_targets(st) for n in target_nodes(t)}
 
 def check_targets(st):
+    for p,key in destinations(st).items():
+        if not p and key is None:continue
+        if key is None and p in st.get('_suspended',()):continue
+        domain_check(configured(st,key),'Проверьте серверы и задержку. '+('Префикс '+p+'-' if p else 'Выход по умолчанию')+'.')
     domain_check(all(str(n) in st['nodes'] for n in referenced_nodes(st)),
                  'Один из выбранных серверов удалён. Проверьте приоритеты и правила.')
+
+def runtime_routes(st):
+    # Только для фонового применения уже записанных настроек. Не сохранять
+    # этот снимок. При редактировании и восстановлении проверка строгая.
+    suspended={p for p,k in destinations(st).items() if (p or k is not None) and not configured(st,k)}
+    missing={n for n in referenced_nodes(st) if str(n) not in st['nodes']}
+    if not (suspended or missing):return st
+    view=dict(st,_suspended=sorted(suspended),rules=dict(st['rules']))
+    for p in suspended:
+        if p:view['rules'][p]=None  # сохраняем сам префикс, чтобы не попасть на общий выход
+        else:view['default']=None
+    if missing:
+        d=separate_routes(st['domainRouting'])
+        def safe(t):return 'block' if missing.intersection(target_nodes(t)) else t
+        d=dict(d,**{k:safe(d[k]) for k in ('default','confirmed','unknown')})
+        d['rules']=[dict(r,target=safe(r['target'])) for r in d['rules']]
+        if not dns_auto(d):
+            dns=d['dns']
+            servers=[n for n in dns['servers'] if n not in missing]
+            if dns['servers'] and not servers:view['_dnsClosed']=True
+            d['dns']=dict(servers=servers,delay=dns['delay'] if servers else 60)
+        view['domainRouting']=d
+    return view
 
 def _identity(n,row):
     # A replacement cannot inherit the last successful probe of the old exit.
@@ -566,6 +666,7 @@ def _identity(n,row):
 
 def monitored(st):
     expected={n for t in fixed_targets(st,active_only=True) for n in target_nodes(t)} if domain_enabled(st) else set()
+    for ids in gateway_groups(st).values():expected.update(ids)
     expected.update(int(k) for k,v in st.get('nodes',{}).items() if v.get('imported'))
     return {n for n in expected if not exit_off(st,n)}
 
@@ -578,9 +679,18 @@ recheck=threading.Event()
 CHECK_SECONDS=30
 START_RETRY=5
 RETURN_SECONDS=120
-DELAYS=(60,120,300)
+DELAYS=tuple(range(60,1801,60))
+# Одна минута всегда записывается без суффикса.
+DELAY_SUFFIXES=frozenset(map(str,DELAYS[1:]))
 def target_delay(t):
     return int(t.partition('@')[2] or '60') if target_nodes(t) else 60
+
+def down_seconds(row):
+    # От первого отрицательного ответа до последнего подтверждённого замера.
+    return 0 if row['good'] else row['at']-row['since']
+
+def threshold_reached(row,delay):
+    return down_seconds(row)>=delay or row['recovering_from']>=delay
 
 class ExitHealth:
     """Timers depend on elapsed monotonic time, never on number of clicks or polls."""
@@ -592,37 +702,43 @@ class ExitHealth:
         self.lock=threading.RLock()
     def record(self,n,row,external):
         key=_identity(n,row)
-        now=self.clock()
         with self.lock:
+            now=self.clock()
             old=self.rows.get(n)
-            if not old or old['key']!=key or now-old['at']>95:old=None
+            if old and old['key']!=key:old=None
+            # Пропуск наблюдений не равен перезапуску сервера. Сохраняем
+            # факт обрыва, но время без замеров не засчитываем в стабильность.
+            continuous=old and now-old['at']<=95
             # No recovery delay until this instance has actually worked.
             # Historical timestamps are for display only.
             confirmed=bool(old and old['confirmed'])
             good=bool(external)
             if good and isinstance(external,str):self.times.setdefault(key,{})['lastOk']=int(time.time())
-            since=old['since'] if old and good==old['good'] else now
+            since=old['since'] if continuous and good==old['good'] else now
             stable=now-since
-            eligible=set(old['eligible'] if old else ())
-            if good and (not confirmed or stable>=RETURN_SECONDS):eligible.update(DELAYS)
-            if not good:eligible={t for t in eligible if stable<t}
-            # Для прямого резерва нужен подтверждённый сбой. При запуске,
-            # смене сервера или пропуске проверок отсутствие данных не даёт
-            # разрешения. После сбоя ждём устойчивого возврата приоритета.
-            failed=set(old['failed'] if old else ())
-            if not good:failed.update(t for t in DELAYS if stable>=t)
-            failed.difference_update(eligible)
-            self.rows[n]=dict(key=key,at=now,good=good,confirmed=confirmed or good,since=since,
-                              eligible=frozenset(eligible),failed=frozenset(failed),
+            # Правила читают один и тот же интервал сбоя. Пока связь не
+            # устоялась, помним длительность предыдущего обрыва для возврата
+            # приоритета. Отдельные периоды недоступности не складываем.
+            prior=old['recovering_from'] if old else 0
+            if good and (not confirmed or stable>=RETURN_SECONDS):prior=0
+            elif good and old:prior=max(prior,down_seconds(old),1 if not old['good'] else 0)
+            self.rows[n]=dict(key=key,at=now,good=good,confirmed=confirmed or good,since=since,recovering_from=prior,
                               ip=external or (old and old['ip']))
     def read(self,n,row,delay=60):
         with self.lock:res=self.rows.get(n)
         if not res or res['key']!=_identity(n,row):return 'pending',None
         now=self.clock()
-        if now-res['at']>95:return 'down',None
+        if now-res['at']>95:return 'stale',None
         if not res['confirmed'] and now-res['since']<CHECK_SECONDS:return 'pending',None
-        if res['good']:return ('up' if delay in res['eligible'] else 'recovering'),res['ip']
-        return ('checking' if delay in res['eligible'] else 'down'),res['ip']
+        allowed=res['confirmed'] and not threshold_reached(res,delay)
+        if res['good']:return ('up' if allowed else 'recovering'),res['ip']
+        return ('checking' if allowed else 'down'),res['ip']
+    def downtime(self,n,row):
+        with self.lock:
+            r=self.rows.get(n)
+            if r and not r['good'] and self.clock()-r['at']<=95 and r['key']==_identity(n,row):
+                return int(down_seconds(r))
+        return None
     # Display history only. Restoring it must never make an exit eligible.
     def history(self,n,row,*,handshake=None):
         key=_identity(n,row)
@@ -658,6 +774,7 @@ class ExitHealth:
 health=ExitHealth()
 dns_health=ExitHealth()
 _applied={}
+_broken_bridges=set()
 def dns_order(st):
     # Older installations have no creation dates. Adopt numeric slot order
     # once, then append registrations, including reuse of lower slot numbers.
@@ -717,53 +834,116 @@ def dns_probe(n):
     except (OSError,ValueError,KeyError,AttributeError,RuntimeError):return False
 
 def dns_key(primary,policy):
-    if policy.get('mode')=='auto':return ('dns-auto',primary)
-    return ('dns',primary,tuple(policy['servers']),policy['delay'])
+    return ('dns',primary)
 
-def applied_dns(st,primary):
-    if primary is None:return None
+def applied_dns(st,primary,prefix=None):
+    if primary is None or st.get('_dnsClosed'):return None
     policy=dns_policy(st)
-    n=_applied.get(dns_key(primary,policy)) if policy else primary
+    key=('resolver',prefix) if prefix is not None else dns_key(primary,policy)
+    n=_applied.get(key) if policy else primary
     return None if exit_off(st,n) else n
 
-def dns_node(st,primary):
-    if type(primary) is not int or not 0<=primary<=220:return None
+def dns_node(st,primary,prefix=None):
+    if st.get('_dnsClosed') or type(primary) is not int or not 0<=primary<=220:return None
     policy=dns_policy(st)
-    if not policy:return None if exit_off(st,primary) else primary
+    if not policy:
+        return None if exit_off(st,primary) or primary in st.get('_healthy',{}).get('unusable',()) else primary
     order=(primary,*(n for n in policy['servers'] if n!=primary))
     if any(type(n) is not int or not 0<=n<=220 or str(n) not in st['nodes'] for n in order):return None
     live=snapshot(st)['_healthy']['dns']
-    return select_available(live,dns_key(primary,policy),order,policy['delay'],st)
+    key=('resolver',prefix) if prefix is not None else dns_key(primary,policy)
+    return select_available(live,key,order,policy['delay'],st)
 
-def select_available(live,key,ids,delay,st):
-    previous=_applied.get(key,ids[0])
-    # Keep a previously selected path while its failure timer runs. A new
-    # selection always needs a successful probe, even if a different path
-    # is still within its own grace period.
-    return next((n for n in ids if not exit_off(st,n) and n in live[delay] and (n==previous or n in live['responding'])),None)
+def direct_scope(ids,st):
+    # Действующий прямой резерв переживает включение прежнего узла.
+    # Новые узлы и заменённые профили требуют подтверждения сбоя заново.
+    return frozenset(_identity(n,st['nodes'][str(n)]) for n in ids)
+
+def select_available(live,key,ids,delay,st,*,direct=False):
+    # Один отсчёт на узел. Льготное время имеет только уже применённый
+    # выход. Изменение таймера не возвращает трафик на молчащий сервер.
+    applied=live.get('previous',_applied)
+    previous=applied.get(key)
+    samples=live['samples']
+    def sample(n):
+        r=samples.get(n)
+        if r and r['confirmed'] and not exit_off(st,n):return r
+    old=sample(previous) if previous in ids else None
+    keep=old and (old['good'] or down_seconds(old)<delay)
+    # Последний положительный ответ без свежего замера допустим только
+    # для прежнего активного выхода. Новым назначениям он не предлагается.
+    if previous in ids and previous in live.get('held',()) and not exit_off(st,previous):keep=True
+    if direct and previous==DIRECT:
+        keep=direct_scope(ids,st)<=applied.get(('direct',key),frozenset())
+    for n in ids:
+        if keep and n==previous:return previous
+        r=sample(n)
+        if r and r['good'] and (not keep or (old and not old['good']) or not r['recovering_from']):return n
+    if direct and (keep or all(exit_off(st,n) or (n in samples and
+            down_seconds(samples[n])>=delay) for n in ids)):return DIRECT
+    return None
 
 def observed(tracker,expected,st):
+    # Снимок ссылок на неизменяемые результаты. Атрибуты правил и клиентов
+    # не сбрасывают историю и не создают новых сетевых проверок.
     with tracker.lock:
-        live={delay:frozenset(n for n in expected if str(n) in st['nodes'] and
-              tracker.read(n,st['nodes'][str(n)],delay)[0] in ('up','checking')) for delay in DELAYS}
-        live['responding']=frozenset(n for n in expected if str(n) in st['nodes'] and
-            tracker.read(n,st['nodes'][str(n)],300)[0]=='up')
-        default=st.get('domainRouting',{}).get('default')
-        if tracker is health and direct_reserve(default):
-            delay=target_delay(default)
-            now=tracker.clock()
-            live['failed']=frozenset(n for n in target_nodes(default) if n in expected and
-                (res:=tracker.rows.get(n)) and str(n) in st['nodes'] and res['key']==_identity(n,st['nodes'][str(n)])
-                and now-res['at']<=95 and delay in res['failed'])
-    return live
+        now=tracker.clock()
+        samples={}
+        held=set()
+        for n in expected:
+            r=tracker.rows.get(n)
+            if not r or str(n) not in st['nodes'] or r['key']!=_identity(n,st['nodes'][str(n)]):continue
+            if now-r['at']<=95:samples[n]=r
+            elif r['good']:held.add(n)
+        return dict(previous=dict(_applied),samples=samples,held=held)
 
-def snapshot(st):
-    # Both listeners and all rules in this transaction use the same decision.
-    if '_healthy' in st:return st
+def site_key(rule):
+    return ('site',rule['list'],rule['client'])
+
+def site_targets(st):
+    if not domain_enabled(st):return {}
+    d=separate_routes(st['domainRouting'])
+    return {**{k:d[k] for k in ('default','confirmed','unknown')},
+            **{site_key(r):r['target'] for r in domain_order(d)}}
+
+def routing_health(st):
+    live=snapshot(st)['_healthy']
+    chosen={('base',p):n for p,n in live['assigned'].items()}
+    chosen.update(live['sites'])
+    if live['sites'].get('default')==DIRECT:
+        chosen['direct','default']=direct_scope(target_nodes(st['domainRouting']['default']),st)
+    policy=dns_policy(st)
+    if policy:
+        for p,n in live['assigned'].items():
+            primary=n if n is not None else gateway_ids(destinations(st)[p])[0]
+            chosen[('resolver',p)]=dns_node(st,primary,p)
+    return chosen
+
+def snapshot(st,*,previous=None,unusable=None):
+    if '_healthy' in st and previous is None and unusable is None:return st
+    if unusable is None:unusable=_broken_bridges
     live=observed(health,monitored(st),st)
+    st=dict(st,_healthy=live)
+    if previous is not None:live['previous']=previous
+    live.update(assigned={},gateways={},sites={},unusable=set(unusable))
+    live['held'].difference_update(unusable)
+    for n in unusable:live['samples'].pop(n,None)
+    for prefix,key in destinations(st).items():
+        if not configured(st,key):continue
+        ids=gateway_ids(key)
+        if len(ids)==1:n=ids[0] if ids[0] not in unusable and not exit_off(st,ids[0]) else None
+        else:
+            n=select_available(live,('base',prefix),ids,target_delay(key),st)
+            if live['gateways'].setdefault(key,n)!=n:live['gateways'][key]=None
+        live['assigned'][prefix]=n
+    for slot,t in site_targets(st).items():
+        if target_nodes(t):live['sites'][slot]=route_node(st,t,None,slot)
     if dns_policy(st):
-        live['dns']=observed(dns_health,dns_nodes(st),st)
-    return dict(st,_healthy=live)
+        dns=live['dns']=observed(dns_health,dns_nodes(st),st)
+        dns['previous']=live['previous']
+        dns['held'].difference_update(unusable)
+        for n in unusable:dns['samples'].pop(n,None)
+    return st
 
 def watch_exits():
     _watch(health,checked_exits,lambda n,row:external_ip(n,None if row.get('imported') else row['ip']))
@@ -772,7 +952,7 @@ def watch_dns():
     _watch(dns_health,dns_nodes,lambda n,row:dns_probe(n))
 
 def _watch(tracker,select_nodes,probe):
-    from concurrent.futures import ThreadPoolExecutor,as_completed
+    from concurrent.futures import ThreadPoolExecutor,as_completed,TimeoutError as BatchTimeout
     def check(n,row):
         try:
             if tracker is health and n and not (Path('/sys/class/net')/a(n)).exists():return None
@@ -780,7 +960,9 @@ def _watch(tracker,select_nodes,probe):
             return probe(n,row)
         except Exception:return None
     due={}
-    with ThreadPoolExecutor(max_workers=16) as pool:
+    batch={}
+    limit=16
+    with ThreadPoolExecutor(max_workers=limit) as pool:
         while True:
             try:
                 st=settings()
@@ -790,21 +972,31 @@ def _watch(tracker,select_nodes,probe):
                     prior=due.pop(n)
                     with tracker.lock:
                         if tracker.generation[n]==prior[2]:tracker.forget(n)
-                batch={}
+                # Не ставим весь список в очередь за медленными узлами.
+                # На каждом проходе возвращаем свободные места уже работающим
+                # выходам и заново проверяем состав и поколения профилей.
+                active={item[0] for item in batch.values()}
+                todo=[]
                 for n,row in nodes.items():
+                    if n in active:continue
                     key=_identity(n,row)
                     with tracker.lock:
                         generation=tracker.generation[n]
                         previous=tracker.rows.get(n)
                     fresh=n not in due or due[n][0]!=key or due[n][2]!=generation
                     if not fresh and now<due[n][1]:continue
-                    due[n]=(key,now+CHECK_SECONDS,generation)
-                    batch[pool.submit(check,n,row)]=(n,row,previous)
-                # Один медленный выход не задерживает готовые ответы других серверов.
-                for future in as_completed(batch):
-                    n,row,previous=batch[future]
+                    healthy=previous and previous['good'] and previous['key']==key
+                    todo.append((not healthy,0 if fresh else due[n][1],n,key,generation,previous))
+                free=limit-len(batch)
+                for _,_,n,key,generation,previous in sorted(todo)[:free]:
+                    row=nodes[n]
+                    scheduled=due[n]=(key,now+CHECK_SECONDS,generation)
+                    batch[pool.submit(check,n,row)]=(n,row,previous,scheduled)
+                for future in as_completed(tuple(batch),timeout=1):
+                    n,row,previous,scheduled=batch.pop(future)
+                    if due.get(n)!=scheduled:continue
                     result=future.result()
-                    key,next_at,generation=due[n]
+                    key,next_at,generation=scheduled
                     current=settings()['nodes'].get(str(n))
                     if current is None or current.get('disabled') or _identity(n,current)!=key:continue
                     with tracker.lock:
@@ -815,8 +1007,12 @@ def _watch(tracker,select_nodes,probe):
                         current=tracker.rows[n]
                         if not result and tracker.read(n,row)[0]=='pending':
                             due[n]=(key,min(next_at,time.monotonic()+START_RETRY),generation)
-                        if not previous or previous['good']!=current['good'] or previous['eligible']!=current['eligible'] or previous['failed']!=current['failed']:
+                        if (not previous or previous['good']!=current['good'] or
+                            down_seconds(previous)//60!=down_seconds(current)//60 or
+                            previous['recovering_from']!=current['recovering_from']):
                             recheck.set()
+                if len(todo)>free:continue
+            except BatchTimeout:continue
             except Exception:pass
             time.sleep(2)
 
@@ -855,7 +1051,7 @@ def domain_settings(d):
                      (dns['servers'] or dns['delay']==60) and
                      all(type(n) is int and 0<=n<=220 for n in dns['servers']) and
                      len(set(dns['servers']))==len(dns['servers']),
-                     'Для DNS выберите разные резервные серверы и задержку 1, 2 или 5 минут.')
+                     'Для DNS выберите разные резервные серверы и задержку от 1 до 30 минут.')
     if 'confirmed' in d:
         domain_check(domain_target(d['confirmed']))
     if 'ipPolicy' in d:
@@ -928,7 +1124,8 @@ def domain_matchers(d):
         result[group['id']]=match
     return result
 
-def domain_decision(d,client,hostname,destination=''):
+def domain_decision(d,client,hostname,destination='',*,with_slot=False):
+    def result(t,label,slot):return (t,label,slot) if with_slot else (t,label)
     # No external DNS lookup: the browser may be using a different resolver.
     name=hostname.strip()
     domain_check(isinstance(destination,str),'Укажите IPv4 назначения.')
@@ -946,53 +1143,131 @@ def domain_decision(d,client,hostname,destination=''):
         if ((addr and any(addr in ip.IPv4Network(net) for net in m.get('ip_cidr',()))) or
             (name and (name in m.get('domain',()) or
                        any(name==v or name.endswith('.'+v) for v in m.get('domain_suffix',()))))):
-            return rule['target'],groups[rule['list']]['name']
-    if 'ipPolicy' in d:return d['ipPolicy']['uncertain'],None
-    return d['default' if name else 'unknown'],None
+            return result(rule['target'],groups[rule['list']]['name'],site_key(rule))
+    slot='default' if name else 'unknown'
+    return result(separate_routes(d)[slot],None,slot)
 
 def domain_order(d):
     # Never let an old direct exception or a shared CDN address bypass verification.
     rules=(r for r in d['rules'] if r.get('enabled',True) and r['target']!='paused' and ('ipPolicy' not in d or r['target']!='direct'))
     return sorted(rules,key=lambda r:not r['client'])
 
-def route_node(st,target,client):
+def route_node(st,target,client,slot=None):
     if target=='client':n=client
     elif target=='direct':n=DIRECT
     elif target_nodes(target):
         ids=target_nodes(target)
         if not all(str(i) in st['nodes'] for i in ids):return None
         live=snapshot(st)['_healthy']
-        n=select_available(live,target,ids,target_delay(target),st)
-        if (n is None and direct_reserve(target) and target==st['domainRouting']['default'] and
-                all(exit_off(st,i) or i in live.get('failed',()) for i in ids)):
-            n=DIRECT
+        if slot is None:
+            keys=[k for k,t in site_targets(st).items() if t==target]
+            slot=keys[0] if len(keys)==1 else target
+        n=select_available(live,slot,ids,target_delay(target),st,
+                           direct=direct_reserve(target) and target==st['domainRouting']['default'])
     else:n=None
     if n is not None:
         need(type(n) is int and (0<=n<=220 or n==DIRECT and (target=='direct' or direct_reserve(target))),'Node ID')
-    return None if exit_off(st,n) else n
+    return None if exit_off(st,n) or n in st.get('_healthy',{}).get('unusable',()) else n
 
-def domain_config(st,peers):
+def dns_primary(st,name,primary):
+    # При полном отказе группы у DNS остаётся собственный резерв.
+    # Без политики DNS недоступный шлюз использовать нельзя.
+    if primary is None and dns_policy(st):
+        key=classify(name,st)
+        if configured(st,key):return gateway_ids(key)[0]
+    return primary
+
+class SwitchPlan:
+    """Неизменяемые ограничения sing-box и отдельно выбор внутри каждого списка."""
+    def __init__(self):
+        self.groups={}
+        self.selected={}
+        self.tags={}
+        self.exits=set()
+        self.guards=set()
+        self.http=set()
+        self.limited=False
+        self.dns={}
+    def select(self,slot,options,value):
+        allowed=sorted(set(options)-{'closed'})
+        if not allowed:return 'closed'
+        tag=self.tags.setdefault(slot,'path'+str(len(self.tags)))
+        group={'type':'selector','tag':tag,'outbounds':['closed',*allowed],'interrupt_exist_connections':True}
+        domain_check(self.groups.setdefault(tag,group)==group and value in group['outbounds']
+                     and self.selected.setdefault(tag,value)==value)
+        return tag
+    def route(self,st,slot,target,owner,client,current,guard,unknown):
+        prefix=client_prefix(owner,st)
+        primary=gateway_ids(classify(owner,st))
+        if target=='client':
+            ids=primary
+            slot=('base',prefix)
+        elif target=='dns':
+            policy=dns_policy(st)
+            ids=(*primary,*(policy['servers'] if policy else ()))
+            slot=('resolver',prefix)
+        else:
+            ids=target_nodes(target)
+        options={'exit'+str(n) for n in ids}
+        self.exits.update(ids)
+        if target=='direct' or direct_reserve(target):
+            if guard:
+                # Сомнительное имя всегда передаём проверяющему процессу.
+                # Закрытый шлюз обозначен None и не разрешает обход через панель.
+                stem='ech-unknown-' if unknown else 'ech-'
+                stem+=str(DIRECT)+'-'
+                guards={stem+str(n) for n in (*primary,None)}
+                self.guards.update(guards)
+                options.update(guards)
+                slot=('guard',slot,prefix)
+            else:
+                options.add('exit'+str(DIRECT))
+                self.exits.add(DIRECT)
+        if current is None:choice='closed'
+        elif isinstance(current,tuple):choice=stem+str(current[1])
+        else:choice='exit'+str(current)
+        tag=self.select(slot,options,choice)
+        if target=='dns':self.dns[prefix]=tag
+        return tag
+    def compile(self,raw):
+        model=json.loads(raw)
+        # Исключаем только текущий выбор. Смена владельца, адреса,
+        # допуска или состава списка требует обычной полной проверки.
+        self.signature=R.hashof(raw.encode())
+        for out in model['outbounds']:
+            if out['type']=='selector':out['default']=self.selected[out['tag']]
+        return json.dumps(model,separators=(',',':'))
+
+def domain_config(st,peers,plan=None):
     st=snapshot(st)
     d=separate_routes(domain_settings(st['domainRouting']))
     choices=assignments(st,peers)
     matches=domain_matchers(d)
-    permitted={str(ip.IPv4Address(a)):n for a,n in choices.items() if n is not None}
+    # Потеря всех выходов группы закрывает действие «маршрут клиента».
+    # Сам клиент сохраняет отдельные правила сайтов. Пауза и явный запрет
+    # исключают клиента целиком, как и до появления резервов.
+    permitted={str(ip.IPv4Address(a)):n for a,n in choices.items() if n is not None or
+               (peers[a][1] not in st.get('paused',()) and configured(st,classify(peers[a][0],st)))}
     exits=set();rules=[];guards=set()
     guard=d['enabled'] and d.get('ech',True)
     reject=dict(action='reject',method='drop')
-    def routes(target,who='',**match):
+    def routes(target,who='',slot=None,**match):
         sources={}
         for addr,client in permitted.items():
             if who and peers[addr][1]!=who:continue
-            n=dns_node(st,client) if target=='dns' else route_node(st,target,client)
+            n=dns_node(st,dns_primary(st,peers[addr][0],client),client_prefix(peers[addr][0],st)) if target=='dns' else route_node(st,target,client,slot)
             if n==DIRECT and guard:
                 # Unique hand-off per client's actual gateway. Never let
                 # another owner's fallback or a direct dial replace it.
                 n=('ech',route_node(st,'client',client))
+            if plan and target!='block':
+                n=plan.route(st,slot,target,peers[addr][0],client,n,guard,not match)
             sources.setdefault(n,[]).append(addr+'/32')
         for n,addresses in sources.items():
             action=reject
-            if isinstance(n,tuple):
+            if isinstance(n,str):
+                action=dict(action='route',outbound=n)
+            elif isinstance(n,tuple):
                 client=n[1]
                 if client is None or (type(client) is int and 0<=client<=220 and str(client) in st['nodes']):
                     # If sniffing timed out before a name could be matched,
@@ -1011,25 +1286,56 @@ def domain_config(st,peers):
     rules.extend([dict(network='tcp',action='sniff',sniffer=['http','tls'],timeout='750ms'),
                   dict(network='udp',port=443,action='sniff',sniffer=['quic'],timeout='750ms')])
     for rule in domain_order(d):
-        routes(rule['target'],rule['client'],**matches[rule['list']])
+        routes(rule['target'],rule['client'],site_key(rule),**matches[rule['list']])
     outs=[]
     # First consume all visible names. The HTTP sniffer strips numeric hosts,
     # so absence of a name is never itself proof of an IP.
-    routes(d['default'],domain_regex=['.+'])
-    if d['confirmed']!=d['unknown']:
+    routes(d['default'],slot='default',domain_regex=['.+'])
+    # Одинаковые списки после редактирования могут пока использовать
+    # разные выходы. Учитываем решения обоих назначений по отдельности.
+    sites=st['_healthy']['sites']
+    if (d['confirmed']!=d['unknown'] or sites.get('confirmed')!=sites.get('unknown')
+            or plan and len(target_nodes(d['confirmed']))>1):
         groups={}
         for addr,client in permitted.items():
-            pair=tuple(route_node(st,d[k],client) for k in ('confirmed','unknown'))
-            if pair[0]!=pair[1]:groups.setdefault(pair,[]).append(addr+'/32')
-        for (yes,no),addresses in groups.items():
-            tag='http-ip-'+str(yes)+'-'+str(no)
-            # Loopback port and one-time credentials are filled only at launch.
-            outs.append(dict(type='socks',tag=tag,server='127.0.0.1',server_port=1,
-                             version='5',username=tag,password='pending',network='tcp'))
+            pair=tuple(route_node(st,d[k],client,k) for k in ('confirmed','unknown'))
+            if pair[0]==pair[1] and not plan:continue
+            tag='http-ip-'+str(pair[0])+'-'+str(pair[1])
+            if plan:
+                # HTTP проверяет числовой Host. Допускаются только пары
+                # из двух настроенных множеств, никогда прямой DNS.
+                name=peers[addr][0]
+                def values(t):
+                    if t=='direct':return (DIRECT,)
+                    ids=gateway_ids(classify(name,st)) if t=='client' else target_nodes(t)
+                    return (*ids,None)
+                confirmed,unknown=values(d['confirmed']),values(d['unknown'])
+                choices={'http-ip-'+str(i)+'-'+str(j) for i in confirmed for j in unknown if i!=j}
+                common=set(confirmed).intersection(unknown)-{None}
+                choices.update('exit'+str(n) for n in common)
+                if pair[0]==pair[1]:tag='closed' if pair[0] is None else 'exit'+str(pair[0])
+                # Одной паре списков из 32 серверов хватает места целиком.
+                # Не создаём неограниченное число обработчиков на всех клиентов.
+                if len(plan.http | choices)>1200:
+                    plan.limited=True
+                    choices={tag}
+                plan.http.update(v for v in choices if v.startswith('http-ip-'))
+                plan.exits.update(common)
+                tag=plan.select(('http',client_prefix(name,st)),choices,tag)
+            groups.setdefault(tag,[]).append(addr+'/32')
+        for tag,addresses in groups.items():
             rules.append(dict(network='tcp',protocol='http',source_ip_cidr=sorted(addresses),
                               action='route',outbound=tag))
-    routes(d['unknown'])
+        for tag in sorted(plan.http if plan else groups):
+            outs.append(dict(type='socks',tag=tag,server='127.0.0.1',server_port=1,
+                             version='5',username=tag,password='pending',network='tcp'))
+    routes(d['unknown'],slot='unknown')
     rules.append(reject)
+    if plan:
+        guards.update(plan.guards)
+        exits.update(plan.exits)
+        outs.insert(0,dict(tag='closed',type='block'))
+        outs.extend(plan.groups.values())
     for tag in sorted(guards):
         outs.append(dict(type='socks',tag=tag,server='127.0.0.1',server_port=1,
                          version='5',username=tag,password='pending',
@@ -1141,7 +1447,7 @@ def panel_link(pid,ns,address):
         print('MyProxy: не удалось подготовить доступ к панели через Amnezia',flush=True)
         return None
 
-def panel_routes(model,address,xray=False):
+def panel_routes(model,address,xray=False,plan=None):
     """Доставляем локально только уже разрешённые правилами подключения."""
     if not address:return False
     address=public_v4(address)
@@ -1154,8 +1460,13 @@ def panel_routes(model,address,xray=False):
         if (rule.get('action')=='route' and 'port' not in rule and 'protocol' not in rule
                 and not rule['outbound'].endswith('-None')):
             match={k:v for k,v in rule.items() if k not in ('action','outbound')}
+            tag='panel'
+            if plan:
+                selected=plan.selected.get(rule['outbound'],rule['outbound'])
+                closed=selected=='closed' or selected.endswith('-None')
+                tag=plan.select(('panel',rule['outbound']),['panel'],'closed' if closed else 'panel')
             rules.append(dict(type='logical',mode='and',rules=[dest,match],action='route',
-                              outbound='panel',override_address=address,override_port=443))
+                              outbound=tag,override_address=address,override_port=443))
             added=True
         rules.append(rule)
     if not added:return False
@@ -1164,7 +1475,11 @@ def panel_routes(model,address,xray=False):
     out=dict(type='direct',tag='panel',routing_mark=int(mark(PANEL)),
              inet4_bind_address=address if xray else stub(PANEL))
     if not xray:out['bind_interface']=b(PANEL)
-    candidate=dict(model,route=dict(model['route'],rules=rules),outbounds=[*model['outbounds'],out])
+    extra=[out]
+    if plan:
+        known={o['tag'] for o in model['outbounds']}
+        extra.extend(v for k,v in plan.groups.items() if k not in known)
+    candidate=dict(model,route=dict(model['route'],rules=rules),outbounds=[*model['outbounds'],*extra])
     if len(json.dumps(candidate,separators=(',',':')))>4_000_000:
         print('MyProxy: для доступа к панели через VPN не хватает места в правилах',flush=True)
         return False
@@ -1609,6 +1924,11 @@ def http_worker():
         # Bind each outgoing socket strictly, even after an interface disappears.
         if settings.get('bindings') is None:
             for node in {n for _,yes,no in passwords.values() for n in (yes,no) if n is not None}:
+                if node not in (0,DIRECT):
+                    # Выключенный резерв может не иметь моста при запуске.
+                    # При передаче соединения bound_socket обязателен всегда.
+                    try:socket.if_nametoindex(b(node))
+                    except OSError:continue
                 bound_socket(node).close()
         server=await asyncio.start_server(handle,'127.0.0.1',0,limit=_HTTP_LIMIT)
         print(server.sockets[0].getsockname()[1],flush=True)
@@ -1654,6 +1974,7 @@ def http_start(ns,raw,*,direct_unknown=False,bindings=None):
 _http_proc=None
 _domain_proc=None
 _domain_key=None
+_domain_plan=None
 def domain_wan():return ROOT/'domain-wan'
 def domain_running():
     return (_domain_proc is not None and _domain_proc.poll() is None and
@@ -1663,7 +1984,8 @@ def domain_ready(ns):
     return domain_running() and cmd(*ns,'ip','link','show','dev',DOMAIN_DEVICE,soft=True) is not None
 
 def stop_domains():
-    global _domain_proc,_domain_key,_http_proc
+    global _domain_proc,_domain_key,_http_proc,_domain_plan
+    _domain_plan=None
     for proc in (_domain_proc,_http_proc):
         if proc is None or proc.poll() is not None:continue
         proc.terminate()
@@ -1696,8 +2018,7 @@ def domain_policy(ns,remove=False):
 def domain_start(exe,ns,raw):
     import tempfile
     global _domain_proc
-    # The config is passed without an on-disk pathname, environment variable,
-    # API or listener. The process joins only the ingress network namespace.
+    # Конфигурация и ключ локального управления передаются только через stdin.
     with tempfile.TemporaryFile() as f:
         f.write(raw.encode());f.seek(0)
         _domain_proc=subprocess.Popen([*ns,'setpriv','--reuid=nobody','--regid=nogroup','--clear-groups',
@@ -1714,8 +2035,49 @@ def domain_start(exe,ns,raw):
     stop_domains()
     raise DomainError('Не запустился sing-box. Проверьте доступ к TUN и утилиту setpriv на сервере.')
 
+# sing-box 1.14.9, daemon/started_service.proto. Изолированный процесс
+# входит только в нужное сетевое пространство. Ключ не попадает в argv.
+_SWITCH_RPC=r"""
+import http.client,json,socket,sys
+if len(sys.argv)==1:
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1',0))
+        print(sock.getsockname()[1])
+else:
+    port,secret,changes=json.load(sys.stdin)
+    conn=http.client.HTTPConnection('127.0.0.1',port,timeout=1)
+    for group,tag in changes:
+        a=group.encode('ascii')
+        b=tag.encode('ascii')
+        if max(len(a),len(b))>127:raise ValueError()
+        data=bytes([10,len(a)])+a+bytes([18,len(b)])+b
+        conn.request('POST','/daemon.StartedService/SelectOutbound',b'\0'+len(data).to_bytes(4,'big')+data,
+                     {'Content-Type':'application/grpc-web+proto','Authorization':'Bearer '+secret})
+        with conn.getresponse() as res:
+            if res.status!=200 or res.read(256)!=bytes(5)+b'\x80\0\0\0\x10grpc-status: 0\r\n':raise ValueError()
+    conn.close()
+"""
+
+def switch_rpc(ns,payload=None):
+    args=[*ns,'setpriv','--reuid=nobody','--regid=nogroup','--clear-groups','--no-new-privs',
+          sys.executable,'-I','-B','-S','-c',_SWITCH_RPC]
+    if payload is None:return int(cmd(*args,masked=True,timeout=3))
+    cmd(*args,'select',data=json.dumps(payload),masked=True,timeout=4)
+
+def switch_live(ns,old,plan):
+    if not old or old.signature!=plan.signature:return False
+    changes=[(k,v) for k,v in plan.selected.items() if old.selected.get(k)!=v]
+    if changes:
+        # При ошибке отдельного вызова конфигурация может быть применена
+        # частично. Вызывающий код закроет вход и загрузит проверенный снимок.
+        changes.sort(key=lambda item:item[1]!='closed')
+        try:switch_rpc(ns,(old.port,old.secret,changes))
+        except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired):return False
+    old.selected=plan.selected
+    return True
+
 def apply_domains(st,pid,ns,peers,panel=None):
-    global _domain_key
+    global _domain_key,_domain_plan
     raw,permitted,direct=domain_config(st,peers)
     if panel:
         model=json.loads(raw)
@@ -1723,34 +2085,88 @@ def apply_domains(st,pid,ns,peers,panel=None):
     data=domain_classifier(permitted)
     nft(data,ns,check=True)
     key=(pid,R.hashof(raw.encode()),tuple(sorted((addr,peers[addr][1]) for addr in permitted)))
-    restart=key!=_domain_key or not domain_ready(ns)
+    ready=domain_ready(ns)
+    repaired=_broken_bridges-st['_healthy']['unusable']
+    restart=key!=_domain_key or not ready or (_domain_plan is None and bool(repaired))
+    def prepare_paths(use_direct):
+        if use_direct:
+            wan,addr=R.route('-4','1.1.1.1')
+            guard=direct_guard(wan,addr)
+            if domain_wan().exists() and domain_wan().read_text()!=wan:remove_direct(ns)
+            put(domain_wan(),wan)
+            nft(guard)
+            attach(DIRECT,pid,ns,wan)
+        else:remove_direct(ns)
+    def activate():
+        domain_policy(ns)
+        need(domain_ready(ns),'Domain router')
+        nft(data,ns)
+    plan=None
     if restart:
-        # Initial activation, a changed peer or a dead proxy must never leave
-        # a usable forwarding rule from the previous policy.
+        plan=SwitchPlan()
+        try:
+            stable,_,direct=domain_config(st,peers,plan)
+            if panel:
+                model=json.loads(stable)
+                if panel_routes(model,panel,plan=plan):stable=json.dumps(model,sort_keys=True,separators=(',',':'))
+            compiled=plan.compile(stable)
+        except DomainError:
+            plan=None
+        if (ready and _domain_key and key[::2]==_domain_key[::2] and plan and
+                _domain_plan and _domain_plan.signature==plan.signature):
+            # Состав клиентов и разрешения прежние. Меняем выбор последним,
+            # когда все сетевые операции, способные помешать откату, прошли.
+            prepare_paths(_domain_plan.direct)
+            activate()
+            _domain_key=None
+            try:
+                if switch_live(ns,_domain_plan,plan):
+                    _domain_key=key
+                    return
+            finally:
+                # Частичное управление исключает повторное использование
+                # старого снимка даже при ошибке следующей команды nft.
+                if _domain_key is None:stop_domains()
+    if restart:
         nft(classifier({}),ns)
         stop_domains()
         exe=domain_binary()
-        if cmd(exe,'check','-c','stdin',data=raw,masked=True,timeout=12,soft=True) is None:
+        if plan:
+            try:
+                import secrets
+                plan.port=switch_rpc(ns)
+                plan.secret=secrets.token_hex(32)
+                model=json.loads(compiled)
+                model['services']=[dict(type='api',listen='127.0.0.1',listen_port=plan.port,secret=plan.secret,dashboard=False)]
+                compiled=json.dumps(model,separators=(',',':'))
+            except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired):plan=None
+        else:plan=None
+        if plan and cmd(exe,'check','-c','stdin',data=compiled,masked=True,timeout=12,soft=True) is None:
+            plan=None
+        if not plan and cmd(exe,'check','-c','stdin',data=raw,masked=True,timeout=12,soft=True) is None:
             raise DomainError('sing-box отклонил правила. Проверьте списки доменов и параметры выхода.')
-    if direct:
-        wan,addr=R.route('-4','1.1.1.1')
-        guard=direct_guard(wan,addr)
-        if domain_wan().exists() and domain_wan().read_text()!=wan:remove_direct(ns)
-        put(domain_wan(),wan)
-        nft(guard)
-        attach(DIRECT,pid,ns,wan)
-    else:remove_direct(ns)
+    elif _domain_plan:
+        direct=_domain_plan.direct
+    prepare_paths(direct)
     if restart:
         # A failed route never enables direct access. Only an explicitly
         # selected unnamed route can authorize it for the HTTP worker.
         direct_unknown=separate_routes(st['domainRouting'])['unknown']=='direct'
-        try:domain_start(exe,ns,http_start(ns,raw,direct_unknown=direct_unknown))
+        try:
+            try:
+                domain_start(exe,ns,http_start(ns,compiled if plan else raw,direct_unknown=direct_unknown))
+                if plan:plan.direct=direct
+                _domain_plan=plan
+            except DomainError:
+                if not plan:raise
+                stop_domains()
+                domain_start(exe,ns,http_start(ns,raw,direct_unknown=direct_unknown))
+            if _domain_plan is None or _domain_plan.limited:
+                print('MyProxy: часть маршрутов Amnezia при переключении потребует перезапуска sing-box',flush=True)
         except Exception:
             stop_domains()
             raise
-    domain_policy(ns)
-    need(domain_ready(ns),'Domain router')
-    nft(data,ns)
+    activate()
     _domain_key=key
 
 
@@ -1885,6 +2301,7 @@ class XrayMeter:
         usage.flush()
 
 
+_xray_plan=None
 _xray_meter=None
 _xray_owners=set()
 _xray_proc=None
@@ -1928,10 +2345,10 @@ def xray_access(st,rows,peers):
         owner=link.get('client')
         if not owner or owner not in clients or link['paused'] or owner in st.get('paused',()):continue
         name=clients[owner]
-        if gateway(st,classify(name,st)) is not None:result[ref]=(name,owner)
+        if configured(st,classify(name,st)):result[ref]=(name,owner)
     return result
 
-def xray_config(st,rows,clients=None,panel=None):
+def xray_config(st,rows,clients=None,panel=None,plan=None):
     if not rows:return None,{}
     allowed=xray_access(st,rows,read_peers() if clients is None else clients)
     if not allowed:return None,{}
@@ -1948,14 +2365,16 @@ def xray_config(st,rows,clients=None,panel=None):
     config=st if enabled else dict(st,domainRouting=dict(
         enabled=True,default='client',unknown='client',lists=[],rules=[],dns=dict(servers=[],delay=60)))
     config=snapshot(config)
-    raw,permitted,_=domain_config(config,peers)
+    raw,permitted,_=domain_config(config,peers,plan)
     users=[dict(name=k,uuid=rows[k]['uuid']) for k in sorted(allowed)]
     model=json.loads(raw)
     model['inbounds']=[dict(type='vless',tag='xray',listen='127.0.0.1',listen_port=XRAY_PORT,users=users,
                             transport=dict(type='ws',path='/xray/v1/connect'))]
     bindings={}
     dns=[];resolve=[]
-    destinations={addr:dns_node(config,primary) for addr,primary in permitted.items()}
+    destinations={addr:dns_node(config,dns_primary(config,peers[addr][0],primary),client_prefix(peers[addr][0],config)) for addr,primary in permitted.items()}
+    if plan:
+        destinations={a:plan.dns[client_prefix(peers[a][0],config)] for a in permitted}
     denied=tags(a for a,node in destinations.items() if node is None)
     if denied:
         # A VLESS destination may already be a domain before sniffing.
@@ -1964,15 +2383,16 @@ def xray_config(st,rows,clients=None,panel=None):
     for n in sorted(set(destinations.values())-{None}):
         who=tags(a for a,node in destinations.items() if node==n)
         tag='resolver'+str(n)
-        dns.append(dict(type='udp',tag=tag,server='1.1.1.1',detour='exit'+str(n)))
+        dns.append(dict(type='udp',tag=tag,server='1.1.1.1',detour=n if plan else 'exit'+str(n)))
         resolve.append(dict(auth_user=who,action='resolve',strategy='ipv4_only',server=tag,disable_cache=True))
-    if dns_policy(config) or not dns:
+    if plan or dns_policy(config) or not dns:
         # Never let sing-box pick another owner's resolver, the default
         # interface or the OS resolver when all exits are down.
         dns.insert(0,dict(type='hosts',tag='dns-closed',path=['/dev/null']))
     model['dns']=dict(servers=dns,strategy='ipv4_only',disable_cache=True)
     model['route']['default_domain_resolver']=dns[0]['tag']
     for out in model['outbounds']:
+        if out['type'] in ('selector','block'):continue
         if out['type']=='socks':
             for val in out['tag'].split('-')[-2:]:
                 if val!='None':bindings[int(val)]=xray_binding(int(val))
@@ -1988,7 +2408,7 @@ def xray_config(st,rows,clients=None,panel=None):
         if not enabled and r['action']=='sniff':continue
         rules.append(r)
     model['route']['rules']=rules
-    if panel_routes(model,panel,xray=True):
+    if panel_routes(model,panel,xray=True,plan=plan):
         bindings[PANEL]=('lo',panel,int(mark(PANEL)))
     return json.dumps(model,sort_keys=True,separators=(',',':')),bindings
 
@@ -1999,7 +2419,8 @@ def xray_ready(st):
             (_xray_http is None or _xray_http.poll() is None))
 
 def stop_xray():
-    global _xray_proc,_xray_key,_xray_http,_xray_idle,_xray_meter,_xray_owners
+    global _xray_proc,_xray_key,_xray_http,_xray_idle,_xray_meter,_xray_owners,_xray_plan
+    _xray_plan=None
     if _xray_meter:
         _xray_meter.finish()
         _xray_meter=None
@@ -2013,6 +2434,12 @@ def stop_xray():
     _xray_proc=_xray_http=_xray_key=None
     _xray_idle=False
 
+class XrayUnavailable(DomainError):
+    pass
+
+class XrayPortBusy(XrayUnavailable):
+    pass
+
 def check_xray_port():
     if _xray_proc is not None and _xray_proc.poll() is None:return
     import socket
@@ -2021,17 +2448,20 @@ def check_xray_port():
             port.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
             port.bind(('127.0.0.1',XRAY_PORT))
     except OSError:
-        raise DomainError('Локальный порт 18789 занят. Проверьте, какая программа его использует.') from None
+        raise XrayPortBusy('Локальный порт 18789 занят. Проверьте, какая программа его использует.') from None
 
 def sync_xray(st,peers=None):
-    global _xray_proc,_xray_key,_xray_idle,_xray_meter,_xray_owners
+    global _xray_proc,_xray_key,_xray_idle,_xray_meter,_xray_owners,_xray_plan
     if not st.get('xray') and _xray_proc is None:
         _xray_idle=False
         return
     import transfer
     try:
         links=transfer.open_xray(st)
-        raw,bindings=xray_config(st,links,peers,panel_address())
+        panel=panel_address()
+        st=snapshot(st)
+        if links and peers is None:peers=read_peers()
+        raw,bindings=xray_config(st,links,peers,panel)
         if raw is None:
             stop_xray()
             _xray_idle=bool(st.get('xray'))
@@ -2039,7 +2469,18 @@ def sync_xray(st,peers=None):
             return
         owners={u['name']:links[u['name']]['client'] for u in json.loads(raw)['inbounds'][0]['users']}
         key=R.hashof((raw+json.dumps(owners,sort_keys=True)).encode())
-        if key==_xray_key and xray_ready(st) and cmd('nft','list','table','inet','mp_xray',soft=True):return
+        ready=_xray_proc is not None and xray_ready(st) and cmd('nft','list','table','inet','mp_xray',soft=True)
+        if key==_xray_key and ready:return
+        plan=SwitchPlan()
+        try:
+            stable,allowed=xray_config(st,links,peers,panel,plan)
+            compiled=plan.compile(stable)
+            plan.signature=(plan.signature,owners,allowed)
+            if ready and switch_live([],_xray_plan,plan):
+                _xray_key=key
+                return
+            raw,bindings=compiled,allowed
+        except DomainError:plan=None
         exe=domain_binary()
         domain_check(cmd(exe,'check','-c','stdin',data=raw,masked=True,timeout=12,soft=True) is not None,
                      'Не удалось проверить правила Xray.')
@@ -2056,10 +2497,15 @@ def sync_xray(st,peers=None):
         # retry the exact same protected routes without the API service.
         if meter and _start_xray(exe,tracked,st):
             _xray_meter=meter
+            if plan:
+                plan.port,plan.secret=meter.port,meter.secret
+                _xray_plan=plan
             try:threading.Thread(target=meter.follow,daemon=True,name='xray-statistics').start()
             except RuntimeError:_xray_meter=None
         elif not _start_xray(exe,raw,st):
             raise DomainError('Не удалось запустить приём Xray.')
+        if _xray_plan is None or _xray_plan.limited:
+            print('MyProxy: часть маршрутов Xray при переключении потребует перезапуска sing-box',flush=True)
         _xray_key=key
         _xray_owners=set(owners.values())
     except Exception:
@@ -2207,39 +2653,58 @@ def start_import(n,node):
         stop_import(n)
         raise
 
-def sync_imports(st):
+_retry_import={}
+def retire_imports(st):
     for n in list(_imports):
         if n not in _trials and (exit_off(st,n) or not st['nodes'].get(str(n),{}).get('imported')):stop_import(n)
+    for n in list(_retry_import):
+        if exit_off(st,n) or str(n) not in st['nodes']:_retry_import.pop(n,None)
+def sync_imports(st,*,retire=True):
+    if retire:retire_imports(st)
     for k,node in st['nodes'].items():
-        if node.get('imported') and not exit_off(st,k):
-            try:start_import(int(k),node)
-            except Exception:
-                # No direct recovery path. Keep unrelated exits independent.
-                stop_import(int(k))
-                health.record(int(k),node,None)
+        if not node.get('imported') or exit_off(st,k):continue
+        n=int(k)
+        if import_ready(n,node):
+            _retry_import.pop(n,None)
+            continue
+        key=_identity(n,node)
+        prior,due=_retry_import.get(n,(None,0))
+        if prior==key and time.monotonic()<due:continue
+        try:
+            start_import(n,node)
+            _retry_import.pop(n,None)
+            recheck.set()
+        except Exception:
+            stop_import(n)
+            health.record(n,node,None)
+            _retry_import[n]=(key,time.monotonic()+CHECK_SECONDS)
 
 
 def apply(st,force=False):
+    global _applied,_broken_bridges
     check_targets(st)
-    sync_imports(st)
-    st=snapshot(st)
+    sync_imports(st,retire=False)
     pid,ns,paths,port=namespace()
     if '0' not in st['nodes']: nft(host_block(paths,port))
     guard_legacy(st,paths,port)
     peers=read_peers()
     panel=panel_link(pid,ns,panel_address()) if peers else None
+    unavailable=set()
+    for n in checked_exits(st)-{0}:
+        try:
+            if force or n in _broken_bridges or cmd(*ns,'ip','link','show','dev',b(n),soft=True) is None:
+                attach(n,pid,ns)
+        except Exception:
+            # Локальная ошибка моста не отменяет запреты и чужие назначения.
+            # В этой транзакции этот путь недоступен даже в пределах таймера.
+            unavailable.add(n)
+            health.record(n,st['nodes'][str(n)],None)
+    if unavailable or st.get('_healthy',{}).get('unusable') or _broken_bridges:
+        st=snapshot(st,previous=st.get('_healthy',{}).get('previous'),unusable=unavailable)
+    else:st=snapshot(st)
     if not domain_enabled(st):
         data=classifier(assignments(st,peers),panel)
         nft(data,ns,check=True)
-    required=gateways(st)|monitored(st)|dns_nodes(st)
-    for n in checked_exits(st)-{0}:
-        try:
-            if force or cmd(*ns,'ip','link','show','dev',b(n),soft=True) is None:
-                attach(n,pid,ns)
-        except Exception:
-            if n in required:raise
-            # Сбой проверки неназначенного сервера не отключает рабочие маршруты.
-            health.record(n,st['nodes'][str(n)],None)
     if domain_enabled(st):
         apply_domains(st,pid,ns,peers,panel)
     else:
@@ -2249,15 +2714,19 @@ def apply(st,force=False):
             remove_direct(ns)
             domain_policy(ns,True)
         nft(data,ns)
-    sync_xray(st,peers)
-    chosen={t:route_node(st,t,None) for t in fixed_targets(st,active_only=True)} if domain_enabled(st) else {}
-    policy=dns_policy(st)
-    if policy:
-        for primary in gateways(st):
-            chosen[dns_key(primary,policy)]=dns_node(st,primary)
-    _applied.clear()
-    _applied.update(chosen)
+    # К этому моменту Amnezia действительно применена. Ошибка второго
+    # входа не должна забывать её выбор и преждевременно закрывать резерв.
+    _applied=routing_health(st)
+    _broken_bridges=unavailable
+    try:sync_xray(st,peers)
+    except XrayUnavailable:raise
+    except Exception as exc:
+        raise XrayUnavailable(str(exc) if isinstance(exc,DomainError) else 'Не удалось применить правила Xray.') from None
+    finally:retire_imports(st)
     return peers
+def rollback(st,previous,force=False):
+    apply(snapshot(st,previous=previous),force=force)
+
 def status(n):
     raw=cmd(B/'musl',B/'awg','show',ifname(n),'latest-handshakes',soft=True,timeout=2)
     if not raw: return None

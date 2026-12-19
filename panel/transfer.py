@@ -60,17 +60,20 @@ def ech_label(d):
     if not d.get('ech',True):return 'Выключена'
     return 'Включена' if d['enabled'] else 'Включится вместе с маршрутизацией'
 
+def gateway_label(st,key):
+    if key is None:return 'Блокировка'
+    if not N.configured(st,key):return 'нет выхода, блокировка'
+    ids=N.gateway_ids(key)
+    order=' → '.join(st['nodes'][str(n)]['name'] for n in ids)
+    return order+(f' · резерв через {N.target_delay(key)//60} мин' if len(ids)>1 else '')
+
 def overview(data):
     st=N.server_routes(data['routes'])
-    def label(code):
-        if code is None:return 'Блокировка'
-        node=st['nodes'].get(str(N.gateway(st,code)))
-        return node['name'] if node else 'нет выхода, блокировка'
     result={'Серверы':[{'Имя':node['name'],'Страна':node['code'] or 'Не указана',
                          'Состояние':'Выключен' if N.exit_off(st,k) else 'Включён'}
                         for k,node in st['nodes'].items()],
-            'Выход по умолчанию':label(st['default']),
-            'Префиксы':{p+'-':label(code) for p,code in st['rules'].items()},
+            'Выход по умолчанию':gateway_label(st,st['default']),
+            'Префиксы':{p+'-':gateway_label(st,code) for p,code in st['rules'].items()},
             'Резерв DNS':dns_label(st),
             'Доступ SSH':{st['nodes'][k]['name']:'ssh → '+k+' → secret' for k in data.get('ssh',{})}}
     if data.get('outbounds'):
@@ -694,8 +697,9 @@ def route_plan(data,st,c,*,local):
         check(type(off) is bool,'Проверьте состояние сервера в резервной копии.')
         if off:fresh['nodes'][str(n)]['disabled']=True
     def destination(value):
-        check(isinstance(value,str) and value in old['nodes'],'Не найден сервер для префикса или выхода по умолчанию.')
-        return str(ids[int(value)])
+        numbers=N.gateway_ids(value)
+        check(numbers and all(n in ids for n in numbers),'Проверьте серверы и задержки префиксов и выхода по умолчанию в копии.')
+        return N.gateway_value([ids[n] for n in numbers],N.target_delay(value))
     if old['default'] is not None:fresh['default']=destination(old['default'])
     for key,val in old['rules'].items():
         fresh['rules'][c.prefix(key)]=destination(val)
@@ -737,7 +741,7 @@ def block_clients(st,affected):
     N.nft(N.classifier(choices),ns)
     if st.get('xray') and affected:N.stop_xray()
     return ns
-def recover(st):
+def recover(st,previous=None):
     """routes.json is the commit point. Retry interrupted rollback under the controller lock."""
     record=json.loads(journal().read_text())
     if st['rev']==record['rev']:
@@ -751,7 +755,8 @@ def recover(st):
                 N.path(n).mkdir(mode=0o700)
                 for name in LINK_FILES:N.put(N.path(n)/name,files[name])
                 if not N.exit_off(st,n):P.start(n)
-        N.apply(st,force=True)
+        if previous is None:N.apply(st,force=True)
+        else:N.rollback(st,previous,force=True)
     journal().unlink()
 def replace_settings(st,fresh,links,keep,reset=False):
     # Store originals of affected local tunnels temporarily, never Amnezia files
@@ -771,6 +776,7 @@ def replace_settings(st,fresh,links,keep,reset=False):
         else:
             check(not folder.exists() and not folder.is_symlink(),'Номер туннеля уже занят.')
             undo[key]=None
+    previous=N._applied
     ns=block_clients(st,undo) if undo or reset else None
     N.put(journal(),json.dumps(dict(rev=st['rev'],undo=undo)))
     try:
@@ -791,7 +797,7 @@ def replace_settings(st,fresh,links,keep,reset=False):
         fresh['rev']=st['rev']+1
         N.save(fresh)
     except Exception:
-        try:recover(N.settings())
+        try:recover(N.settings(),previous)
         except Exception:
             raise P.PairError('Не удалось вернуть прежние настройки. Служба повторит попытку. Проверьте туннели и доступность Amnezia.') from None
         raise P.PairError('Изменения отменены. Возвращены прежние маршруты. Проверьте доступность туннелей.') from None
@@ -874,11 +880,12 @@ def merge_selection(selection,st,source,options,links,c):
         if 'dnsOrder' in source or 'dnsOrder' in st or order!=N.dns_order(fresh):
             fresh['dnsOrder']=order
     def destination_label(state,key):
-        if key is None:return 'Блокировка'
         if state is fresh:
-            check(key in fresh['nodes'] and (key in servers or options[key]['action'] in ('same','metadata','access')),
-                  'Выберите также сервер «'+source['nodes'][key]['name']+'» из копии.')
-        return state['nodes'][key]['name']
+            for n in N.gateway_ids(key):
+                k=str(n)
+                check(k in fresh['nodes'] and (k in servers or options[k]['action'] in ('same','metadata','access')),
+                      'Выберите также сервер «'+source['nodes'][k]['name']+'» из копии.')
+        return gateway_label(state,key)
     routes=[]
     if selection.get('domains'):
         check('domainRouting' in source,'В этой копии нет списков доменов.')
@@ -915,8 +922,8 @@ def merge_selection(selection,st,source,options,links,c):
     # При замене слота явно показываем затронутые прежние назначения.
     affected=[]
     for key in sorted(removed):
-        names=[p+'-' for p,v in st['rules'].items() if v==key and p not in rules]
-        if st['default']==key and not selection['default']:names.append('выход по умолчанию')
+        names=[p+'-' for p,v in st['rules'].items() if int(key) in N.gateway_ids(v) and p not in rules]
+        if int(key) in N.gateway_ids(st['default']) and not selection['default']:names.append('выход по умолчанию')
         if not names:continue
         check(key in fresh['nodes'],'Сначала переназначьте префиксы сервера «'+st['nodes'][key]['name']+'».')
         affected.append(dict(before=server_label(st['nodes'][key]),after=server_label(fresh['nodes'][key]),rules=names))

@@ -53,10 +53,38 @@ try:
     responder=subprocess.Popen(ex+['python3','-u','-c',code],stdout=subprocess.PIPE,text=True)
     assert responder.stdout.readline().strip()=='ok'
     def probe(i,expected):
-        script="import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(1);s.bind(('10.8.1."+str(i)+"',0));s.sendto(b'test',('198.51.100.100',9458))\ntry: print(s.recvfrom(90)[0].decode())\nexcept OSError: print('blocked')"
+        script="import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(1);s.bind(('10.8.1."+str(i)+"',27135));s.sendto(b'test',('198.51.100.100',9458))\ntry: print(s.recvfrom(90)[0].decode())\nexcept OSError: print('blocked')"
         got=cmd(*cs,'python3','-c',script)
         assert got==expected,(i,expected,got)
     probe(1,'172.29.172.2');probe(2,'10.221.1.1');probe(3,'blocked')
+    # Два клиента используют один и тот же первый сервер, но разные пороги.
+    # Сверяем реальный источник UDP на другой стороне, включая исходный выход 0.
+    clock=[0]
+    N.health=N.ExitHealth(lambda:clock[0])
+    st=dict(nodes={'0':{},'1':{}},rules={'HQ':'chain:1,0@300'},default='chain:1,0',paused=['off'])
+    peers={'10.8.1.1':('Office-Router','a'),'10.8.1.2':('HQ-Phone','b'),'10.8.1.3':('HQ-PC','off')}
+    def switch(at,good=True):
+        clock[0]=at
+        N.health.record(0,st['nodes']['0'],True)
+        N.health.record(1,st['nodes']['1'],good)
+        snap=N.snapshot(st)
+        N.nft(N.classifier(N.assignments(snap,peers)),ns)
+        N._applied=N.routing_health(snap)
+    switch(0)
+    probe(1,'10.221.1.1');probe(2,'10.221.1.1')
+    switch(30,False);switch(90,False)
+    probe(1,'172.29.172.2');probe(2,'10.221.1.1');probe(3,'blocked')
+    switch(120);switch(180);switch(239)
+    probe(1,'172.29.172.2');probe(2,'10.221.1.1')
+    switch(240)
+    probe(1,'10.221.1.1')
+    st['nodes']['1']['disabled']=True
+    switch(241)
+    probe(1,'172.29.172.2');probe(2,'172.29.172.2')
+    st['nodes']['0']['disabled']=True
+    switch(242)
+    probe(1,'blocked');probe(2,'blocked')
+    print('PASS независимые задержки, возврат, пауза, ручное выключение и блокировка всех выходов')
     N.nft(N.classifier({}),ns)
     for addr in (1,2,3):probe(addr,'blocked')
     N.nft(N.classifier({'10.8.1.1':0,'10.8.1.2':1,'10.8.1.3':None}),ns)

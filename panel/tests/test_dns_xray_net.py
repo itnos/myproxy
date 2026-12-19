@@ -1,5 +1,7 @@
 """Optional VLESS + DNS and ECH integration test. Only under unshare -n in an offline container."""
 import json,os,socket,ssl,sys,subprocess,tempfile,time,uuid
+import http.client,types
+from unittest.mock import patch
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import network as N
@@ -52,11 +54,13 @@ def tls():
 listener=socket.create_server(('',443))
 threading.Thread(target=tls,daemon=True).start()
 class HTTP(http.server.BaseHTTPRequestHandler):
+    protocol_version='HTTP/1.1'
     def do_GET(self):
-        self.send_response(200);self.end_headers()
-        self.wfile.write((tag+'/'+self.connection.getsockname()[0].split('.')[-1]).encode())
+        data=(tag+'/'+self.connection.getsockname()[0].split('.')[-1]).encode()
+        self.send_response(200);self.send_header('Content-Length',str(len(data)));self.end_headers()
+        self.wfile.write(data)
     def log_message(self,*args):pass
-s=http.server.HTTPServer(('',80),HTTP)
+s=http.server.ThreadingHTTPServer(('',80),HTTP)
 print('ready',flush=True)
 s.serve_forever()
 """
@@ -138,6 +142,46 @@ def tls_request(i,host,mode):
         assert answer[3:]==packet,(i,host,mode,len(answer))
         return answer[:3].decode()
 
+def live_switch(base,st,rows,peers):
+    # Меняется только маршрут первого клиента. Второй продолжает обмен
+    # через тот же TCP-сокет. Повторное соединение здесь скрыло бы обрыв.
+    tick=[0]
+    cfg=dict(st,xray=True,rules={'CZ':'chain:1,2','IL':'2'})
+    def apply(t):
+        tick[0]=t
+        for i in (1,2):
+            node=cfg['nodes'][str(i)]
+            N.health.record(i,node,t==0 or i==2)
+            N.dns_health.record(i,node,True)
+        snap=N.snapshot(cfg)
+        N.sync_xray(snap,peers)
+        N._applied=N.routing_health(snap)
+    with patch.multiple(N,ROOT=base,B=Path(S).parent,panel_address=lambda:None,_applied={},
+                        health=N.ExitHealth(lambda:tick[0]),dns_health=N.ExitHealth(lambda:tick[0])), \
+         patch.dict(sys.modules,transfer=types.SimpleNamespace(open_xray=lambda s:rows)):
+        try:
+            apply(0)
+            process=N._xray_proc
+            assert process and N._xray_plan and request(1)=='1/1'
+            with socket.create_connection(('127.0.0.1',19002),timeout=5) as sock:
+                sock.sendall(bytes.fromhex('050100'))
+                assert sock.recv(2,socket.MSG_WAITALL)==bytes.fromhex('0500')
+                sock.sendall(bytes.fromhex('05010001')+socket.inet_aton('8.8.4.2')+bytes.fromhex('0050'))
+                status=sock.recv(4,socket.MSG_WAITALL)
+                assert status[:2]==bytes.fromhex('0500')
+                count={1:4,4:16}[status[3]]+2
+                assert len(sock.recv(count,socket.MSG_WAITALL))==count
+                conn=http.client.HTTPConnection('8.8.4.2',80,timeout=5)
+                conn.sock=sock
+                for t in (0,30,89,90):
+                    if t:apply(t)
+                    assert process is N._xray_proc and conn.sock is sock
+                    conn.request('GET','/')
+                    assert conn.getresponse().read()==b'2/2'
+                    assert request(1)==('1/1' if t<90 else '2/2')
+        finally:N.stop_xray()
+    print('PASS резерв Xray без переподключения второго клиента',flush=True)
+
 def test(base):
     log=base/'dns'
     log.touch()
@@ -163,7 +207,7 @@ def test(base):
     N.dns_health=N.ExitHealth(lambda:clock[0])
     def record(good):
         for n in (1,2):N.dns_health.record(n,st['nodes'][str(n)],n in good)
-    def stage(expected):
+    def stage(expected,ip_exit='1/2'):
         raw,bindings=N.xray_config(st,rows,peers)
         N.nft(N.xray_guard(bindings))
         server=start(base/'entry.json',raw)
@@ -172,14 +216,33 @@ def test(base):
             got=request(i)
             assert got==want,(i,want,got,log.read_text())
         assert log.read_text()==''.join(x[-1] for x in expected if x),log.read_text()
-        assert request(1,'8.8.4.2')=='1/2'
+        assert request(1,'8.8.4.2')==ip_exit
         stop(server)
         print('PASS VLESS, HTTP/DNS exits',expected,flush=True)
     record([])
     stage([None,None])
     clock[0]=6
     record([1,2]);stage(['1/1','2/2'])
+    live_switch(base,st,rows,peers)
     print('PASS первый ответ DNS после запуска сразу разрешает трафик Xray',flush=True)
+    # Оба клиента начинают с одного сервера. У первого выход по умолчанию,
+    # у второго префикс. Сверяем источник HTTP и путь DNS в отдельных сетях.
+    saved=st
+    st=dict(saved,default='chain:1,2',rules={'IL':'chain:1,2@180'})
+    ticks=[0]
+    N.health=N.ExitHealth(lambda:ticks[0])
+    for t in (0,30,90,150,210,240,300,360):
+        ticks[0]=t
+        for n in (1,2):N.health.record(n,st['nodes'][str(n)],n==2 or t==0 or t>=240)
+        if t==0:N._applied=N.routing_health(N.snapshot(st))
+        if t in (90,210,300,360):
+            stage(['2/2' if t<360 else '1/1','2/2' if 210<=t<360 else '1/1'],
+                  '2/2' if t<360 else '1/2')
+            N._applied.update(N.routing_health(N.snapshot(st)))
+    print('PASS VLESS с одним счётчиком, разными порогами для клиентов и возвратом после сбоя',flush=True)
+    st=saved
+    N.health=N.ExitHealth()
+    N._applied.clear()
     # Both credentials stay bound to their own clients. A suspended client
     # gateway has no influence on an explicitly ordered site rule.
     for n in (1,2):N.health.record(n,st['nodes'][str(n)],True)
