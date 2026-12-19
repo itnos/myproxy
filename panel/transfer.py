@@ -69,7 +69,7 @@ def overview(data):
     result={'Серверы':[{'Имя':node['name'],'Страна':node['code'] or 'Не указана',
                          'Состояние':'Выключен' if N.exit_off(st,k) else 'Включён'}
                         for k,node in st['nodes'].items()],
-            'Выход без префикса':label(st['default']),
+            'Выход по умолчанию':label(st['default']),
             'Префиксы':{p+'-':label(code) for p,code in st['rules'].items()},
             'Резерв DNS':dns_label(st),
             'Доступ SSH':{st['nodes'][k]['name']:'ssh → '+k+' → secret' for k in data.get('ssh',{})}}
@@ -694,7 +694,7 @@ def route_plan(data,st,c,*,local):
         check(type(off) is bool,'Проверьте состояние сервера в резервной копии.')
         if off:fresh['nodes'][str(n)]['disabled']=True
     def destination(value):
-        check(isinstance(value,str) and value in old['nodes'],'Не найден сервер для префикса или выхода без префикса.')
+        check(isinstance(value,str) and value in old['nodes'],'Не найден сервер для префикса или выхода по умолчанию.')
         return str(ids[int(value)])
     if old['default'] is not None:fresh['default']=destination(old['default'])
     for key,val in old['rules'].items():
@@ -908,15 +908,15 @@ def merge_selection(selection,st,source,options,links,c):
         routes.append([key+'-',previous,destination_label(fresh,code)])
         fresh['rules'][key]=code
     if selection['default']:
-        check(st['default']!=source['default'],'Выход без префикса уже совпадает.')
-        routes.append(['Без префикса',destination_label(st,st['default']),destination_label(fresh,source['default'])])
+        check(st['default']!=source['default'],'Выход по умолчанию уже совпадает.')
+        routes.append(['Выход по умолчанию',destination_label(st,st['default']),destination_label(fresh,source['default'])])
         fresh['default']=source['default']
     check(len(fresh['nodes'])<=32 and len(fresh['rules'])<=128,'Превышен лимит серверов или префиксов.')
     # При замене слота явно показываем затронутые прежние назначения.
     affected=[]
     for key in sorted(removed):
         names=[p+'-' for p,v in st['rules'].items() if v==key and p not in rules]
-        if st['default']==key and not selection['default']:names.append('без префикса')
+        if st['default']==key and not selection['default']:names.append('выход по умолчанию')
         if not names:continue
         check(key in fresh['nodes'],'Сначала переназначьте префиксы сервера «'+st['nodes'][key]['name']+'».')
         affected.append(dict(before=server_label(st['nodes'][key]),after=server_label(fresh['nodes'][key]),rules=names))

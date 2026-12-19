@@ -75,7 +75,12 @@ def server_routes(root):
         assert C.routing_stamp(paired)!=C.routing_stamp(edited)
         names=['IL1-A','il2-A','IL-A','WORK-A','HOME-A','Test','ZZ-A']
         peers={'10.8.1.'+str(i):(name,str(i)*24) for i,name in enumerate(names,1)}
-        assert list(N.assignments(paired,peers).values())==[1,2,2,1,3,3,None]
+        assert list(N.assignments(paired,peers).values())==[1,2,2,1,3,3,3]
+        # Выключение сервера не отменяет привязку к настроенному префиксу.
+        offline=copy.deepcopy(paired)
+        offline['nodes']['2']['disabled']=True
+        offline['domainRouting']['enabled']=False
+        assert list(N.assignments(offline,peers).values())==[1,None,None,1,3,3,3]
         assert N.dns_nodes(paired)=={1,2,3}
         reject(C.run,dict(op='default',rev=paired['rev'],code='IL'))
         reject(C.run,dict(op='rule',rev=paired['rev'],prefix='XX',code='IL'))
@@ -86,7 +91,9 @@ def server_routes(root):
         assert not apply.called and after['domainRouting']==new and C.routing_stamp(after)==C.routing_stamp(paired)
         assert N.assignments(after,peers)==N.assignments(paired,peers) and N.dns_nodes(after)==N.dns_nodes(paired)
         submit('rule',prefix='IL1',old='IL1',id=3)
-        assert list(N.assignments(N.settings(),peers).values())==[3,2,2,1,3,3,None]
+        assert list(N.assignments(N.settings(),peers).values())==[3,2,2,1,3,3,3]
+        submit('delete',prefix='IL2')
+        assert N.assignments(N.settings(),peers)['10.8.1.2']==3
         assert N.settings()['domainRouting']==new
     print('PASS старые назначения, одинаковые страны, префиксы, запрет автоподмены, смена подписей, статистика и DNS')
 

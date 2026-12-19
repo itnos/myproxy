@@ -160,6 +160,7 @@ def main(root,plain=False):
     assert state['rules']=={'CZ':'3'} and N.gateways(state)=={3} and state['default'] is None
     assert set(state['nodes'])=={'3'} and 'Endpoint' not in (N.path(3)/'link.conf').read_text()
     assert N.assignments(state,clients)['10.8.1.5']==3
+    assert N.assignments(state,clients)['10.8.1.4'] is None
     state['rules'].update(IL='3',KEEPME='3');N.save(state)
     before=(N.path(3)/'link.conf').read_bytes()
     events.clear()
@@ -171,6 +172,8 @@ def main(root,plain=False):
         review=apply(choice(rules=['IL'],default=True))
     assert len(review['routes'])==2 and N.settings()['rules']=={'KEEPME':'3','IL':'1','CZ':'3'}
     assert N.settings()['default']=='1' and not any(e[0] in ('start','detach') for e in events)
+    restored=N.assignments(N.settings(),clients)
+    assert restored['10.8.1.4']==restored['10.8.1.3']==1
     print('PASS selective merge, missing dependency, plan binding, partial startup failure, independent default and prefix')
     state=N.settings()
     state['nodes']['1'].update(name='Another',code='RU')
@@ -187,7 +190,7 @@ def main(root,plain=False):
     assert next(v for v in call()['servers'] if v['key']=='1')['action']=='replace'
     replace=choice(['1']);review=plan(replace)
     assert review['servers'][0]['replaced']==['Another (1.1.1.2)']
-    assert 'IL-' in review['affected'][0]['rules'] and 'без префикса' in review['affected'][0]['rules']
+    assert 'IL-' in review['affected'][0]['rules'] and 'выход по умолчанию' in review['affected'][0]['rules']
     with patch.object(P,'start',side_effect=[RuntimeError('failed'),None]):
         refused(restore,replace,review)
     assert N.settings()==state and (N.path(1)/'link.conf').read_bytes()==previous and not T.journal().exists()

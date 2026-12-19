@@ -174,10 +174,12 @@ def detach(n,ns):
     cmd('nft','delete','table','inet','mp_tunnel_'+str(n),soft=True)
 def classify(name,st):
     name=name.strip()
+    if not name:return None
+    # Дефис в имени сам по себе не назначает маршрут. Известный код
+    # сохраняет свой выход даже при недоступности выбранного сервера.
     match=re.fullmatch(r'([A-Za-z][A-Za-z0-9]{1,9})-(.+)',name)
     if match and match[2].strip():
-        return st['rules'].get(match[1].upper())
-    if re.match(r'^[^\s-]*-',name): return None
+        return st['rules'].get(match[1].upper(),st['default'])
     return st['default']
 def _named_peers():
     rows=json.loads(cmd('docker','exec',CT,'sh','-c','if test -s "$1"; then cat "$1"; else echo "[]"; fi','read',FOLDER+'/clientsTable',masked=True))

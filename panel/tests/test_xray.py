@@ -217,6 +217,20 @@ def api(root):
     # A relabel must not override the selected client's real prefix.
     assert active()[a]==('CZ-A',cz)
     who=dict(ref=cz,address=addr,previous='CZ-A')
+    # Незарегистрированный префикс не меняет общий выход и личное правило.
+    for label in ('Office-Router','Office Router'):
+        run('client_rename',name=label,**who)
+        who['previous']=label
+        assert active()[a]==(label,cz) and link(a)==saved
+        now=N.settings()
+        peers=N.read_peers()
+        assert N.assignments(now,peers)[addr]==1
+        assert run('domain_preview',config=d,ref=cz,host='elsewhere.org')['target']=='node:1'
+        assert run('domain_preview',config=d,ref=cz,host='example.org')['target']=='node:3'
+        assert routed()[0]['outbound']=='exit3'
+        for blocked in (dict(now,default=None),dict(now,paused=[cz])):
+            assert N.assignments(blocked,peers)[addr] is None
+            assert a not in N.xray_access(blocked,rows,peers)
     run('client_rename',name='IL-Tablet',**who)
     who['previous']='IL-Tablet'
     assert active()[a]==('IL-Tablet',cz) and link(a)==saved

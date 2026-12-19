@@ -14,31 +14,85 @@
       <symbol id="mpl-lock" viewBox="0 0 24 24"><rect x="4.5" y="10" width="15" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></symbol>
       <symbol id="mpl-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
       <symbol id="mpl-bin" viewBox="0 0 24 24"><path d="M3.5 6.5h17M10 10v7m4-7v7M6 7l1 13a1.4 1.4 0 0 0 1.4 1h7.2a1.4 1.4 0 0 0 1.4-1l1-13M9 6V3h6v3"/></symbol>
+      <symbol id="mpl-refresh-icon" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></symbol>
+      <symbol id="mpl-settings-icon" viewBox="0 0 24 24"><path d="M3 6h5m4 0h9M3 12h11m4 0h3M3 18h3m4 0h11"/><circle cx="10" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></symbol>
+      <symbol id="mpl-exit-icon" viewBox="0 0 24 24"><path d="M10 4H4v16h6m5-13 5 5-5 5m-6-5h11"/></symbol>
     </defs>
   </svg>
   <section class="mp-main" id="mpl-admin" aria-label="Маршруты клиентов" hidden>
     <header class="mp-account">
       <div class="mp-flex mp-title">
         <div class="mp-logo" aria-hidden="true"><svg viewBox="0 0 32 32" width="31" height="31" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linejoin="round" stroke-linecap="round"><path d="m4 10 12-6 12 6-12 6zM4 16l12 6 12-6M4 22l12 6 12-6"/></svg></div>
-        <div class="mp-brandname">MyProxy <span id="mpl-version"></span></div>
+        <h1 class="mp-brandname">MyProxy <span id="mpl-version"></span></h1>
       </div>
       <button id="mpl-update" class="mp-mainbtn" hidden></button>
       <div class="mp-rack mp-account-tools">
-        <button id="mpl-transfer">Настройки</button>
-        <button id="mpl-logout">Выйти</button>
+        <button id="mpl-domains" title="Маршрутизация по доменам и IP"><svg class="mp-ic" aria-hidden="true"><use href="#mpl-path"/></svg><span>Маршрутизация</span><b class="mp-count" id="mpl-active-rules"></b></button>
+        <button id="mpl-transfer"><svg class="mp-ic" aria-hidden="true"><use href="#mpl-settings-icon"/></svg>Настройки</button>
+        <button id="mpl-logout" aria-label="Выйти" title="Выйти"><svg class="mp-ic" aria-hidden="true"><use href="#mpl-exit-icon"/></svg><span>Выйти</span></button>
       </div>
     </header>
     <div id="mpl-update-result" class="mp-readout" role="status" hidden></div>
-    <div class="mp-split mp-route-title">
-      <h1>Маршруты клиентов</h1>
-      <button class="mp-action" id="mpl-refresh">Обновить данные</button>
-    </div>
     <div id="mpl-sync" class="mp-readout mp-block" role="alert" hidden></div>
-    <div class="mp-plate mp-test" id="mpl-route">
+    <div id="mpl-endpoint-warning" class="mp-readout mp-block" role="alert" hidden></div>
+    <div id="mpl-message" role="status" class="mp-readout" hidden></div>
+    <section class="mp-plate mp-dashboard" aria-labelledby="mpl-servers-title">
+      <div class="mp-dash-head">
+        <h2 id="mpl-servers-title">Серверы <span class="mp-count" id="mpl-server-count"></span></h2>
+        <div id="mpl-periods" class="mp-periods" role="group" aria-label="Период статистики по серверам"></div>
+        <button id="mpl-add" class="mp-mainbtn"><svg class="mp-ic" aria-hidden="true"><use href="#mpl-plus"/></svg>Добавить<span> сервер</span></button>
+      </div>
+      <div id="mpl-servers"></div>
+      <div class="mp-dash-foot">
+        <button class="mp-action" id="mpl-refresh" aria-label="Обновить данные" title="Обновить данные"><svg class="mp-ic" aria-hidden="true"><use href="#mpl-refresh-icon"/></svg></button>
+        <span id="mpl-server-sync" class="mp-mini"></span>
+        <button class="mp-question" aria-label="Статусы, проверки и переключение" aria-controls="mpl-server-help" aria-expanded="false">?</button>
+      </div>
+      <div class="mp-dash-help" id="mpl-server-help" hidden>
+        <p>Переключатель показывает ваш выбор. При включении MyProxy сохраняет его сразу и начинает проверять выход в интернет. Если сервер не отвечает, переключатель остаётся включённым. MyProxy повторит проверку сам.</p>
+        <p>«Доступен» означает, что через сервер удалось выйти в интернет. Время последней успешной проверки и статистику можно посмотреть, нажав на имя сервера. Подпись «Узел» обозначает адрес подключения, когда IP выхода ещё не подтверждён. После запуска или ручного включения первого успешного ответа достаточно для возврата в правила по приоритету.</p>
+        <p>Если выключить сервер, каждое правило сразу выберет следующий доступный из своего списка. Если таких нет, правило заблокирует соединение. Для видимых доменов вне правил можно отдельно разрешить прямой резерв. Задержка из правила действует только при потере связи с работавшим сервером. После перехода на резерв для автоматического возврата нужны две минуты устойчивой связи.</p>
+        <p>Пока открыт список, панель запрашивает статусы каждые 10 секунд, при запуске каждые 2 секунды. Чтобы вручную проверить доступ в интернет, нажмите «⋯» и выберите «Проверить IP выхода».</p>
+        <p>«Обновить из подписки» сверяет настройки включённых серверов с провайдером. Это происходит и автоматически раз в сутки.</p>
+      </div>
+    </section>
+    <section class="mp-plate mp-dashboard" aria-labelledby="mpl-clients-title">
+      <div class="mp-dash-head">
+        <h2 id="mpl-clients-title">Клиенты <span class="mp-count" id="mpl-client-count"></span></h2>
+        <div class="mp-default-choice">
+          <span>Выход по умолчанию</span>
+          <button id="mpl-change" aria-label="Изменить выход"><span id="mpl-default"></span></button>
+          <button class="mp-question" aria-label="Как работает выход по умолчанию" aria-controls="mpl-default-help" aria-expanded="false">?</button>
+        </div>
+        <button id="mpl-new-client" class="mp-mainbtn"><svg class="mp-ic" aria-hidden="true"><use href="#mpl-plus"/></svg>Создать<span> клиента</span></button>
+      </div>
+      <div class="mp-dash-help" id="mpl-default-help" hidden></div>
+      <table class="mp-peers" id="mpl-peer-table" aria-labelledby="mpl-clients-title" aria-describedby="mpl-stats-note">
+        <thead><tr><th scope="col">Имя клиента</th><th scope="col">IP в VPN</th><th scope="col">Вход</th><th scope="col">Выход</th><th scope="col">Скачано</th><th scope="col">Отправлено</th><th scope="col">Последняя связь</th></tr></thead>
+        <tbody id="mpl-clients"></tbody>
+      </table>
+      <p id="mpl-empty" class="mp-info" hidden></p>
+      <div class="mp-dash-foot">
+        <button class="mp-action" id="mpl-client-refresh" aria-label="Обновить клиентов" title="Обновить клиентов"><svg class="mp-ic" aria-hidden="true"><use href="#mpl-refresh-icon"/></svg></button>
+        <span class="mp-mini" id="mpl-count"></span>
+        <button class="mp-question" aria-label="Как считается трафик клиентов" aria-controls="mpl-stats-note" aria-expanded="false">?</button>
+      </div>
+      <div class="mp-dash-help" id="mpl-stats-note" hidden>Трафик Amnezia и Xray суммируется. Время последней связи берётся из более свежего подключения. Нажмите на имя, чтобы посмотреть данные отдельно.<br>«Вход» показывает адрес из последнего конфига, выданного MyProxy.</div>
+    </section>
+  </section>
+  <template id="mpl-prefixes">
+    <div class="mp-split">
+      <div class="mp-flex"><h2>Назначения</h2><button class="mp-question" aria-label="Как работают префиксы" aria-controls="mpl-prefix-help" aria-expanded="false">?</button></div>
+      <button id="mpl-plusrule" class="mp-action">+ Префикс</button>
+    </div>
+    <div class="mp-readout" id="mpl-prefix-help" hidden></div>
+    <div id="mpl-rules"></div>
+    <h2>Проверить имя</h2>
+    <div class="mp-plate mp-test mp-prefix-preview" id="mpl-route">
       <div class="mp-path">
         <div class="mp-source">
           <label for="mpl-name" class="mp-light">Имя клиента в Amnezia</label>
-          <div class="mp-entry"><svg class="mp-ic" aria-hidden="true"><use href="#mpl-user"/></svg><input id="mpl-name" maxlength="48" value="" autocomplete="off" spellcheck="false" placeholder="Например, IL-Alex"></div>
+          <div class="mp-entry"><svg class="mp-ic" aria-hidden="true"><use href="#mpl-user"/></svg><input id="mpl-name" maxlength="128" value="" autocomplete="off" spellcheck="false" placeholder="Например, IL-Alex"></div>
           <div class="mp-under" id="mpl-match"></div>
         </div>
         <div class="mp-wire" aria-hidden="true"><b>VPN</b><i></i></div>
@@ -48,29 +102,7 @@
       </div>
       <div id="mpl-quick" class="mp-quick" aria-label="Примеры имён"></div>
     </div>
-    <button id="mpl-domains" class="mp-action" hidden></button>
-    <div id="mpl-endpoint-warning" class="mp-readout mp-block" role="alert" hidden></div>
-    <div id="mpl-message" role="status" class="mp-readout" hidden></div>
-<div class="mp-plate mp-section"><div class="mp-byline"><div><h2>Выход без префикса</h2><p class="mp-sub" id="mpl-default"></p></div><button class="mp-action" id="mpl-change">Изменить выход</button></div></div>
-<div class="mp-panels">
-<section class="mp-plate mp-section"><div class="mp-split"><h2>Префиксы</h2><button id="mpl-plusrule" class="mp-action">+ Префикс</button></div><div id="mpl-rules"></div><div class="mp-note">Каждому префиксу вы назначаете сервер. Неизвестный префикс блокирует выход.</div></section>
-<section class="mp-plate mp-section"><div class="mp-split"><h2>Серверы</h2><button id="mpl-add" class="mp-action">+ Добавить сервер</button></div><div id="mpl-server-sync" class="mp-mini"></div><div id="mpl-servers"></div><details class="mp-server-help"><summary>Статусы, проверки и переключение</summary>
-<p>Переключатель показывает ваш выбор. При включении MyProxy сохраняет его сразу и начинает проверять выход в интернет. Если сервер не отвечает, переключатель остаётся включённым. MyProxy повторит проверку сам.</p>
-<p>«Доступен» означает, что через сервер удалось выйти в интернет. Рядом указано время последней успешной проверки. После запуска или ручного включения первого успешного ответа достаточно для возврата в правила по приоритету.</p>
-<p>Если выключить сервер, каждое правило сразу выберет следующий доступный из своего списка. Если таких нет, правило заблокирует соединение. Для видимых доменов вне правил можно отдельно разрешить прямой резерв. Задержка из правила действует только при потере связи с работавшим сервером. После перехода на резерв для автоматического возврата нужны две минуты устойчивой связи.</p>
-<p>Пока открыт список, панель запрашивает статусы каждые 10 секунд, при запуске каждые 2 секунды. Чтобы вручную проверить доступ в интернет, нажмите «⋯» и выберите «Проверить IP выхода».</p>
-<p>«Обновить из подписки» сверяет настройки включённых серверов с провайдером. Это происходит и автоматически раз в сутки.</p></details></section>
-</div>
-<section class="mp-plate mp-section">
-  <div class="mp-split"><h2 id="mpl-clients-title">Клиенты</h2><div class="mp-rack"><span class="mp-info" id="mpl-count"></span><button id="mpl-client-refresh" class="mp-action">Обновить клиентов</button><button id="mpl-new-client" class="mp-mainbtn">+ Создать клиента</button></div></div>
-  <table class="mp-peers" id="mpl-peer-table" aria-labelledby="mpl-clients-title" aria-describedby="mpl-stats-note">
-    <thead><tr><th scope="col">Имя клиента</th><th scope="col">IP в VPN</th><th scope="col">Вход</th><th scope="col">Выход</th><th scope="col">Скачано</th><th scope="col">Отправлено</th><th scope="col">Последняя связь</th></tr></thead>
-    <tbody id="mpl-clients"></tbody>
-  </table>
-  <p id="mpl-empty" class="mp-info" hidden></p>
-  <div class="mp-note" id="mpl-stats-note">Трафик Amnezia и Xray суммируется. Время последней связи берётся из более свежего подключения. Нажмите на имя, чтобы посмотреть данные отдельно.<br>«Вход» показывает адрес из последнего конфига, выданного MyProxy.</div>
-</section>
-</section>
-<section class="mp-flow" id="mpl-flow" hidden><div class="mp-contents"><div class="mp-byline"><button class="mp-back" id="mpl-back">← К маршрутам</button><span class="mp-mini" id="mpl-step"></span></div><h1 id="mpl-title"></h1><div class="mp-plate mp-form" id="mpl-fields"></div>
+  </template>
+<section class="mp-flow" id="mpl-flow" hidden><div class="mp-contents"><div class="mp-byline"><button class="mp-back" id="mpl-back">← На главную</button><span class="mp-mini" id="mpl-step"></span></div><h1 id="mpl-title"></h1><div class="mp-plate mp-form" id="mpl-fields"></div>
 <div class="mp-error" role="alert" id="mpl-error" hidden></div><div class="mp-info" role="status" id="mpl-wait"></div></div></section>
 </div></body></html>

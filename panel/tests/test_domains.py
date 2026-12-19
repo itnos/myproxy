@@ -325,6 +325,10 @@ def main():
     st=dict(nodes={'1':{},'2':{}},routingVersion=2,rules=dict(CZ='1',IL='2'),default='1',rev=9)
     for n in (1,2):N.health.record(n,st['nodes'][str(n)],True)
     assert not N.domain_enabled(st)
+    # Без подходящего кода именно общий выход определяет доступ.
+    assert N.assignments(st,peers)['10.8.1.3']==1
+    st['default']=None
+    assert N.assignments(st,peers)['10.8.1.3'] is None
     route_checks(st,peers,one,two)
     panel_access(st,peers,one,two)
     rule_recipients(st,peers,one,two)
