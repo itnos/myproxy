@@ -3099,8 +3099,38 @@
     change('xray_remove','Удалить подписку','Эта ссылка и её профили перестанут работать. Клиент и его правила сохранятся.',true)
   }
 
+  function themeSettings(){
+    const section=el('theme').content.firstElementChild.cloneNode(true)
+    const buttons=section.querySelectorAll('button')
+    const error=section.querySelector('[role=alert]')
+    const html=document.documentElement
+    function apply(mode){
+      html.dataset.theme=mode
+      for(const button of buttons)press(button,button.dataset.mode===mode)
+    }
+    apply(html.dataset.theme||'system')
+    for(const button of buttons)button.onclick=()=>{
+      const previous=html.dataset.theme,theme=button.dataset.mode
+      if(theme===previous)return
+      task(async()=>{
+        apply(theme)
+        error.hidden=true
+        try{
+          const saved=await api({op:'set_theme',theme})
+          if(saved.theme!==theme)throw Error('Сервер не подтвердил выбор темы.')
+        }catch(e){
+          apply(previous)
+          error.textContent=e.message
+          error.hidden=false
+        }
+      },'')
+    }
+    fields.append(section)
+  }
+
   function transfer(){
     screen('Настройки',location.hostname)
+    themeSettings()
     const n=Object.keys(db.nodes).length
     fields.append(make('h2','','На этом сервере'))
     option('Маршрутизация по доменам и IP',(db.domainRouting?.enabled?'Включена':'Выключена')+' · списков — '+(db.domainRouting?.lists.length||0)+' · правил — '+(db.domainRouting?.rules.length||0),domainEditor)

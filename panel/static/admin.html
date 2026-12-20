@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ru"><head>
+<html lang="ru" data-theme="{{ theme }}"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex, nofollow"><link rel="stylesheet" href="/studio.css"><title>MyProxy · маршруты клиентов</title><script defer src="/private/admin.js"></script></head><body class="private">
 <div id="mp-route-lab">
@@ -80,6 +80,17 @@
       <div class="mp-dash-help" id="mpl-stats-note" hidden>Трафик Amnezia и Xray суммируется. Время последней связи берётся из более свежего подключения. Нажмите на имя, чтобы посмотреть данные отдельно.<br>«Вход» показывает адрес из последнего конфига, выданного MyProxy.</div>
     </section>
   </section>
+  <template id="mpl-theme">
+    <div class="mp-theme">
+      <span id="mpl-theme-title">Тема</span>
+      <div class="mp-formats" role="group" aria-labelledby="mpl-theme-title">
+        <button type="button" data-mode="system">Авто</button>
+        <button type="button" data-mode="dark">Тёмная</button>
+        <button type="button" data-mode="light">Светлая</button>
+      </div>
+      <div class="mp-error" role="alert" hidden></div>
+    </div>
+  </template>
   <template id="mpl-prefixes">
     <div class="mp-split">
       <div class="mp-flex"><h2>Назначения</h2><button class="mp-question" aria-label="Как работают префиксы" aria-controls="mpl-prefix-help" aria-expanded="false">?</button></div>

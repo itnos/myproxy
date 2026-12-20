@@ -53,6 +53,7 @@ def main():
         def change(password=pw,who=client):
             return api('login',who,action='change',password=password,confirm=password)
         assert api('manage',op='state').status_code==401 and private()==401
+        assert api('manage',op='set_theme',theme='dark').status_code==401
         assert api('manage',op='server_status').status_code==401
         assert page().status_code==302 and page().location=='/#login' and 'no-store' in page().headers['Cache-Control']
         assert client.get('/private/admin.html',base_url=W.ORIGIN,headers={'Accept':'*/*'}).status_code==401
@@ -78,6 +79,7 @@ def main():
         cookie=first.headers['Set-Cookie']
         assert all(x in cookie for x in ('Secure','HttpOnly','SameSite=Strict','__Host-mp='))
         assert private()==401 and api('manage',op='state').status_code==401
+        assert api('manage',op='set_theme',theme='dark').status_code==401
         assert client.get('/private/admin.html',base_url=W.ORIGIN).status_code==401
         assert change(initial).status_code==400
         assert change(' '*16).status_code==400
@@ -88,6 +90,33 @@ def main():
         assert result.status_code==200 and result.json['change_required'] is False
         assert result.headers['Set-Cookie']!=cookie
         assert private()==200 and page().status_code==200 and private(second)==401 and change(who=second).status_code==401
+        with patch.object(W,'send_control') as rpc:
+            profile=W.DB/'admin-profile.json'
+            auth=(W.DB/'auth.json').read_bytes()
+            assert not profile.exists() and b'data-theme="system"' in page().data
+            assert 'no-store' in page().headers['Cache-Control']
+            assert api('manage',op='set_theme',theme='dark',rev=5).json=={'theme':'dark'}
+            assert profile.stat().st_mode & 0o777==0o600
+            assert sign(pw,second).status_code==200 and b'data-theme="dark"' in page(second).data
+            for invalid in ('auto','',None,True,1,[],{},'dark" onclick="'):
+                assert api('manage',op='set_theme',theme=invalid).status_code==400
+            assert api('manage',op='set_theme').status_code==400
+            assert api('manage',op='set_theme',theme='light',user='other').status_code==400
+            with patch.object(Path,'replace',side_effect=OSError):
+                assert api('manage',op='set_theme',theme='light').status_code==503
+            assert b'data-theme="dark"' in page().data
+            assert api('manage',second,op='set_theme',theme='light').status_code==200
+            assert api('logout',second).status_code==200 and private(second)==401
+            assert b'data-theme="light"' in page().data
+            assert api('manage',op='set_theme',theme='system').status_code==200
+            assert b'data-theme="system"' in page().data
+            for broken in ('{','[]','{"theme":"bad"}'):
+                profile.write_text(broken)
+                assert b'data-theme="system"' in page().data
+            assert api('manage',op='set_theme',theme='dark').status_code==200
+            assert (W.DB/'auth.json').read_bytes()==auth
+            rpc.assert_not_called()
+        print('PASS тема профиля, второй сеанс, отказ записи и безопасный возврат к автоматическому режиму')
         with patch.object(W,'send_control',return_value=dict(ok=True)) as send:
             for op in ('client_delete','client_prepare','addresses'):
                 assert api('manage',op=op).status_code==403 and api('transfer',op=op).status_code==403
@@ -193,6 +222,7 @@ def main():
         W.set_password(personal)
         assert change().status_code==401 and sign(initial).status_code==401
         assert sign(personal).json['change_required'] is False and private()==200
+        assert b'data-theme="dark"' in page().data
         assert not W.init(other) and W.ph.verify(W.read()['hash'],personal)
         W.failures.clear()
         for _ in range(6): assert api('login',username='user',password=initial).status_code==401

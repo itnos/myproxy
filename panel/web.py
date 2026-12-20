@@ -1,5 +1,5 @@
 """Single-worker WSGI service. No VPN privileges, no generic proxy/command endpoint."""
-from flask import Flask, request, jsonify, send_from_directory, abort, redirect
+from flask import Flask, request, jsonify, send_from_directory, render_template_string, abort, redirect
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 import hashlib, json, os, re, secrets, socket, threading, time
@@ -15,6 +15,29 @@ app.config['MAX_CONTENT_LENGTH']=12*1024*1024
 ph=PasswordHasher(time_cost=3,memory_cost=65536,parallelism=2)
 guard=threading.Lock()
 sessions={}; failures={}; admin='__Host-mp'
+THEMES=('system','light','dark')
+
+def panel_theme():
+    # У панели одна учётная запись admin. Оформление хранится отдельно от пароля и маршрутов.
+    try:
+        profile=json.loads((DB/'admin-profile.json').read_text())
+    except (OSError,ValueError,RecursionError):
+        return 'system'
+    if isinstance(profile,dict) and profile.get('theme') in THEMES:return profile['theme']
+    return 'system'
+
+def save_theme(q):
+    if set(q)-{'rev'}!={'op','theme'} or q['theme'] not in THEMES:
+        return err('Выберите тему панели.',400)
+    with guard:
+        try:
+            tmp=DB/'.admin-profile-next'
+            tmp.write_text(json.dumps({'theme':q['theme']}))
+            tmp.replace(DB/'admin-profile.json')
+        except OSError:
+            return err('Не удалось сохранить тему в профиле.',503)
+    return jsonify(theme=q['theme'])
+
 def digest(s): return hashlib.sha256(s.encode()).hexdigest()
 def read():
     return json.loads((DB/'auth.json').read_text())
@@ -137,6 +160,9 @@ def private_asset(asset):
         if request.headers.get('Sec-Fetch-Mode')=='navigate' or 'text/html' in request.headers.get('Accept','').lower():
             return redirect('/#login',code=302)
         return err(code=401)
+    if asset=='admin.html':
+        # Выбираем тему до загрузки стилей, чтобы при входе не мигал фон.
+        return render_template_string((STATIC/asset).read_text(),theme=panel_theme())
     return send_from_directory(str(STATIC),asset,conditional=False)
 @app.post('/api/login')
 def login():
@@ -199,6 +225,7 @@ def manage():
         if request.cookies.get(admin):
             res[0].set_cookie('__Host-mp-show-login','1',max_age=45,secure=True,samesite='Strict',path='/')
         return res
+    if isinstance(q,dict) and q.get('op')=='set_theme':return save_theme(q)
     if not isinstance(q,dict) or q.get('op') not in ('state','server_status','default','rule','delete','probe','server_switch','server_edit','remove','fingerprint','add','ssh_pin','invite','revoke','update_check','update_install','update_status',
                                                     'xray_save','xray_pause','xray_resume','xray_remove','xray_rotate','xray_link','xray_original','xray_test',
                                                     'client_add','client_rename','client_pause','client_resume','client_rotate','client_issued','route_probe'): return err()
