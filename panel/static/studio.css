@@ -284,6 +284,7 @@ body.private{background:light-dark(#f5f7fb,#101724)}
 #mp-route-lab .mp-client-name .mp-peer-link{display:block;position:relative;font:inherit;line-height:1.4;text-align:left;color:var(--ac);padding:0 0 0 12px;min-height:24px}
 #mp-route-lab .mp-peer-link:before{position:absolute;left:0;top:9px;color:var(--soft)}
 #mp-route-lab .mp-recent .mp-peer-link:before{color:var(--green)}
+#mp-route-lab #mpl-clients tr:not(.mp-recent) .mp-peer-link:before{visibility:hidden}
 #mp-route-lab .mp-peer-link:hover{text-decoration:underline}
 #mp-route-lab .mp-table-scroll{position:relative;overflow-x:auto;overscroll-behavior-x:contain;max-width:100%;min-width:0;container:scroll / inline-size}
 #mp-route-lab [data-row-caption]{cursor:pointer}

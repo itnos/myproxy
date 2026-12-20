@@ -1,5 +1,5 @@
 #!/bin/bash
-# MyProxy v1.6.20. Only verified regular files are materialized.
+# MyProxy v1.6.21. Only verified regular files are materialized.
 set -euo pipefail
 umask 077
 if [[ ${1:-} != --check ]]; then export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; fi
@@ -70,7 +70,7 @@ fi
 trap 'mp_stop_timer; rm -rf -- "$dir"' EXIT
 cd "$dir"
 mp_stage 'Загружаю файлы MyProxy с GitHub и проверяю их целостность'
-archive='https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.6.20'
+archive='https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.6.21'
 if command -v curl >/dev/null; then
   curl -q --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 --max-filesize 4194304 -fsSL "$archive" -o source.tar.gz
 else
@@ -96,13 +96,13 @@ files={
   "nginx-ip.in": "46b9219e2d5969bf41357d2c3e4777600f94c13d2ea3f12f4be5a21eebc5049d",
   "progress.sh": "56986bdf59fe1620cc3944fd3db9b814810017005fc6bc58153a0eef7c64488d",
   "relay.py": "6f969eaf890b097c634b0ff60001a2d7c91e77ed6e4961d727816890b47a5e10",
-  "repository.json": "4a93eaef13402e44e3cb39f5ec744db561b29025aa8c060bfc64879823533bb7",
+  "repository.json": "f657f597be6664b8b799a0a5b101e433ab46baa27c94d3faf8691e56ee804253",
   "reverse.py": "22cc66979240d5429eaf415a5b8b8ce98c23d572a7a4a5769de78be07fff5068",
   "reverse_exit.py": "45b821b639afc82bb92606d066c1f5d8fb5f9cb3dbe44556c8c4d0685c77fbf1",
   "sshops.py": "96552b7d609538b86bce69a44959e50b3bb2d767cf856effc884ef7a905ef483",
   "static/admin.html": "496963ff4e64b1ff21d78e039bf3b7969ab5315a8a78cf1df846662a4a8982ed",
   "static/admin.js": "c3ea3743d50dc847919928d0485d3709104cd3550e874694b5031fe34c3e9ef9",
-  "static/studio.css": "bd520376f38a26feb1985017e85f8ee9dcd0234fe38a356d8b6dbe7fe6fd176e",
+  "static/studio.css": "345bbc9d16adf5edb104645e03e2959288383989730adff66a1b6e416918329c",
   "static/studio.html": "5a50fa854efee26a36c5de4137e9d990b5e3a5538465753e34f3768de2276975",
   "static/studio.js": "86b9d6475407e30b9f1e43ae5f7d6413c0673a87ac8e32b911c2b93452f8f452",
   "tests/panel_https.py": "c68e90cd69df99834f473dcfe87359ae80650ea81dca374fb0154f9304ff1eb3",
@@ -151,7 +151,7 @@ with tarfile.open('source.tar.gz','r:gz') as arc:
         path.parent.mkdir(parents=True,exist_ok=True)
         path.write_bytes(data)
 if files:raise SystemExit('Missing files: '+str(list(files)))
-print('PASS MyProxy v1.6.20 SHA-256')
+print('PASS MyProxy v1.6.21 SHA-256')
 PY
 mp_stop_timer
 if [[ ${1:-} = --check ]]; then exit 0; fi
