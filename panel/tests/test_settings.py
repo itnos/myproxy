@@ -94,9 +94,17 @@ def main(root,plain=False):
     phrase=secrets.token_urlsafe(24)
     raw=T.serial(original)
     args=dict(format='json') if plain else dict(phrase=phrase)
-    archive=C.run(dict(op='export',rev=7,**args))['archive']
+    archive=C.run(dict(op='export',rev=7,theme='dark',**args))['archive']
+    assert T.read_archive(dict(archive=archive,**args))['theme']=='dark'
     if plain:
-        assert json.loads(archive)['routes']==original and phrase not in archive
+        assert json.loads(archive)['routes']==dict(original,clientExits={}) and phrase not in archive
+        assert json.loads(archive)['overview']['Тема панели']=='Тёмная'
+        for invalid in ('auto','',False,{},[],None):
+            doc=json.loads(archive)
+            doc.pop('sha256')
+            doc['theme']=invalid
+            doc['sha256']=T.snapshot_hash(doc)
+            refused(T.unpack,json.dumps(doc))
         refused(T.read_archive,dict(archive=archive,phrase=phrase))
         refused(T.read_archive,dict(archive=archive.replace('IL-01','IL-03'),**args))
         refused(T.read_archive,dict(archive='{"time":0,'+archive[1:],**args))
@@ -121,6 +129,18 @@ def main(root,plain=False):
         return C.run(params)
     info=call()
     assert info['clients']==4 and len(clients)==5
+    assert info['theme']=='dark'
+    theme=dict(choice(),theme=True)
+    legacy=T.plain_copy(raw) if plain else T.seal(raw,phrase)
+    assert call(archive=legacy).get('theme') is None
+    refused(call,'settings_plan',archive=legacy,selection=theme)
+    for invalid in (1,'dark',None):refused(plan,dict(choice(),theme=invalid))
+    review=plan(theme)
+    assert review['theme']=='dark' and review['themeOnly'] is True
+    with patch.object(N,'save',side_effect=AssertionError('Запись маршрутов')),patch.object(N,'apply',side_effect=AssertionError('Смена маршрутов')):
+        assert restore(theme,review)==dict(ok=True,themeOnly=True,theme='dark')
+    assert not events and N.settings()==original and not T.journal().exists()
+    print('PASS восстановление только темы, старые копии и проверка выбора', 'JSON' if plain else 'mpbackup')
     assert all(node['action']=='same' for node in info['servers'])
     assert not any(v in json.dumps(info) for v in [files[T.FILES[2]],'clientsTable',raw['peers']['1']['sk']])
     refused(call,phrase='bad'+phrase)
@@ -149,13 +169,15 @@ def main(root,plain=False):
         refused(plan,bad)
     first=choice(['3'],['CZ'])
     review=plan(first)
+    assert 'theme' not in review
+    refused(restore,dict(first,theme=True),review)
     refused(call,'settings_restore',selection=first,token=review['token'])
     refused(restore,choice(['3'],['WORK']),review)
     refused(call,'settings_restore',selection=first,confirm=True,token=review['token'],archive=T.seal(raw,phrase))
     assert not events
     with patch.object(P,'start',side_effect=RuntimeError('offline')):refused(restore,first,review)
     assert not T.journal().exists() and not N.path(3).exists() and N.settings()['rev']==8
-    restore(first,review)
+    assert 'theme' not in restore(first,review)
     state=N.settings()
     assert state['rules']=={'CZ':'3'} and N.gateways(state)=={3} and state['default'] is None
     assert set(state['nodes'])=={'3'} and 'Endpoint' not in (N.path(3)/'link.conf').read_text()
@@ -230,7 +252,9 @@ def main(root,plain=False):
         '[]',newkey,public(newkey),key()]))
     migration=call('preview')
     assert migration['clients']==4 and current[0]['clientsTable']=='[]'
-    call('restore',confirm=P.gateway(),clients=[v['id'] for v in migration['profiles']],token=migration['token'])
+    assert migration['theme']=='dark' and 'theme' not in call('preview',archive=legacy)
+    moved=call('restore',confirm=P.gateway(),clients=[v['id'] for v in migration['profiles']],token=migration['token'])
+    assert moved['theme']=='dark' and 'theme' not in N.settings()
     assert current[0]==files and T.conf_info(current[0])[2]==4
     print('PASS separate full migration restores four server profiles on a fresh ingress only')
     reset()
@@ -252,6 +276,7 @@ def main(root,plain=False):
     runtime=profile_lab(current)
     previous=copy.deepcopy(current[0])
     preview=call('clients_preview')
+    assert 'theme' not in preview
     assert [v['action'] for v in preview['profiles']]==['same','add','same','add']
     assert not any(k in json.dumps(preview) for k in [*runtime,files[T.FILES[2]]])
     request=dict(clients=[ids[1]],token=preview['token'],confirm=True)
@@ -284,7 +309,7 @@ def gateway_snapshot(root,plain):
     args=dict(format='json') if plain else dict(phrase=secrets.token_urlsafe(24))
     args['archive']=C.run(dict(op='export',rev=7,**args))['archive']
     data=T.read_archive(args)
-    assert data['routes']==old
+    assert data['routes']==dict(old,clientExits={})
     if plain:
         overview=json.loads(args['archive'])['overview']
         assert overview['Выход по умолчанию']=='IL-01 → CZ-03 → IL-04 · резерв через 7 мин'
@@ -328,7 +353,7 @@ def route_snapshot(root,plain):
     saved=C.run(dict(op='export',rev=7,**args))
     args['archive']=saved['archive']
     assert saved['routing']==dict(servers=3,prefixes=3,default='1',lists=2,personal=1,shared=2,enabled=True,direct=True,ech=True,dns=dict(mode='auto'))
-    assert T.read_archive(args)['routes']==old
+    assert T.read_archive(args)['routes']==dict(old,clientExits={})
     if plain:
         rows=json.loads(args['archive'])['overview']['Правила']
         assert rows[0]=={'Список':'Пример','Для кого':'IL-A','Выход':'CZ-03'}
@@ -440,8 +465,9 @@ def access_roundtrip(root):
         refused(run,'ssh_store',id=1,host='1.1.1.1',port=22,fingerprint=pin,user='root',credential='another')
     assert N.settings()==stored
     with patch.object(T.time,'time',return_value=int(time.time())):
-        plain=run('export',format='json')
-        encrypted=run('export',phrase=phrase)
+        plain=run('export',format='json',theme='light')
+        encrypted=run('export',phrase=phrase,theme='light')
+    assert json.loads(plain['archive'])['theme']=='light'
     assert plain['sshCount']==2 and all(x not in plain['archive'] for x in (pinpass,entry['box'],'sshAccess'))
     assert json.loads(plain['archive'])['ssh']['1']['secret']==secret
     assert json.loads(plain['archive'])['ssh']['3']['secret']==private
@@ -459,10 +485,10 @@ def access_roundtrip(root):
     copy_args=dict(archive=plain['archive'],format='json')
     info=run('settings_preview',**copy_args)
     assert info['servers'][0]['action']=='access' and secret not in json.dumps(info)
-    sel=choice(['1'])
+    sel=dict(choice(['1']),theme=True)
     review=run('settings_plan',**copy_args,selection=sel)
-    assert secret not in json.dumps(review)
-    run('settings_restore',**copy_args,selection=sel,confirm=True,token=review['token'])
+    assert secret not in json.dumps(review) and review['theme']=='light'
+    assert run('settings_restore',**copy_args,selection=sel,confirm=True,token=review['token'])['theme']=='light'
     assert not events and T.open_ssh(N.settings()['nodes']['1'])['secret']==secret
     run('settings_reset',confirm='ОЧИСТИТЬ')
     copy_args=dict(archive=encrypted['archive'],phrase=phrase)

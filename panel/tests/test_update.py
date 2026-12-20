@@ -16,13 +16,36 @@ def package(key,v,extra=None):
     files.update({'repository.json':json.dumps(dict(ref=v,repo='itnos/myproxy',sha256='e'*64)),
                   'static/admin.js':'release '+v,'control.py':'# '+v+'\n'})
     if extra:files.update(extra)
-    body=json.dumps(dict(repo='itnos/myproxy',version=v,format=1,files=files,notes='test')).encode()
+    body=json.dumps(dict(repo='itnos/myproxy',version=v,format=1,files=files,notes='test'),ensure_ascii=False).encode()
     return key.sign(U.MAGIC+body)+body
+def check_limits(key):
+    assert U.FILE_LIMIT==1024**2 and U.LIMIT==4*1024**2
+    with patch.object(U.sp,'run') as curl:
+        U.download()
+        args=curl.call_args.args[0]
+        assert args[args.index('--max-filesize')+1]==str(U.LIMIT)
+    # Проверяем байты UTF-8, включая границу ровно в 1 МиБ.
+    js='Я'*(U.FILE_LIMIT//2)
+    assert len(js.encode())==U.FILE_LIMIT
+    refused(U.verify,package(key,'v1.2.10',{'static/admin.js':js+'x'}))
+    extra={'static/admin.js':js,'static/studio.js':'a'*U.FILE_LIMIT,
+           'static/studio.css':'b'*U.FILE_LIMIT,'static/admin.html':''}
+    remaining=U.LIMIT-len(package(key,'v1.2.10',extra))
+    assert 0<remaining<U.FILE_LIMIT
+    extra['static/admin.html']='c'*remaining
+    good=package(key,'v1.2.10',extra)
+    assert len(good)==U.LIMIT and U.verify(good)['files']['static/admin.js']==js
+    extra['static/admin.html']+='c'
+    large=package(key,'v1.2.10',extra)
+    assert len(large)==U.LIMIT+1
+    refused(U.verify,large)
+    print('PASS лимиты загрузки, 1 МиБ на файл и 4 МиБ на пакет, превышение на один байт')
+    return good
 def main():
     key=Ed25519PrivateKey.generate()
     U.KEY=key.public_key().public_bytes(Encoding.Raw,PublicFormat.Raw).hex()
     old=package(key,'v1.2.9')
-    good=package(key,'v1.2.10')
+    good=check_limits(key)
     refused(U.verify,package(Ed25519PrivateKey.generate(),'v1.2.10'))
     refused(U.verify,good[:-1]+b'!')
     refused(U.verify,package(key,'v1.3.0',{'../file':'test'}))
@@ -62,6 +85,7 @@ def main():
             U.start(req);U.worker()
             assert system.call_args.args[0]==['systemctl','restart','myproxy-control.service']
             assert U.status()['phase']=='done' and U.current()=='v1.2.10' and not U.running()
+            assert (U.BASE/'static/admin.js').stat().st_size==U.FILE_LIMIT
             assert (U.BASE/'routes.json').read_bytes()==b'keep'
             assert not U.check()['newer']
             fetch.return_value=old

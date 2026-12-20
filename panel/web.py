@@ -26,16 +26,17 @@ def panel_theme():
     if isinstance(profile,dict) and profile.get('theme') in THEMES:return profile['theme']
     return 'system'
 
+def write_theme(theme):
+    with guard:
+        tmp=DB/'.admin-profile-next'
+        tmp.write_text(json.dumps({'theme':theme}))
+        tmp.replace(DB/'admin-profile.json')
+
 def save_theme(q):
     if set(q)-{'rev'}!={'op','theme'} or q['theme'] not in THEMES:
         return err('Выберите тему панели.',400)
-    with guard:
-        try:
-            tmp=DB/'.admin-profile-next'
-            tmp.write_text(json.dumps({'theme':q['theme']}))
-            tmp.replace(DB/'admin-profile.json')
-        except OSError:
-            return err('Не удалось сохранить тему в профиле.',503)
+    try:write_theme(q['theme'])
+    except OSError:return err('Не удалось сохранить тему в профиле.',503)
     return jsonify(theme=q['theme'])
 
 def digest(s): return hashlib.sha256(s.encode()).hexdigest()
@@ -226,7 +227,7 @@ def manage():
             res[0].set_cookie('__Host-mp-show-login','1',max_age=45,secure=True,samesite='Strict',path='/')
         return res
     if isinstance(q,dict) and q.get('op')=='set_theme':return save_theme(q)
-    if not isinstance(q,dict) or q.get('op') not in ('state','server_status','default','rule','delete','probe','server_switch','server_edit','remove','fingerprint','add','ssh_pin','invite','revoke','update_check','update_install','update_status',
+    if not isinstance(q,dict) or q.get('op') not in ('state','server_status','default','rule','delete','exit_save','exit_delete','exit_cleanup','client_exit','probe','server_switch','server_edit','remove','fingerprint','add','ssh_pin','invite','revoke','update_check','update_install','update_status',
                                                     'xray_save','xray_pause','xray_resume','xray_remove','xray_rotate','xray_link','xray_original','xray_test',
                                                     'client_add','client_rename','client_pause','client_resume','client_rotate','client_issued','route_probe'): return err()
     if q['op']=='route_probe' and set(q)-{'destination'}!={'op','rev','ref','host','scheme','via'}:return err()
@@ -308,11 +309,27 @@ def transfer():
         return send_control(q)
     if q.get('format')=='json':
         if 'phrase' in q:return err('У открытой копии нет пароля архива.',400)
-        return send_control(q)
-    if q.get('format','encrypted')!='encrypted':return err('Выберите формат копии.',400)
-    if not isinstance(q.get('phrase'),str) or q.get('phrase')==password:
+    elif q.get('format','encrypted')!='encrypted':return err('Выберите формат копии.',400)
+    elif not isinstance(q.get('phrase'),str) or q.get('phrase')==password:
         return err('Выберите отдельный пароль архива.')
-    return send_control(q)
+    # В копию передаём только сохранённый режим, без данных входа в панель.
+    if q['op']=='export':q['theme']=panel_theme()
+    result=send_control(q)
+    if q['op'] not in ('restore','settings_restore'):return result
+    response=app.make_response(result)
+    if response.status_code!=200:return response
+    # Служба возвращает тему из проверенной копии только после подтверждённого восстановления.
+    restored=response.get_json()
+    if 'theme' not in restored:return response
+    if restored['theme'] not in THEMES:return err('Неизвестная тема панели.',400)
+    try:write_theme(restored['theme'])
+    except OSError:
+        if restored.get('themeOnly'):return err('Не удалось сохранить тему в профиле.',503)
+        del restored['theme']
+        restored['themeWarning']='Не удалось сохранить тему. Выберите её в настройках панели.'
+        return jsonify(restored)
+    return response
+
 def send_control(q):
     # Проверяем границу привилегий ещё раз непосредственно перед отправкой.
     # Публичным обработчикам доступны только два фиксированных сообщения.

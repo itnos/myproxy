@@ -12,6 +12,7 @@ from reverse import check
 
 MAGIC=b'MyProxy-transfer-1\n'
 JSON_FORMAT='MyProxy-JSON-1'
+THEME_NAMES={'system':'Авто','light':'Светлая','dark':'Тёмная'}
 ECH_LABEL='Защита HTTPS при скрытом домене (ECH)'
 MAX_SNAPSHOT=8*1024*1024
 FILES=('awg0.conf','clientsTable','wireguard_server_private_key.key','wireguard_server_public_key.key','wireguard_psk.key')
@@ -67,15 +68,26 @@ def gateway_label(st,key):
     order=' → '.join(st['nodes'][str(n)]['name'] for n in ids)
     return order+(f' · резерв через {N.target_delay(key)//60} мин' if len(ids)>1 else '')
 
+def valid_theme(value):
+    return isinstance(value,str) and value in THEME_NAMES
+
 def overview(data):
     st=N.server_routes(data['routes'])
     result={'Серверы':[{'Имя':node['name'],'Страна':node['code'] or 'Не указана',
                          'Состояние':'Выключен' if N.exit_off(st,k) else 'Включён'}
                         for k,node in st['nodes'].items()],
             'Выход по умолчанию':gateway_label(st,st['default']),
-            'Префиксы':{p+'-':gateway_label(st,code) for p,code in st['rules'].items()},
+            'Префиксы':{p+'-':gateway_label(st,st['rules'][k]) for p,k in N.prefix_index(st).items()},
             'Резерв DNS':dns_label(st),
             'Доступ SSH':{st['nodes'][k]['name']:'ssh → '+k+' → secret' for k in data.get('ssh',{})}}
+    if 'exitProfiles' in st or 'clientExits' in st:
+        profiles=N.exit_profiles(st)
+        result['Выходы']={v['name']:gateway_label(st,st['rules'][k]) for k,v in profiles.items()}
+        users={N._ref(v['clientId']):v['userData'].get('clientName') for v in json.loads(data['amnezia'][FILES[1]])
+               if isinstance(v['clientId'],str)}
+        result['Ручные назначения']=[{'Клиент':users.get(ref) or ref,'Выход':profiles[k]['name'] if k else 'По умолчанию'}
+                                      for ref,k in st.get('clientExits',{}).items()]
+    if 'theme' in data:result['Тема панели']=THEME_NAMES[data['theme']]
     if data.get('outbounds'):
         result['Импортированные выходы']={st['nodes'][k]['name']:'outbounds → '+k for k in data['outbounds']}
     if 'domainRouting' not in st and not data.get('xray'):return result
@@ -131,11 +143,12 @@ def unpack(text,legacy=False):
     try:
         doc=json.loads(text,object_pairs_hook=unique)
         if not isinstance(doc,dict):raise ValueError()
-        if legacy and 'format' not in doc and 'ssh' not in doc:return doc
+        if legacy and 'format' not in doc and 'ssh' not in doc and 'theme' not in doc:return doc
         expected=doc.pop('sha256',None)
         if not isinstance(expected,str) or not re.fullmatch('[a-f0-9]{64}',expected):raise ValueError()
         if doc.get('format')!=JSON_FORMAT or type(doc.get('version')) is not int or doc['version']!=1:raise ValueError()
-        if set(doc)-{'xray','outbounds'}!={'format','overview','version','time','gateway','published','routes','peers','amnezia','ssh'}:raise ValueError()
+        if set(doc)-{'xray','outbounds','theme'}!={'format','overview','version','time','gateway','published','routes','peers','amnezia','ssh'}:raise ValueError()
+        if 'theme' in doc and not valid_theme(doc['theme']):raise ValueError()
         if not all(isinstance(doc[k],dict) for k in ('routes','peers','amnezia','overview','ssh')):raise ValueError()
         if not hmac.compare_digest(expected,snapshot_hash(doc)):raise ValueError()
         del doc['format'],doc['overview']
@@ -313,8 +326,15 @@ def restore_outbounds(data,fresh,ids):
 
 def serial(st):
     routes=copy.deepcopy(N.server_routes(st))
+    N.check_exits(routes)
     if 'dnsOrder' in routes:routes['dnsOrder']=N.dns_order(st)
     data={'version':1,'time':int(time.time()),'gateway':P.gateway(),'published':N.OUTSIDE,'routes':routes,'ssh':{},'peers':link_keys(st),'amnezia':live_files()}
+    # До первой правки все назначения автоматические. Сохраняем это явно.
+    # Список сверяем с профилями именно этой копии, без изменения живых настроек.
+    pins=routes.setdefault('clientExits',{})
+    if pins:
+        saved=profile_parts(data['amnezia'])[1]
+        routes['clientExits']={ref:k for ref,k in pins.items() if ref in saved}
     if routes.pop('xray',None):data['xray']=open_xray(st)
     for key,node in routes['nodes'].items():
         if node.get('imported'):
@@ -334,6 +354,8 @@ def restore_ssh(data,fresh,ids):
 def routing_info(st):
     st=N.server_routes(st)
     result=dict(servers=len(st['nodes']),prefixes=len(st['rules']),default=st['default'],dns=dict(mode='auto'))
+    if 'exitProfiles' in st or st.get('clientExits'):
+        result.update(exits=len(st['rules']),prefixes=len(N.prefix_index(st)),assignments=len(st.get('clientExits',{})))
     off=sum(N.exit_off(st,k) for k in st['nodes'])
     if off:result['serversOff']=off
     if 'domainRouting' in st:
@@ -471,6 +493,15 @@ def runtime_profiles():
         check(len(fields)==2 and fields[1].endswith('/32'),'Проверьте адреса действующих клиентов.')
         result[fields[0]]=fields[1][:-3]
     return result
+
+def confirm_removed(refs):
+    # Неполная таблица имён или временно отключённый профиль не означают удаление.
+    files=live_files()
+    stored=profile_parts(files)[1]
+    present=set(stored)|{N._ref(key) for key in runtime_profiles()}
+    present.update(N._ref(row['clientId']) for row in json.loads(files[FILES[1]]))
+    check(refs.isdisjoint(present) and files==live_files(),
+          'Список Amnezia изменился или профиль ещё существует. Обновите данные.')
 def write_client_file(name,old,new):
     check(name in FILES[:2],'Неверный файл клиентов.')
     # Do not overwrite a concurrent change from the Amnezia application.
@@ -547,15 +578,45 @@ def restore_clients(q,data,st):
         values.pop('ListenPort',None)
         return values
     check(parameters(head)==parameters(oldhead),'На сервере отличаются параметры AmneziaWG или подсеть. Проверьте настройки.')
+    source=N.server_routes(data['routes'])
+    N.check_exits(source)
+    profiles=profile_choices(items,existing)
+    pins=source.get('clientExits',{})
+    conflicts=set()
+    options=None
+    for profile in profiles:
+        ref=profile['id']
+        if profile['action']!='add' or ref not in pins:continue
+        if options is None:options=compare_nodes(st,source,data['peers'],data.get('ssh'),data.get('outbounds'))
+        key=pins[ref]
+        label=N.exit_profiles(source)[key]['name'] if key else 'По умолчанию'
+        profile['savedExit']=label+' · '+gateway_label(source,N.destinations(source)[key])
+        if binding_matches(st,source,key,options,()):
+            profile['exitId']=key
+        else:
+            profile['chooseExit']=True
+            conflicts.add(ref)
     if q['op']=='clients_preview':
         prefs=st.get('endpoint',{})
-        return dict(profiles=profile_choices(items,existing),token=profile_token(q,current),
+        return dict(profiles=profiles,token=profile_token(q,current),
                     target=prefs.get('domain') if prefs.get('useVPN') else P.gateway(),
                     port=prefs.get('port') or N.OUTSIDE or conf_info(current)[1])
     verify_profile_token(q,current)
     check(q.get('confirm') is True and q.get('clients'),'Подтвердите возврат выбранных клиентов.')
     selected=selected_profiles(q['clients'],items,existing)
-    return append_profiles(with_client_state(st,data,q['clients']),current,existing,selected)
+    decisions=q.get('exitChoices',{})
+    check(isinstance(decisions,dict) and set(decisions)==conflicts.intersection(q['clients']),
+          'Выход изменился или удалён. Выберите выход для каждого отмеченного клиента.')
+    # Меняем только возвращаемые привязки. Пустая строка закрепляет общий
+    # выход, явный null возвращает автовыбор. Молчаливой замены нет.
+    resolved=dict(pins)
+    for ref,key in decisions.items():
+        if key is None:resolved.pop(ref)
+        else:
+            check(isinstance(key,str) and key in N.destinations(st),'Выберите существующий выход.')
+            resolved[ref]=key
+    updated=dict(data,routes=dict(source,clientExits=resolved))
+    return append_profiles(with_client_state(st,updated,q['clients']),current,existing,selected)
 def public_key(sk):
     return cmd(N.B/'musl',N.B/'awg','pubkey',data=R.key(sk)+'\n',masked=True)
 def global_ip(value,v):
@@ -597,6 +658,7 @@ def plan(data,st,c):
         summary['routing']['enabled']=N.domain_enabled(data['routes'])
     summary['sshCount']=len(data.get('ssh',{}))
     summary['xrayCount']=len(data.get('xray',{}))
+    if 'theme' in data:summary['theme']=data['theme']
     return summary,links,current,files,fresh
 def route_plan(data,st,c,*,local):
     valid_xray(data.get("xray",{}))
@@ -611,6 +673,7 @@ def route_plan(data,st,c,*,local):
     access=data.get('ssh',{})
     check(isinstance(access,dict) and set(access)<=set(data['peers']) and '0' not in access,'Неверный список доступов SSH.')
     old=N.server_routes(old)
+    N.check_exits(old)
     check(old.get('routingVersion')==2,'Неизвестный формат назначения серверов.')
     fresh=dict(rev=st['rev'],nodes={},routingVersion=2,default=old['default'],rules={},next=1)
     ids={};links=[];names=set();addresses=set();uids=set();places=None if local else P.candidates(st)
@@ -698,11 +761,13 @@ def route_plan(data,st,c,*,local):
         if off:fresh['nodes'][str(n)]['disabled']=True
     def destination(value):
         numbers=N.gateway_ids(value)
-        check(numbers and all(n in ids for n in numbers),'Проверьте серверы и задержки префиксов и выхода по умолчанию в копии.')
+        check(numbers and all(n in ids for n in numbers),'Проверьте серверы и задержки выходов в копии.')
         return N.gateway_value([ids[n] for n in numbers],N.target_delay(value))
     if old['default'] is not None:fresh['default']=destination(old['default'])
     for key,val in old['rules'].items():
-        fresh['rules'][c.prefix(key)]=destination(val)
+        fresh['rules'][key]=destination(val)
+    if 'exitProfiles' in old:fresh['exitProfiles']=copy.deepcopy(old['exitProfiles'])
+    if 'clientExits' in old:fresh['clientExits']=old['clientExits'].copy()
     if 'domainRouting' in old:
         # An archive cannot silently enable direct traffic.
         routes=copy.deepcopy(N.domain_settings(old['domainRouting']))
@@ -745,6 +810,9 @@ def recover(st,previous=None):
     """routes.json is the commit point. Retry interrupted rollback under the controller lock."""
     record=json.loads(journal().read_text())
     if st['rev']==record['rev']:
+        # Старая конфигурация могла уже содержать потерянные назначения.
+        # Для отката применяем те же блокировки, что и при обычном запуске.
+        st=N.runtime_routes(st)
         ns=block_clients(st,record['undo'])
         for key,files in record['undo'].items():
             n=int(key)
@@ -777,7 +845,7 @@ def replace_settings(st,fresh,links,keep,reset=False):
             check(not folder.exists() and not folder.is_symlink(),'Номер туннеля уже занят.')
             undo[key]=None
     previous=N._applied
-    ns=block_clients(st,undo) if undo or reset else None
+    ns=block_clients(N.runtime_routes(st),undo) if undo or reset else None
     N.put(journal(),json.dumps(dict(rev=st['rev'],undo=undo)))
     try:
         for key in undo:
@@ -837,9 +905,57 @@ def compare_nodes(st,source,peers,access=None,profiles=None):
         if node.get('imported'):
             result[key].update(imported=node['imported'],subscription=node['subscription'])
     return result
-def merge_selection(selection,st,source,options,links,c):
+def binding_matches(fresh,source,key,options,servers):
+    # Ручная привязка хранит идентификатор, название и префикс на неё не влияют.
+    target=N.destinations(source)[key]
+    return (key in N.destinations(fresh) and N.destinations(fresh)[key]==target and
+            all(k in fresh['nodes'] and k in options and (k in servers or options[k]['action'] in ('same','metadata','access'))
+                for k in map(str,N.gateway_ids(target))))
+
+def check_binding(fresh,source,key,options,servers):
+    label=N.exit_profiles(source)[key]['name'] if key else 'По умолчанию'
+    msg='Сначала восстановите выход «'+label+'» и его серверы из этой копии.'
+    check(binding_matches(fresh,source,key,options,servers),msg)
+
+def binding_options(st,source,data):
+    # Предлагать возврат в автоматический режим только для клиентов из копии.
+    if not (st.get('clientExits') or source.get('clientExits')):return {}
+    saved=profile_parts(data['amnezia'])[1]
+    current={ref:name for name,ref in N.read_peers().values()}
+    def describe(config,ref):
+        key=config.get('clientExits',{}).get(ref)
+        if key is None:return 'Автоматически'
+        if not key:return 'По умолчанию'
+        profile=N.exit_profiles(config).get(key)
+        return profile['name'] if profile else 'Выход не найден'
+    return {ref:[current[ref],describe(st,ref),describe(source,ref)] for ref in sorted(saved.keys() & current.keys())
+            if st.get('clientExits',{}).get(ref)!=source.get('clientExits',{}).get(ref)}
+
+def restored_profiles(st,source):
+    after=N.exit_profiles(source)
+    if 'exitProfiles' in source:return after
+    if 'exitProfiles' not in st:
+        # В обоих форматах без имён подпись определяется новым маршрутом
+        # и именем его первого сервера после применения выбранных изменений.
+        return N.exit_profiles(dict(source,nodes={**source['nodes'],**st['nodes']}))
+    # В старой копии задан только префикс. Вычисленная из имени сервера
+    # подпись не должна менять существующее название даже при смене маршрута.
+    before=N.exit_profiles(st)
+    return {k:dict(v,name=before[k]['name']) if k in before else v for k,v in after.items()}
+
+def same_exits(st,source):
+    before,after=N.exit_profiles(st),restored_profiles(st,source)
+    return {k for k,v in source['rules'].items() if st['rules'].get(k)==v and before.get(k)==after[k]}
+
+def server_metadata_only(selection,options):
+    keys=selection['servers']
+    return bool(keys) and all(options[k]['action'] in ('metadata','access') for k in keys) and not any(
+        selection.get(k) for k in ('assignments','rules','default','domains','xray'))
+
+def merge_selection(selection,st,source,options,links,c,bindings=None):
     check(isinstance(selection,dict) and {'servers','rules','default'}<=set(selection)<=
-          {'servers','rules','default','domains','resumeRouting','allowDirect','xray'} and
+          {'servers','rules','default','domains','resumeRouting','allowDirect','xray','theme','assignments'} and
+          type(selection.get('theme',False)) is bool and
           type(selection.get('xray',False)) is bool and
           type(selection.get('domains',False)) is bool and
           type(selection['default']) is bool,'Выберите настройки из копии.')
@@ -850,7 +966,10 @@ def merge_selection(selection,st,source,options,links,c):
         return keys
     servers=chosen('servers',options)
     rules=chosen('rules',source['rules'])
-    check(servers or rules or selection['default'] or selection.get('domains') or selection.get('xray'),'Выберите хотя бы один пункт.')
+    owners=chosen('assignments',bindings or {}) if 'assignments' in selection else []
+    if not (owners or servers or rules or selection['default'] or selection.get('domains') or selection.get('xray')):
+        check(selection.get('theme'),'Выберите хотя бы один пункт.')
+        return st,[],set(),dict(servers=[],routes=[],affected=[],themeOnly=True)
     fresh=copy.deepcopy(st)
     removed=set()
     for key in servers:
@@ -908,29 +1027,43 @@ def merge_selection(selection,st,source,options,links,c):
               'Заменяемый сервер используется для резерва DNS. Измените список резерва или восстановите правила вместе с серверами.')
         check(not any(str(n) in removed for n in N.referenced_nodes(st)),
               'Заменяемый сервер используется в правилах. Сначала измените их или восстановите правила вместе с серверами.')
+    before,after=N.exit_profiles(st),restored_profiles(fresh,source)
+    same=same_exits(st,source)
+    if rules and ('exitProfiles' in source or 'exitProfiles' in st):fresh['exitProfiles']=copy.deepcopy(before)
     for key in rules:
         code=source['rules'][key]
-        check(st['rules'].get(key)!=code,'Этот префикс уже настроен.')
-        previous=destination_label(st,st['rules'][key]) if key in st['rules'] else 'Нет правила'
-        routes.append([key+'-',previous,destination_label(fresh,code)])
+        check(key not in same,'Этот выход уже настроен.')
+        def describe(item):
+            return item['name']+(' · '+item['prefix']+'-' if item['prefix'] else '')
+        previous=describe(before[key])+' · '+destination_label(st,st['rules'][key]) if key in before else 'Нет выхода'
+        routes.append(['Выход',previous,describe(after[key])+' · '+destination_label(fresh,code)])
         fresh['rules'][key]=code
+        if 'exitProfiles' in fresh:fresh['exitProfiles'][key]=after[key].copy()
     if selection['default']:
         check(st['default']!=source['default'],'Выход по умолчанию уже совпадает.')
         routes.append(['Выход по умолчанию',destination_label(st,st['default']),destination_label(fresh,source['default'])])
         fresh['default']=source['default']
-    check(len(fresh['nodes'])<=32 and len(fresh['rules'])<=128,'Превышен лимит серверов или префиксов.')
+    check(len(fresh['nodes'])<=32 and len(fresh['rules'])<=128,'Превышен лимит серверов или выходов.')
+    for ref in owners:
+        key=source.get('clientExits',{}).get(ref)
+        if key is not None:check_binding(fresh,source,key,options,servers)
+        fresh=N.with_exit(fresh,ref,key)
+        routes.append(bindings[ref])
     # При замене слота явно показываем затронутые прежние назначения.
     affected=[]
     for key in sorted(removed):
-        names=[p+'-' for p,v in st['rules'].items() if int(key) in N.gateway_ids(v) and p not in rules]
+        names=[before[p]['name'] if 'exitProfiles' in st else p+'-' for p,v in st['rules'].items() if int(key) in N.gateway_ids(v) and p not in rules]
         if int(key) in N.gateway_ids(st['default']) and not selection['default']:names.append('выход по умолчанию')
         if not names:continue
-        check(key in fresh['nodes'],'Сначала переназначьте префиксы сервера «'+st['nodes'][key]['name']+'».')
+        check(key in fresh['nodes'],'Сначала измените выходы сервера «'+st['nodes'][key]['name']+'».')
         affected.append(dict(before=server_label(st['nodes'][key]),after=server_label(fresh['nodes'][key]),rules=names))
+    # Только имя, страна или параметры SSH сохраняются без применения маршрутов.
+    if server_metadata_only(selection,options):N.check_exits(fresh)
+    else:N.check_targets(fresh)
     pending=P.pending()
     if pending:
         check(not any(v['ip']==pending['ip'] or v['name'].lower()==pending['name'].lower() for v in fresh['nodes'].values())
-              and pending.get('prefix') not in fresh['rules'],'Есть совпадение с открытым приглашением. Завершите его или отзовите.')
+              and pending.get('prefix') not in N.prefix_index(fresh),'Есть совпадение с открытым приглашением. Завершите его или отзовите.')
     prepared=[]
     for n,cfg,sk,pk,shared in links:
         key=str(n)
@@ -968,18 +1101,23 @@ def settings(q,st,c):
     except RuntimeError:
         raise P.PairError('Проверьте ключи, Amnezia и доступность сетевых маршрутов на входе.') from None
     options=compare_nodes(st,fresh,data['peers'],data.get('ssh'),data.get('outbounds'))
+    bindings=binding_options(st,fresh,data) if op=='settings_preview' or isinstance(q.get('selection'),dict) and q['selection'].get('assignments') else {}
     if op=='settings_preview':
-        # Count saved server-side peers without returning names, addresses or keys.
+        # Из копии возвращаем только доступные назначения текущих клиентов.
         count=sum(line.strip()=='[Peer]' for line in data['amnezia'][FILES[0]].splitlines())
         return dict(origin=P.gateway(),time=data['time'],clients=count,servers=list(options.values()),
-                    xrayCount=len(data.get('xray',{})),
+                    xrayCount=len(data.get('xray',{})),theme=data.get('theme'),
+                    exitProfiles=restored_profiles(st,fresh),sameExits=sorted(same_exits(st,fresh)),assignments=bindings,
                     rules=fresh['rules'],default=fresh['default'],routing=routing_info(data['routes']),
                     domains=len(fresh['domainRouting']['lists']) if 'domainRouting' in fresh else None)
     selected=q.get('selection')
     check(isinstance(selected,dict) and (selected.get('domains') is True or
           not ('resumeRouting' in selected or 'allowDirect' in selected)),'Выберите списки и правила из копии.')
     resume_routing(selected,data,fresh)
-    merged,prepared,keep,review=merge_selection(selected,st,fresh,options,links,c)
+    merged,prepared,keep,review=merge_selection(selected,st,fresh,options,links,c,bindings)
+    if selected.get('theme'):
+        check('theme' in data,'В этой копии нет темы панели.')
+        review['theme']=data['theme']
     if selected.get('xray'):
         check(data.get('xray'),'В копии нет подписок Xray.')
         review['xrayCount']=len(data['xray'])
@@ -991,24 +1129,30 @@ def settings(q,st,c):
     check(op=='settings_restore' and q.get('confirm') is True,'Подтвердите восстановление выбранных настроек.')
     check(isinstance(q.get('token'),str) and hmac.compare_digest(token.encode(),q['token'].encode()),
           'Копия или выбор изменились. Проверьте выбранные настройки заново.')
+    # Профиль записывает сама панель. Для одной темы не трогаем маршруты и их ревизию.
+    if review.get('themeOnly'):return dict(ok=True,themeOnly=True,theme=review['theme'])
     if selected.get('resumeRouting'):ensure_router()
     if selected.get('xray'):restore_xray(data,merged)
     restore_ssh(data,merged,selected['servers'])
     restore_outbounds(data,merged,selected['servers'])
-    if selected['servers'] and all(options[k]['action'] in ('metadata','access') for k in selected['servers']) and not (
-            selected['rules'] or selected['default'] or selected.get('domains') or selected.get('xray')):
+    if server_metadata_only(selected,options):
         merged['rev']+=1
         N.save(merged)
-        return dict(ok=True)
-    return replace_settings(st,merged,prepared,keep)
+        result=dict(ok=True)
+    else:result=replace_settings(st,merged,prepared,keep)
+    if 'theme' in review:result['theme']=review['theme']
+    return result
 def transfer(q,st,c):
     if q['op'] in ('settings_preview','settings_plan','settings_restore','settings_reset'):return settings(q,st,c)
     if q['op']=='export':
         fmt=archive_format(q)
         x=serial(st)
+        if 'theme' in q:
+            check(valid_theme(q['theme']),'Неизвестная тема панели.')
+            x['theme']=q['theme']
         address,port,count=conf_info(x['amnezia'])
         archive=plain_copy(x) if fmt=='json' else seal(x,q['phrase'])
-        return dict(archive=archive,format=fmt,routing=routing_info(st),clients=count,port=N.OUTSIDE or port,sshCount=len(x.get('ssh',{})))
+        return dict(archive=archive,format=fmt,routing=routing_info(x['routes']),clients=count,port=N.OUTSIDE or port,sshCount=len(x.get('ssh',{})))
     data=read_archive(q)
     if q['op'] in ('clients_preview','clients_restore'):return restore_clients(q,data,st)
     summary,links,previous,files,fresh=plan(data,st,c)
@@ -1017,6 +1161,8 @@ def transfer(q,st,c):
     check(q['op']=='restore' and q.get('confirm')==P.gateway(),'Введите IPv4 нового входа.')
     verify_profile_token(q,previous)
     files=subset(files,q.get('clients'))
+    # При переезде переносим только выбранных владельцев.
+    fresh.pop('clientExits',None)
     fresh=with_client_state(fresh,data,q['clients'])
     resume_routing(q,data,fresh)
     keep=q.get('keepPort') is True
@@ -1087,6 +1233,13 @@ def with_client_state(st,data,selected):
     check(type(paused) is list and all(valid_ref(x) for x in paused),'Повреждён список приостановленных клиентов.')
     refs=set(st.get('paused',()))|set(paused).intersection(selected)
     if refs:st=dict(st,paused=sorted(refs))
+    pins=data.get('routes',{}).get('clientExits',{})
+    if pins or st.get('clientExits'):
+        selected=set(selected)
+        kept={ref:k for ref,k in st.get('clientExits',{}).items() if ref not in selected}
+        kept.update({ref:k for ref,k in pins.items() if ref in selected})
+        st=dict(st,clientExits=kept)
+        N.check_exits(st)
     saved=data.get('routes',{}).get('clientEntries',{})
     check(isinstance(saved,dict),'Повреждены адреса входа в копии.')
     labels={ref:saved[ref] for ref in selected if ref in saved}
@@ -1201,6 +1354,7 @@ def rotate_profile(q,st,current,items,head,ref):
     return edit_profile(st,current,items,head,ref,None,dict(target,key=public,block=block,entry=entry))
 
 def edit_profile(st,current,items,head,ref,new_name,replacement=None):
+    N.check_targets(st)
     target=items[ref]
     expected={v['key']:v['address'] for v in items.values()}
     key=target['key']
@@ -1209,6 +1363,9 @@ def edit_profile(st,current,items,head,ref,new_name,replacement=None):
     fresh=dict(st,rev=st['rev']+1)
     if new_name is None:
         fresh=with_entry(fresh,ref,None)
+        if ref in st.get('clientExits',{}):
+            fresh=N.with_exit(fresh,ref,None)
+            if replacement:fresh=N.with_exit(fresh,N._ref(replacement['key']),st['clientExits'][ref])
         peers=[v for k,v in items.items() if k!=ref]
         if replacement:
             new_ref=N._ref(replacement['key'])
@@ -1259,7 +1416,7 @@ def edit_profile(st,current,items,head,ref,new_name,replacement=None):
                 if replacement and runtime_profiles()==after:
                     cmd('docker','exec',N.CT,'awg','set',N.AWGIF,'peer',replacement['key'],'remove',masked=True)
                 if runtime_profiles()=={k:a for k,a in expected.items() if k!=key}:admit(target['block'])
-            N.apply(st)
+            N.apply(N.runtime_routes(st))
             if runtime_profiles()!=expected or live_files()!=current:raise RuntimeError()
         except Exception:raise P.PairError('Список изменился во время операции. Проверьте клиента в Amnezia.') from None
         raise P.PairError('Изменения отменены. Прежний список клиентов сохранён.') from None
@@ -1293,7 +1450,9 @@ def manage_client(q,st,c):
         endpoint=I.endpoint()
         check(endpoint['ready'],'Проверьте внешний порт в настройках подключения.')
         guest,v=encode_profile(name,net,address,head,current,endpoint['host'],endpoint['port'])
-        append_profiles(with_entry(st,N._ref(v['key']),guest['endpoint']),current,items,[v])
+        ref=N._ref(v['key'])
+        fresh=N.with_exit(st,ref,q.get('exitId'))
+        append_profiles(with_entry(fresh,ref,guest['endpoint']),current,items,[v])
         return guest
     ref=q.get('ref')
     check(valid_ref(ref) and ref in items and q.get('address')==items[ref]['address'] and

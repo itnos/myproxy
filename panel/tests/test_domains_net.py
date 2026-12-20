@@ -365,6 +365,18 @@ try:
     for n in (1,2):N.health.record(n,st['nodes'][str(n)],True)
     import panel_https
     panel_https.amnezia(N.ROOT,st,cs,ns,wan,test)
+    # При потере назначения не открываем путь по префиксу. Два других
+    # владельца сохраняют ручной выход и персональное правило соответственно.
+    pinned=N.with_exit(st,'2'*24,'IL')
+    pinned=N.with_exit(pinned,'3'*24,'CZ')
+    N.apply(pinned)
+    test(2,'other.test',il,True);test(3,'other.test',cz,True)
+    broken=dict(pinned,clientExits={**pinned['clientExits'],'2'*24:'lost'})
+    N.apply(N.runtime_routes(broken))
+    test(2,'other.test',None,True);test(3,'other.test',cz,True);test(1,'example.com',il,True)
+    N.apply(N.with_exit(broken,'2'*24,None))
+    test(2,'other.test',cz,True);test(3,'other.test',cz,True)
+    print('PASS Amnezia · ручной выход, изоляция потерянного назначения и возврат к префиксу')
     # Один обрыв. Клиент 3 использует выход по умолчанию, клиент 2 — CZ-.
     # Сверяем адрес выхода на стороне тестового HTTPS-сервера.
     original=N.health

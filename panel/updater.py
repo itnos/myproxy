@@ -13,7 +13,8 @@ UNIT='myproxy-update.service'
 SOURCE='https://github.com/itnos/myproxy/releases/latest/download/panel.mpupdate'
 KEY='c97fd58502f8d7e810ac7e37220aac75485cb0801ac679e176d2034e8b320cc5'
 MAGIC=b'MyProxy panel update 1\n'
-LIMIT=1048576
+FILE_LIMIT=1024*1024
+LIMIT=4*1024*1024
 FILES="""control.py exit_install.py exit_profile.py fetch_tools.py ingress.py network.py
 relay.py reverse.py reverse_exit.py sshops.py transfer.py updater.py web.py
 static/admin.html static/admin.js static/studio.css static/studio.html static/studio.js
@@ -31,7 +32,8 @@ def current():
     return value
 def identify(data):return hashlib.sha256(data).hexdigest()
 def verify(data):
-    require(64<len(data)<=LIMIT,'Неполный пакет обновления.')
+    require(len(data)>64,'Неполный пакет обновления.')
+    require(len(data)<=LIMIT,'Пакет обновления превышает 4 МиБ.')
     try:Ed25519PublicKey.from_public_bytes(bytes.fromhex(KEY)).verify(data[:64],MAGIC+data[64:])
     except (ValueError,InvalidSignature):raise UpdateError('Подпись выпуска не совпала. Установка отменена.') from None
     try:
@@ -42,7 +44,8 @@ def verify(data):
         files=info['files']
         require(isinstance(files,dict) and set(files)==set(FILES),'Этой версии требуется полный установщик.')
         for name,body in files.items():
-            require(isinstance(body,str) and 0<len(body.encode())<=262144,'Повреждён файл обновления.')
+            require(isinstance(body,str) and body,'Повреждён файл обновления.')
+            require(len(body.encode())<=FILE_LIMIT,'Файл обновления превышает 1 МиБ.')
             if name.endswith('.py'):compile(body,name,'exec')
         meta=json.loads(files['repository.json'])
         require(meta['ref']==info['version'] and meta['repo']==info['repo'] and re.fullmatch('[a-f0-9]{64}',meta['sha256']),'Версия пакета не совпадает с описанием.')

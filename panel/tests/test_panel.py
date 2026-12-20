@@ -145,15 +145,15 @@ def main():
             assert api('transfer',op='export',password='a'*22,phrase='b'*24).status_code==403
             assert not send.called
             assert api('transfer',op='export',password=pw,phrase='c'*23).status_code==200
-            assert 'password' not in send.call_args.args[0]
+            assert send.call_args.args[0]=={'op':'export','phrase':'c'*23,'theme':'dark'}
             send.reset_mock()
             assert api('transfer',op='export',password=pw).status_code==403
             assert api('transfer',op='export',password='z'*20,format='json').status_code==403
             assert api('transfer',op='export',password=pw,format='json',phrase='c'*23).status_code==400
             assert api('transfer',op='export',password=pw,format='bad').status_code==400
             assert not send.called
-            assert api('transfer',op='export',password=pw,format='json').status_code==200
-            assert send.call_args.args[0]=={'op':'export','format':'json'}
+            assert api('transfer',op='export',password=pw,format='json',theme='light').status_code==200
+            assert send.call_args.args[0]=={'op':'export','format':'json','theme':'dark'}
             assert api('transfer',op='clients_preview',password=pw,format='json',archive='{}').status_code==200
             assert 'password' not in send.call_args.args[0]
             for action in ('ssh_store','ssh_test','ssh_forget','ssh_move'):
@@ -174,6 +174,31 @@ def main():
                 assert not send.called
                 assert api('transfer',op=op,password=pw,**extra).status_code==200
                 assert 'password' not in send.call_args.args[0]
+        with patch.object(W,'send_control') as send:
+            def transfer(op,**extra):
+                return api('transfer',op=op,password=pw,format='json',**extra)
+            send.return_value=dict(theme='light')
+            for op in ('preview','settings_preview','settings_plan','clients_restore'):
+                assert transfer(op).status_code==200 and W.panel_theme()=='dark'
+            send.return_value=dict(ok=True)
+            assert transfer('restore',theme='light').status_code==200 and W.panel_theme()=='dark'
+            send.return_value=(dict(error='Ошибка восстановления',theme='light'),400)
+            assert transfer('restore').status_code==400 and W.panel_theme()=='dark'
+            send.return_value=dict(ok=True,theme='light',themeOnly=True)
+            sel=dict(servers=[],rules=[],default=False,theme=True)
+            with patch.object(W,'write_theme',side_effect=OSError):
+                assert transfer('settings_restore',selection=sel).status_code==503
+                send.return_value=dict(clients=3,theme='light')
+                partial=transfer('restore').json
+                assert partial['clients']==3 and partial['themeWarning'] and 'theme' not in partial
+            assert W.panel_theme()=='dark'
+            send.return_value=dict(ok=True,theme='system',themeOnly=True)
+            assert transfer('settings_restore',selection=sel).json['theme']=='system'
+            assert b'data-theme="system"' in page().data
+            send.return_value=dict(clients=3,theme='dark')
+            assert api('transfer',op='restore',password=pw,phrase='c'*23).json['theme']=='dark'
+            assert b'data-theme="dark"' in page().data and (W.DB/'auth.json').read_bytes()==auth
+        print('PASS тема в обеих копиях, в профиле после восстановления и при сбое записи')
         with patch.object(W,'send_control',return_value=dict(ok=True)):
             last=time.time()-1190
             for session in W.sessions.values():session['seen']=last

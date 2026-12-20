@@ -227,14 +227,72 @@ def detach(n,ns):
     if path(n).exists():cmd('systemctl','disable','--now',unit)
     forwarding(n,True); host_policy(n,True)
     cmd('nft','delete','table','inet','mp_tunnel_'+str(n),soft=True)
+def exit_profiles(st):
+    # В прежних настройках ключи — сами префиксы. Сохраняем идентификаторы
+    # и позиции переключателей даже при последующем переименовании.
+    if 'exitProfiles' in st:return st['exitProfiles']
+    profiles={}
+    for key,target in st.get('rules',{}).items():
+        ids=gateway_ids(target)
+        node=st.get('nodes',{}).get(str(ids[0]),{}) if ids else {}
+        label=' '.join(str(node.get('name','')).split())[:48]
+        profiles[key]=dict(name=key+' · '+label if label and label.isprintable() else key,prefix=key)
+    return profiles
+
+def prefix_index(st):
+    return {v['prefix']:k for k,v in exit_profiles(st).items() if v['prefix']}
+
+def check_exits(st):
+    rules=st.get('rules',{})
+    profiles=exit_profiles(st)
+    domain_check(isinstance(profiles,dict) and set(profiles)==set(rules) and len(profiles)<=128,
+                 'Проверьте список выходов. Можно создать до 128 выходов.')
+    prefixes=set()
+    names={'по умолчанию','выход по умолчанию','автоматически'}
+    for key,item in profiles.items():
+        domain_check(isinstance(key,str) and re.fullmatch(r'[A-Z][A-Z0-9]{1,9}|e[0-9a-f]{16}',key)
+                     and isinstance(item,dict) and set(item)=={'name','prefix'},'Некорректный выход в настройках.')
+        name,p=item['name'],item['prefix']
+        domain_check(isinstance(name,str) and name==name.strip() and 1<=len(name)<=64 and name.isprintable(),
+                     'Задайте название выхода до 64 символов.')
+        domain_check(name.casefold() not in names,'Название выхода уже используется.')
+        names.add(name.casefold())
+        domain_check(isinstance(p,str) and (not p or re.fullmatch('[A-Z][A-Z0-9]{1,9}',p)),'Проверьте префикс выхода.')
+        domain_check(not p or p not in prefixes,'Этот префикс уже используется другим выходом.')
+        prefixes.add(p)
+    pins=st.get('clientExits',{})
+    domain_check(isinstance(pins,dict) and all(isinstance(ref,str) and re.fullmatch('[0-9a-f]{24}',ref)
+                 and isinstance(key,str) for ref,key in pins.items()),'Проверьте ключи назначений клиентов.')
+    domain_check(not missing_exits(st),'Есть потерянные назначения. Выберите выход для клиента или удалите устаревшее назначение в настройках.')
+
 def client_prefix(name,st):
     match=re.fullmatch(r'([A-Za-z][A-Za-z0-9]{1,9})-(.+)',name.strip())
-    if match and match[2].strip() and match[1].upper() in st['rules']:return match[1].upper()
-    return ''
+    if not match or not match[2].strip():return ''
+    p=match[1].upper()
+    if 'exitProfiles' not in st:return p if p in st.get('rules',{}) else ''
+    index=st.get('_healthy',{}).get('prefixes')
+    return (prefix_index(st) if index is None else index).get(p,'')
 
-def classify(name,st):
+def client_exit(name,st,ref=None):
+    pins=st.get('clientExits',{})
+    # Отсутствие назначения означает автовыбор. Пустая строка закрепляет общий выход.
+    if ref in pins:return pins[ref]
+    return client_prefix(name,st)
+
+def classify(name,st,ref=None):
     if not name.strip():return None
-    return st['rules'].get(client_prefix(name,st),st['default'])
+    key=client_exit(name,st,ref)
+    if key=='':return st['default']
+    return st.get('rules',{}).get(key)
+
+def with_exit(st,ref,key):
+    domain_check(key is None or isinstance(key,str) and (key=='' or key in st['rules']),'Выход не найден. Обновите страницу.')
+    pins=dict(st.get('clientExits',{}))
+    if key is None:pins.pop(ref,None)
+    else:pins[ref]=key
+    # При первом ручном назначении закрепляем подписи прежних выходов.
+    if pins and 'exitProfiles' not in st:st=dict(st,exitProfiles=exit_profiles(st))
+    return dict(st,clientExits=pins)
 
 def _named_peers():
     rows=json.loads(cmd('docker','exec',CT,'sh','-c','if test -s "$1"; then cat "$1"; else echo "[]"; fi','read',FOLDER+'/clientsTable',masked=True))
@@ -458,8 +516,10 @@ def client_rows(st):
         last=handshakes.get(key,(None,))[0]
         ref=_ref(key)
         paused=ref in st.get('paused',())
-        route=classify(name,st)
-        rows.append(dict(address=addr,name=name,ref=ref,paused=paused,serverId=active.get(client_prefix(name,st),route) if name.strip() else None,
+        slot=client_exit(name,st,ref)
+        route=classify(name,st,ref)
+        rows.append(dict(address=addr,name=name,ref=ref,paused=paused,exitId=slot,autoExit=client_prefix(name,st),
+                         manual=ref in st.get('clientExits',{}),serverId=active.get(slot,route) if name.strip() else None,
                          entry=st.get('clientEntries',{}).get(ref),
                          **usage.describe(ref,key in traffic,last,ref not in missing)))
     return rows
@@ -473,7 +533,7 @@ def assignments(st,peers):
     result={}
     if gateway_groups(st):st=snapshot(st)
     for addr,(name,ident) in peers.items():
-        primary=gateway(st,classify(name,st),client_prefix(name,st))
+        primary=gateway(st,classify(name,st,ident),client_exit(name,st,ident))
         # With site rules, retain the client's identity. Each matching rule
         # independently chooses its own eligible exit or rejects the traffic.
         blocked=ident in st.get('paused',()) or (not domain_enabled(st) and exit_off(st,primary))
@@ -629,16 +689,31 @@ def referenced_nodes(st):
     return reserve | {n for t in fixed_targets(st) for n in target_nodes(t)}
 
 def check_targets(st):
+    check_exits(st)
     for p,key in destinations(st).items():
         if not p and key is None:continue
         if key is None and p in st.get('_suspended',()):continue
-        domain_check(configured(st,key),'Проверьте серверы и задержку. '+('Префикс '+p+'-' if p else 'Выход по умолчанию')+'.')
+        domain_check(configured(st,key),'Проверьте серверы и задержку. '+('Выход «'+exit_profiles(st)[p]['name']+'»' if p else 'Выход по умолчанию')+'.')
     domain_check(all(str(n) in st['nodes'] for n in referenced_nodes(st)),
                  'Один из выбранных серверов удалён. Проверьте приоритеты и правила.')
 
+def missing_exits(st):
+    return {ref for ref,key in st.get('clientExits',{}).items()
+            if key!='' and (not isinstance(key,str) or key not in st.get('rules',{}))}
+
+def isolate_missing(st):
+    # Блокировка действует только в рабочем снимке. Не менять сохранённую паузу
+    # и не отправлять владельца потерянного выхода на общий маршрут.
+    unknown=missing_exits(st)
+    if not unknown:return st
+    pins=st.get('clientExits',{})
+    return dict(st,paused=sorted(set(st.get('paused',()))|unknown),
+                clientExits={r:k for r,k in pins.items() if r not in unknown})
+
 def runtime_routes(st):
-    # Только для фонового применения уже записанных настроек. Не сохранять
-    # этот снимок. При редактировании и восстановлении проверка строгая.
+    # Только рабочий снимок для монитора, отката и исправления назначений.
+    # Не записывать временные блокировки в постоянные настройки.
+    st=isolate_missing(st)
     suspended={p for p,k in destinations(st).items() if (p or k is not None) and not configured(st,k)}
     missing={n for n in referenced_nodes(st) if str(n) not in st['nodes']}
     if not (suspended or missing):return st
@@ -925,7 +1000,7 @@ def snapshot(st,*,previous=None,unusable=None):
     live=observed(health,monitored(st),st)
     st=dict(st,_healthy=live)
     if previous is not None:live['previous']=previous
-    live.update(assigned={},gateways={},sites={},unusable=set(unusable))
+    live.update(assigned={},gateways={},sites={},unusable=set(unusable),prefixes=prefix_index(st))
     live['held'].difference_update(unusable)
     for n in unusable:live['samples'].pop(n,None)
     for prefix,key in destinations(st).items():
@@ -1169,11 +1244,11 @@ def route_node(st,target,client,slot=None):
         need(type(n) is int and (0<=n<=220 or n==DIRECT and (target=='direct' or direct_reserve(target))),'Node ID')
     return None if exit_off(st,n) or n in st.get('_healthy',{}).get('unusable',()) else n
 
-def dns_primary(st,name,primary):
+def dns_primary(st,name,primary,ref=None):
     # При полном отказе группы у DNS остаётся собственный резерв.
     # Без политики DNS недоступный шлюз использовать нельзя.
     if primary is None and dns_policy(st):
-        key=classify(name,st)
+        key=classify(name,st,ref)
         if configured(st,key):return gateway_ids(key)[0]
     return primary
 
@@ -1196,9 +1271,9 @@ class SwitchPlan:
         domain_check(self.groups.setdefault(tag,group)==group and value in group['outbounds']
                      and self.selected.setdefault(tag,value)==value)
         return tag
-    def route(self,st,slot,target,owner,client,current,guard,unknown):
-        prefix=client_prefix(owner,st)
-        primary=gateway_ids(classify(owner,st))
+    def route(self,st,slot,target,owner,client,current,guard,unknown,ref=None):
+        prefix=client_exit(owner,st,ref)
+        primary=gateway_ids(classify(owner,st,ref))
         if target=='client':
             ids=primary
             slot=('base',prefix)
@@ -1247,7 +1322,7 @@ def domain_config(st,peers,plan=None):
     # Сам клиент сохраняет отдельные правила сайтов. Пауза и явный запрет
     # исключают клиента целиком, как и до появления резервов.
     permitted={str(ip.IPv4Address(a)):n for a,n in choices.items() if n is not None or
-               (peers[a][1] not in st.get('paused',()) and configured(st,classify(peers[a][0],st)))}
+               (peers[a][1] not in st.get('paused',()) and configured(st,classify(peers[a][0],st,peers[a][1])))}
     exits=set();rules=[];guards=set()
     guard=d['enabled'] and d.get('ech',True)
     reject=dict(action='reject',method='drop')
@@ -1255,13 +1330,13 @@ def domain_config(st,peers,plan=None):
         sources={}
         for addr,client in permitted.items():
             if who and peers[addr][1]!=who:continue
-            n=dns_node(st,dns_primary(st,peers[addr][0],client),client_prefix(peers[addr][0],st)) if target=='dns' else route_node(st,target,client,slot)
+            n=dns_node(st,dns_primary(st,peers[addr][0],client,peers[addr][1]),client_exit(peers[addr][0],st,peers[addr][1])) if target=='dns' else route_node(st,target,client,slot)
             if n==DIRECT and guard:
                 # Unique hand-off per client's actual gateway. Never let
                 # another owner's fallback or a direct dial replace it.
                 n=('ech',route_node(st,'client',client))
             if plan and target!='block':
-                n=plan.route(st,slot,target,peers[addr][0],client,n,guard,not match)
+                n=plan.route(st,slot,target,peers[addr][0],client,n,guard,not match,peers[addr][1])
             sources.setdefault(n,[]).append(addr+'/32')
         for n,addresses in sources.items():
             action=reject
@@ -1307,7 +1382,7 @@ def domain_config(st,peers,plan=None):
                 name=peers[addr][0]
                 def values(t):
                     if t=='direct':return (DIRECT,)
-                    ids=gateway_ids(classify(name,st)) if t=='client' else target_nodes(t)
+                    ids=gateway_ids(classify(name,st,peers[addr][1])) if t=='client' else target_nodes(t)
                     return (*ids,None)
                 confirmed,unknown=values(d['confirmed']),values(d['unknown'])
                 choices={'http-ip-'+str(i)+'-'+str(j) for i in confirmed for j in unknown if i!=j}
@@ -1321,7 +1396,7 @@ def domain_config(st,peers,plan=None):
                     choices={tag}
                 plan.http.update(v for v in choices if v.startswith('http-ip-'))
                 plan.exits.update(common)
-                tag=plan.select(('http',client_prefix(name,st)),choices,tag)
+                tag=plan.select(('http',client_exit(name,st,peers[addr][1])),choices,tag)
             groups.setdefault(tag,[]).append(addr+'/32')
         for tag,addresses in groups.items():
             rules.append(dict(network='tcp',protocol='http',source_ip_cidr=sorted(addresses),
@@ -2345,7 +2420,7 @@ def xray_access(st,rows,peers):
         owner=link.get('client')
         if not owner or owner not in clients or link['paused'] or owner in st.get('paused',()):continue
         name=clients[owner]
-        if configured(st,classify(name,st)):result[ref]=(name,owner)
+        if configured(st,classify(name,st,owner)):result[ref]=(name,owner)
     return result
 
 def xray_config(st,rows,clients=None,panel=None,plan=None):
@@ -2372,9 +2447,9 @@ def xray_config(st,rows,clients=None,panel=None,plan=None):
                             transport=dict(type='ws',path='/xray/v1/connect'))]
     bindings={}
     dns=[];resolve=[]
-    destinations={addr:dns_node(config,dns_primary(config,peers[addr][0],primary),client_prefix(peers[addr][0],config)) for addr,primary in permitted.items()}
+    destinations={addr:dns_node(config,dns_primary(config,peers[addr][0],primary,peers[addr][1]),client_exit(peers[addr][0],config,peers[addr][1])) for addr,primary in permitted.items()}
     if plan:
-        destinations={a:plan.dns[client_prefix(peers[a][0],config)] for a in permitted}
+        destinations={a:plan.dns[client_exit(peers[a][0],config,peers[a][1])] for a in permitted}
     denied=tags(a for a,node in destinations.items() if node is None)
     if denied:
         # A VLESS destination may already be a domain before sniffing.

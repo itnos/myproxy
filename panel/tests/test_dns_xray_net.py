@@ -223,6 +223,13 @@ def test(base):
     stage([None,None])
     clock[0]=6
     record([1,2]);stage(['1/1','2/2'])
+    original=st
+    st=N.with_exit(N.with_exit(st,'a'*24,'IL'),'b'*24,'CZ')
+    stage(['2/2','1/1'],'2/2')
+    st=N.with_exit(N.with_exit(st,'a'*24,None),'b'*24,None)
+    stage(['1/1','2/2'])
+    st=original
+    print('PASS Xray · ручной выход и возврат по префиксу для HTTP и DNS')
     live_switch(base,st,rows,peers)
     print('PASS первый ответ DNS после запуска сразу разрешает трафик Xray',flush=True)
     # Оба клиента начинают с одного сервера. У первого выход по умолчанию,

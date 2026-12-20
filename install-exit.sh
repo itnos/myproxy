@@ -1,5 +1,5 @@
 #!/bin/bash
-# MyProxy v1.6.16. Only verified regular files are materialized.
+# MyProxy v1.6.17. Only verified regular files are materialized.
 set -euo pipefail
 umask 077
 if [[ ${1:-} != --check ]]; then export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; fi
@@ -59,7 +59,7 @@ fi
 trap 'mp_stop_timer; rm -rf -- "$dir"' EXIT
 cd "$dir"
 mp_stage 'Загружаю файлы MyProxy с GitHub и проверяю их целостность'
-archive='https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.6.16'
+archive='https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.6.17'
 if command -v curl >/dev/null; then
   curl -q --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 --max-filesize 4194304 -fsSL "$archive" -o source.tar.gz
 else
@@ -79,14 +79,14 @@ with tarfile.open('source.tar.gz','r:gz') as arc:
         parts=member.name.split('/',2)
         if len(parts)!=3 or parts[1]!='panel' or parts[2] not in files:continue
         name=parts[2]
-        if not member.isfile() or not (0<member.size<=262144):raise SystemExit('Invalid object '+name)
+        if not member.isfile() or not (0<member.size<=1024*1024):raise SystemExit('Invalid object '+name)
         data=arc.extractfile(member).read()
         if hashlib.sha256(data).hexdigest()!=files.pop(name):raise SystemExit('Checksum error '+name)
         path=pathlib.Path(name)
         path.parent.mkdir(parents=True,exist_ok=True)
         path.write_bytes(data)
 if files:raise SystemExit('Missing files: '+str(list(files)))
-print('PASS MyProxy v1.6.16 SHA-256')
+print('PASS MyProxy v1.6.17 SHA-256')
 PY
 mp_stop_timer
 if [[ ${1:-} = --check ]]; then exit 0; fi

@@ -60,6 +60,9 @@ def main(d):
     print('PASS IP binding, expiry, revoke, wrong code, replay, collision, reserve and fingerprint')
     original=N.settings()
     state=copy.deepcopy(original);state['default']='2'
+    denied(C.retire,state,2,None)
+    assert state['rules']=={'CZ':'2'} and state['default']=='2'
+    state['rules'].clear()
     C.retire(state,2,None)
     assert state['default'] is None and not N.gateways(state) and not state['rules']
     state=copy.deepcopy(original)
@@ -87,7 +90,10 @@ def main(d):
     denied(T.plan,data,N.settings(),C)
     remove=dict(op='remove',id=2,rev=3)
     denied(C.run,remove)
-    C.run(dict(remove,confirm='CZ-01'))
+    denied(C.run,dict(remove,confirm='CZ-01'))
+    with patch.object(N,'read_peers',return_value={}):
+        C.run(dict(op='exit_delete',rev=3,exitId='CZ',confirm=N.exit_profiles(original)['CZ']['name'],affected=[]))
+    C.run(dict(remove,rev=N.settings()['rev'],confirm='CZ-01'))
     assert not N.settings()['nodes'] and not N.path(2).exists()
     current[0]=fake_amnezia(47777)
     snapshot=copy.deepcopy(current[0])

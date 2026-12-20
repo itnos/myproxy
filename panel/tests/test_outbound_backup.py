@@ -33,7 +33,7 @@ def route_roundtrip(root,enabled):
         args['archive']=result['archive']
         doc=T.read_archive(args)
         snapshots.append(doc)
-        assert doc['routes']==saved
+        assert doc['routes']==dict(saved,clientExits={})
         stats=result['routing']
         assert stats['enabled']==enabled and stats['serversOff']==1 and stats['rulesOff']==2
         assert stats['direct'] and not stats['ech'] and stats['dns']==routes['dns']

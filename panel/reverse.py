@@ -89,7 +89,7 @@ def invite(q,st,c):
     check(ip.ip_address(addr).version==4,'Введите публичный IPv4 выходного VPS.')
     route4(addr)
     p=c.prefix(q.get('prefix')) if q.get('prefix') else None
-    check(not p or p not in st['rules'],'Префикс уже используется.')
+    check(not p or p not in N.prefix_index(st),'Префикс уже используется.')
     candidates(st)
     secret=secrets.token_urlsafe(24)
     d=dict(name=name,ip=addr,code=target,prefix=p,until=int(time.time())+600,id=secrets.token_hex(10),

@@ -136,7 +136,7 @@ def add(request):
         require(re.fullmatch(r'[A-Za-zА-Яа-яЁё0-9 _.-]{1,32}',title) and all(x['name'].lower()!=title.lower() for x in st['nodes'].values()),'Укажите уникальное имя сервера.')
         target=code(request['code'])
         p=prefix(request['prefix']) if request.get('prefix') else None
-        require(not p or p not in st['rules'],'Этот префикс уже используется.')
+        require(not p or p not in N.prefix_index(st),'Этот префикс уже используется.')
         login=ssh_login(request)
         require(type(request.get('remember',False)) is bool,'Проверьте выбор сохранения SSH.')
         allow=request.get('allowUnverified',False)
@@ -285,6 +285,7 @@ def switch_server(st,n,enabled):
         N.recheck.set()
     else:
         # Withdraw every assignment before stopping a managed tunnel.
+        N.check_targets(st)
         touched=False
         previous=N._applied
         try:
@@ -296,7 +297,7 @@ def switch_server(st,n,enabled):
         except Exception as exc:
             try:
                 if touched:cmd('systemctl','enable','--now',managed_unit(n),timeout=55)
-                N.rollback(st,previous,force=True)
+                N.rollback(N.runtime_routes(st),previous,force=True)
             except Exception:
                 raise Reject('Не удалось вернуть прежнее состояние. Проверьте туннель и маршруты.') from None
             if isinstance(exc,(Reject,N.DomainError)):raise
@@ -484,6 +485,7 @@ def public(st):
         out['xrayReady']=False
     out.pop('paused',None)
     out.pop('clientEntries',None)
+    out['exitProfiles']=N.exit_profiles(st)
     out['dnsOrder']=N.dns_order(st)
     if 'domainRouting' in out:out['domainRouting']=client_policy(out['domainRouting'],{x['ref'] for x in out['xray']})
     try:out['endpoint']=I.endpoint(st)
@@ -502,9 +504,17 @@ def public(st):
     out['reloadOnSwitch']=status.get('reloadOnSwitch',False)
     runtime=N.runtime_routes(st)
     if runtime is not st:
-        out['routeIssue']='Проверьте ссылки на серверы. Закрыты назначения с неверными настройками.'
-        affected=runtime['_suspended']
-        if affected:out['routeIssue']+=' '+', '.join(p+'-' if p else 'Выход по умолчанию' for p in affected)+'.'
+        issues=[]
+        missing=N.missing_exits(st)
+        if missing:
+            issues.append('Не найдены назначенные выходы. Назначений без доступа — '+str(len(missing))+
+                          '. Выберите выход в строке клиента. Для удалённых клиентов откройте «Настройки → Назначения без клиента».')
+        affected=runtime.get('_suspended',[])
+        if affected:
+            names=['«'+out['exitProfiles'][p]['name']+'»' if p else '«По умолчанию»' for p in affected]
+            issues.append('Проверьте серверы. Заблокированные выходы — '+', '.join(names)+'.')
+        if '_suspended' in runtime and not affected:issues.append('Проверьте серверы в правилах сайтов и DNS.')
+        out['routeIssue']=' '.join(issues)
     dns_watching=N.dns_nodes(st)
     for k,v in out['nodes'].items():
         v.pop('outboundBox',None)
@@ -522,8 +532,8 @@ def public(st):
         clients=N.client_rows(st)
         if dns_watching:
             for c in clients:
-                primary=None if c.get('paused') else N.dns_primary(st,c['name'],N.gateway(st,c.get('serverId')))
-                c['dnsExit']=N.applied_dns(st,primary,N.client_prefix(c['name'],st))
+                primary=None if c.get('paused') else N.dns_primary(st,c['name'],N.gateway(st,c.get('serverId')),c['ref'])
+                c['dnsExit']=N.applied_dns(st,primary,N.client_exit(c['name'],st,c['ref']))
         pid,ns,paths,port=N.namespace()
         N.guard_legacy(st,paths,port)
         live=cmd(*ns,'nft','list','table','inet','mp_select',soft=True)
@@ -532,11 +542,11 @@ def public(st):
     except Exception:
         out.update(sync=False,clients=[])
     return out
-def update(st,rename=None):
+def update(st,rename=None,*,repair=False):
     old=N.settings()
     previous=N._applied
     try:
-        pending=st
+        pending=N.runtime_routes(st) if repair else st
         if rename:
             prior=dict(previous)
             for kind in ('base','resolver'):
@@ -573,19 +583,21 @@ def edit_server(st,n,q):
 
 def retire(st,n,alternative):
     require(all(n not in ids for ids in N.gateway_groups(st).values()),
-            'Сначала уберите этот сервер из списка приоритетов выхода по умолчанию или префикса.')
+            'Сначала уберите этот сервер из списка приоритетов выхода.')
     if n not in N.gateways(st):
-        require(alternative is None,'У сервера нет назначенных префиксов.')
+        require(alternative is None,'Сервер не назначен ни одному выходу.')
         return
     if alternative is not None:
         require(type(alternative) is int and alternative!=n and str(alternative) in st['nodes'] and
                 not N.exit_off(st,alternative),'Выберите другой включённый сервер.')
         probe(alternative,st)
     key=str(n)
+    require(alternative is not None or key not in st['rules'].values(),
+            'Сервер используется в выходах. Выберите замену или сначала измените эти выходы.')
     replacement=str(alternative) if alternative is not None else None
     if st['default']==key:st['default']=replacement
-    st['rules']={p:(replacement if v==key else v) for p,v in st['rules'].items()
-                 if v!=key or replacement is not None}
+    if replacement is not None:
+        st['rules']={p:(replacement if v==key else v) for p,v in st['rules'].items()}
 
 def selected_server(q,st):
     n=q.get('id')
@@ -595,7 +607,7 @@ def selected_server(q,st):
         require(q.get('confirm')==node['fingerprint'],'Сверьте отпечаток выходного сервера.')
     return n
 
-def selected_gateway(q,st,*,default=False):
+def selected_gateway(q,st,*,default=False,existing=None):
     error='Выберите разные серверы и задержку от 1 до 30 минут.'
     if 'servers' not in q:
         require('delay' not in q and 'confirmations' not in q and 'id' in q,error)
@@ -611,11 +623,89 @@ def selected_gateway(q,st,*,default=False):
             type(wait) is int and wait in N.DELAYS and isinstance(confirms,dict) and
             set(confirms)<=set(map(str,ids)),error)
     for n in ids:selected_server(dict(id=n,confirm=confirms.get(str(n))),st)
+    if existing==N.gateway_value(ids,wait):return existing
     # Проверки идут в фоне. Не удерживаем блокировку на время обхода всех серверов.
     require(any(not N.exit_off(st,n) and n not in N._broken_bridges and
                 N.health.read(n,st['nodes'][str(n)],wait)[0] in ('up','recovering') for n in ids),
             'Нет проверенного выхода. Проверьте IP хотя бы одного сервера и повторите сохранение.')
     return N.gateway_value(ids,wait)
+
+def edit_exit(q,st):
+    op=q['op']
+    if op=='exit_cleanup':
+        refs=q.get('removed')
+        pins=st.get('clientExits',{})
+        require(isinstance(refs,list) and refs and all(T.valid_ref(r) and r in pins for r in refs),
+                'Проверьте список назначений.')
+        T.confirm_removed(set(refs))
+        fresh=dict(st,clientExits={r:k for r,k in pins.items() if r not in refs},rev=st['rev']+1)
+        N.check_exits(N.isolate_missing(fresh))
+        N.save(fresh)
+        return dict(ok=True)
+    require('exitId' in q,'Укажите выход или автоматический выбор.')
+    key=q['exitId']
+    if op=='client_exit':
+        ref=q.get('ref')
+        require(T.valid_ref(ref) and isinstance(q.get('address'),str) and
+                N.read_peers().get(q['address'])==(q.get('previous'),ref),
+                'Клиент изменился. Обновите данные.')
+        fresh=N.with_exit(st,ref,key)
+        # Можно исправлять несколько потерянных привязок по одной.
+        N.check_exits(N.isolate_missing(fresh))
+        warning=update(fresh,repair=True)
+        return dict(ok=True,warning=warning)
+
+    N.check_exits(st)
+    profiles=N.exit_profiles(st).copy()
+    fresh=dict(st,exitProfiles=profiles,rules=st['rules'].copy())
+    creating=key is None and op=='exit_save'
+    if creating:
+        key='e'+secrets.token_hex(8)
+        require(key not in profiles,'Не удалось создать выход. Повторите попытку.')
+    require(creating or isinstance(key,str) and key and key in profiles,'Выберите существующий выход. Общий выход удалить нельзя.')
+    old=profiles.get(key,{})
+    if op=='exit_delete':
+        require(q.get('confirm')==old['name'],'Подтвердите удаление выхода.')
+        peers=N.read_peers()
+        used={ref for name,ref in peers.values() if N.client_exit(name,st,ref)==key}
+        pins=st.get('clientExits',{}).copy()
+        removed={ref for ref,p in pins.items() if p==key}-used
+        require(q.get('affected')==sorted(used) and q.get('removed',[])==sorted(removed),
+                'Состав клиентов изменился. Проверьте список ещё раз.')
+        if removed:
+            T.confirm_removed(removed)
+            for ref in removed:del pins[ref]
+        if used:
+            replacement=q.get('replacement')
+            require(isinstance(replacement,str) and replacement!=key and replacement in N.destinations(st),
+                    'Выберите выход для всех затронутых клиентов.')
+            # Удаляется и префикс. Явно сохраняем согласованную замену у всех владельцев.
+            pins.update(dict.fromkeys(used,replacement))
+        if used or removed:fresh['clientExits']=pins
+        del profiles[key],fresh['rules'][key]
+    else:
+        p=q.get('prefix')
+        if p!='':prefix(p)
+        if p and old.get('prefix')!=p:
+            require(p!=(P.pending() or {}).get('prefix'),'Префикс зарезервирован в открытом приглашении.')
+        profiles[key]=dict(name=q.get('name'),prefix=p)
+        fresh['rules'][key]=selected_gateway(q,st,existing=st['rules'].get(key))
+        N.check_exits(fresh)
+        if p!=old.get('prefix',''):
+            changed=sorted(ref for name,ref in N.read_peers().values()
+                           if N.client_exit(name,st,ref)!=N.client_exit(name,fresh,ref))
+            require(q.get('affected')==changed,'Состав клиентов изменился. Обновите данные и проверьте назначения.')
+        if not creating and old['prefix']==p and fresh['rules']==st['rules']:
+            fresh['rev']+=1
+            N.save(fresh)
+            return dict(ok=True,exitId=key)
+    # Выбранный сервер уже проверен в selected_gateway. При исправлении
+    # существующего выхода остальные повреждённые маршруты остаются закрыты.
+    repair=not creating and not N.configured(st,st['rules'][key])
+    if repair:N.check_exits(fresh)
+    else:N.check_targets(fresh)
+    warning=update(fresh,repair=repair)
+    return dict(ok=True,exitId=key,warning=warning)
 
 def remove_node(q,st,n):
     require(n not in N.referenced_nodes(st),'Сначала удалите этот сервер из правил и списков приоритетов.')
@@ -925,11 +1015,11 @@ def route_probe(q):
         source=next((a for a,item in peers.items() if item[1]==ref),None)
         require(source,'Клиент не найден. Обновите страницу.')
         primary=N.assignments(st,peers).get(source)
-        gateway_key=N.classify(peers[source][0],st)
+        gateway_key=N.classify(peers[source][0],st,ref)
         require(ref not in st.get('paused',()) and N.configured(st,gateway_key),
                 'Клиент на паузе или у него нет маршрута. Запрос не отправлялся.')
         ns,fresh,plan=probe_plan(st,peers,source,via)
-        dns=N.applied_dns(st,N.dns_primary(st,peers[source][0],primary),N.client_prefix(peers[source][0],st))
+        dns=N.applied_dns(st,N.dns_primary(st,peers[source][0],primary,ref),N.client_exit(peers[source][0],st,ref))
     def unchanged():
         require(N.settings()['rev']==st['rev'] and fresh() and not U.running()
                 and not T.journal().exists(),'Во время проверки маршруты изменились. Запустите проверку ещё раз.')
@@ -985,9 +1075,9 @@ def domains(q):
             ref=q.get('ref')
             item=next((v for v in N.read_peers().values() if v[1]==ref),None)
             require(item and isinstance(q.get('host'),str),'Выберите клиента и укажите домен или IPv4.')
-            key=N.classify(item[0],st)
+            key=N.classify(item[0],st,ref)
             if not N.configured(st,key) or ref in st.get('paused',[]):return dict(target='block',blocked=True)
-            primary=N.gateway(N.snapshot(st),key,N.client_prefix(item[0],st))
+            primary=N.gateway(N.snapshot(st),key,N.client_exit(item[0],st,ref))
             group=len(N.gateway_ids(key))>1
             snap=None
             def resolve(t,slot=None):
@@ -1100,6 +1190,9 @@ def run(q):
         if op=='enroll':
             return P.claim(q,st,sys.modules[__name__])
         require(q.get('rev')==st['rev'],'Конфигурация уже изменилась. Обновите страницу.')
+        if op in ('exit_save','exit_delete','exit_cleanup','client_exit'):return edit_exit(q,st)
+        if op in ('rule','delete'):
+            require('exitProfiles' not in st and not st.get('clientExits'),'Обновите страницу и откройте раздел «Выходы».')
         if op in T.CLIENT_OPS:return T.manage_client(q,st,sys.modules[__name__])
         if op=='invite':
             return P.invite(q,st,sys.modules[__name__])
@@ -1118,7 +1211,10 @@ def run(q):
                 return dict(ip=value,status=server_status(st,n)['nodes'][str(n)])
             return remove_node(q,st,n)
         elif op=='default':
+            repair=st['default'] is not None and not N.configured(st,st['default'])
+            if repair:N.check_exits(st)
             st['default']=selected_gateway(q,st,default=True)
+            return dict(ok=True,warning=update(st,repair=repair))
         elif op=='rule':
             p=prefix(q.get('prefix'))
             target=selected_gateway(q,st)
@@ -1237,7 +1333,9 @@ class WebWatchdog:
 def routing_stamp(st):
     # Ревизия защищает форму от устаревших изменений. Для сети важны
     # только параметры подключения, назначения, правила и состояние выходов.
-    config={k:v for k,v in st.items() if k not in ('rev','nodes','_healthy','clientEntries')}
+    config={k:v for k,v in st.items() if k not in ('rev','nodes','_healthy','clientEntries','exitProfiles','clientExits')}
+    config['prefixes']=N.prefix_index(st)
+    config['clientExits']=st.get('clientExits',{})
     config['nodes']={k:{f:v for f,v in row.items() if f not in ('name','code')}
                      for k,row in st['nodes'].items()}
     return R.hashof(json.dumps(config,sort_keys=True).encode())
