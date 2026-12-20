@@ -423,17 +423,24 @@
 			clockStamp=at
 			clockOffset=at*1000-Date.now()
 		}
-		if(document.hidden||el('admin').hidden)return
+		if(document.hidden||el('admin').hidden||!clientRows.size)return
 		const now=Date.now()+clockOffset
-		let next=Infinity
+		// Календарный день в часовом поясе браузера. В полночь обновляем и строки без нового обмена.
+		const today=new Date(now).setHours(0,0,0,0)
+		const tomorrow=new Date(now).setHours(24,0,0,0)
+		let next=tomorrow-now
 		for(const {c,tr} of clientRows.values()){
 			const t=c.lastSeen
-			const age=now-t*1000
+			const timestamp=t*1000
+			const date=tr.querySelector('time small')
+			const sameDay=timestamp>=today&&timestamp<tomorrow
+			if(date&&date.hidden!==sameDay)date.hidden=sameDay
+			const age=now-timestamp
 			const recent=Number.isSafeInteger(t)&&t>0&&age>=0&&age<300000
 			tr.classList.toggle('mp-recent',recent)
 			if(recent)next=Math.min(next,300000-age)
 		}
-		if(Number.isFinite(next))recentTimer=setTimeout(markRecent,next)
+		recentTimer=setTimeout(markRecent,next)
 	}
 	function clientSync(ok){
 		const at=db.clientsAt||db.observedAt
