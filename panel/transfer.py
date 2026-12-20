@@ -87,6 +87,10 @@ def overview(data):
                if isinstance(v['clientId'],str)}
         result['Ручные назначения']=[{'Клиент':users.get(ref) or ref,'Выход':profiles[k]['name'] if k else 'По умолчанию'}
                                       for ref,k in st.get('clientExits',{}).items()]
+    if data.get('keenetic'):
+        names={N._ref(v['clientId']):v['userData'].get('clientName') for v in json.loads(data['amnezia'][FILES[1]])}
+        result['Доступ Keenetic']=[{'Клиент':names.get(ref) or ref,'Роутер':item['url'],'Токен':'keenetic → '+ref+' → token'}
+                                   for ref,item in data['keenetic'].items()]
     if 'theme' in data:result['Тема панели']=THEME_NAMES[data['theme']]
     if data.get('outbounds'):
         result['Импортированные выходы']={st['nodes'][k]['name']:'outbounds → '+k for k in data['outbounds']}
@@ -143,17 +147,19 @@ def unpack(text,legacy=False):
     try:
         doc=json.loads(text,object_pairs_hook=unique)
         if not isinstance(doc,dict):raise ValueError()
-        if legacy and 'format' not in doc and 'ssh' not in doc and 'theme' not in doc:return doc
+        if legacy and 'format' not in doc and not {'ssh','theme','keenetic'}.intersection(doc):return doc
         expected=doc.pop('sha256',None)
         if not isinstance(expected,str) or not re.fullmatch('[a-f0-9]{64}',expected):raise ValueError()
         if doc.get('format')!=JSON_FORMAT or type(doc.get('version')) is not int or doc['version']!=1:raise ValueError()
-        if set(doc)-{'xray','outbounds','theme'}!={'format','overview','version','time','gateway','published','routes','peers','amnezia','ssh'}:raise ValueError()
+        if set(doc)-{'xray','outbounds','theme','keenetic'}!={'format','overview','version','time','gateway','published','routes','peers','amnezia','ssh'}:raise ValueError()
         if 'theme' in doc and not valid_theme(doc['theme']):raise ValueError()
         if not all(isinstance(doc[k],dict) for k in ('routes','peers','amnezia','overview','ssh')):raise ValueError()
         if not hmac.compare_digest(expected,snapshot_hash(doc)):raise ValueError()
+        if 'keenetic' in doc['routes']:raise ValueError()
+        if 'keenetic' in doc:validate_keenetic_copy(doc)
         del doc['format'],doc['overview']
         return doc
-    except (TypeError,ValueError,OverflowError,RecursionError):
+    except (TypeError,ValueError,OverflowError,RecursionError,KeyError,AttributeError,IndexError):
         raise P.PairError('Это не открытая копия MyProxy или файл изменён. Выберите исходный JSON.') from None
 def live_files():
     result={}
@@ -218,6 +224,52 @@ def open_ssh(node):
     except Exception:
         raise P.PairError('Не удалось открыть доступ SSH для '+node['name']+'. Сохраните его заново или удалите запись SSH.') from None
 
+
+def keenetic_key(create=False):
+    key=N.ROOT/'keenetic-vault.key'
+    error='Не удалось открыть хранилище Keenetic. Проверьте ключ и права на файл.'
+    if create and not key.exists() and not key.is_symlink():
+        check(not N.settings().get('keenetic'),error)
+        N.put(key,AESGCM.generate_key(bit_length=256),0o600)
+    check(not key.is_symlink() and key.is_file() and not key.stat().st_mode&0o077,error)
+    raw=key.read_bytes()
+    check(len(raw)==32,error)
+    return AESGCM(raw)
+
+def keenetic_context(ref,url):
+    check(valid_ref(ref) and I.keenetic_url(url)==url,'Проверьте привязку Keenetic к клиенту.')
+    return json.dumps(['MyProxy-Keenetic-1',ref,url]).encode()
+
+def store_keenetic(st,ref,url,token):
+    context=keenetic_context(ref,url)
+    token=I.keenetic_token(token)
+    nonce=os.urandom(12)
+    box=keenetic_key(True).encrypt(nonce,token.encode(),context)
+    st.setdefault('keenetic',{})[ref]=dict(url=url,box=base64.b64encode(nonce+box).decode())
+
+def open_keenetic(st,ref):
+    try:
+        record=st['keenetic'][ref]
+        url=record['url']
+        raw=base64.b64decode(record['box'],validate=True)
+        credential=keenetic_key().decrypt(raw[:12],raw[12:],keenetic_context(ref,url)).decode()
+        return dict(url=url,token=I.keenetic_token(credential))
+    except Exception:
+        raise P.PairError('Не удалось открыть токен Keenetic. Проверьте ключ хранилища или замените токен.') from None
+
+def validate_keenetic_copy(data):
+    records=data['keenetic']
+    peers=profile_parts(data['amnezia'])[1]
+    check(type(records) is dict and records.keys()<=peers.keys(),'Проверьте клиентов Keenetic в копии.')
+    for ref,item in records.items():
+        check(type(item) is dict and set(item)=={'url','token'},'Повреждена запись Keenetic.')
+        keenetic_context(ref,item['url'])
+        I.keenetic_token(item['token'])
+
+def restore_keenetic(data,fresh,selected):
+    # Re-encrypt only the selected owners. Never contact a router during restore.
+    for ref,item in data.get('keenetic',{}).items():
+        if ref in selected:store_keenetic(fresh,ref,**item)
 
 def valid_xray(rows):
     msg='Проверьте список подписок Xray, имена и исходные ссылки.'
@@ -332,9 +384,12 @@ def serial(st):
     # До первой правки все назначения автоматические. Сохраняем это явно.
     # Список сверяем с профилями именно этой копии, без изменения живых настроек.
     pins=routes.setdefault('clientExits',{})
-    if pins:
+    routers=routes.pop('keenetic',{})
+    if pins or routers:
         saved=profile_parts(data['amnezia'])[1]
         routes['clientExits']={ref:k for ref,k in pins.items() if ref in saved}
+        for ref in routers:
+            if ref in saved:data.setdefault('keenetic',{})[ref]=open_keenetic(st,ref)
     if routes.pop('xray',None):data['xray']=open_xray(st)
     for key,node in routes['nodes'].items():
         if node.get('imported'):
@@ -586,6 +641,7 @@ def restore_clients(q,data,st):
     options=None
     for profile in profiles:
         ref=profile['id']
+        if ref in data.get('keenetic',{}):profile['keenetic']=data['keenetic'][ref]['url']
         if profile['action']!='add' or ref not in pins:continue
         if options is None:options=compare_nodes(st,source,data['peers'],data.get('ssh'),data.get('outbounds'))
         key=pins[ref]
@@ -624,6 +680,7 @@ def global_ip(value,v):
     check(a.version==v and a.is_global and not a.is_multicast and '%' not in str(a),'Некорректный IP в архиве.')
     return str(a)
 def plan(data,st,c):
+    check(not st.get('keenetic'),'На этом входе есть сохранённый доступ к Keenetic. Перед переездом сохраните копию и уберите привязки роутеров.')
     check(not st.get('xray') and not st['nodes'] and not st['rules'] and not st['default'] and not P.pending() and not N.LEG.exists(),'Перенос доступен на новом входе без подключённых выходов и приглашений.')
     check(data['version']==1,'Неизвестная версия архива.')
     current=live_files()
@@ -657,6 +714,7 @@ def plan(data,st,c):
         # Show the remapped slots, but offer resume only when the archive was enabled.
         summary['routing']['enabled']=N.domain_enabled(data['routes'])
     summary['sshCount']=len(data.get('ssh',{}))
+    summary['keeneticCount']=len(data.get('keenetic',{}))
     summary['xrayCount']=len(data.get('xray',{}))
     if 'theme' in data:summary['theme']=data['theme']
     return summary,links,current,files,fresh
@@ -952,9 +1010,9 @@ def server_metadata_only(selection,options):
     return bool(keys) and all(options[k]['action'] in ('metadata','access') for k in keys) and not any(
         selection.get(k) for k in ('assignments','rules','default','domains','xray'))
 
-def merge_selection(selection,st,source,options,links,c,bindings=None):
+def merge_selection(selection,st,source,options,links,c,bindings=None,routers=None):
     check(isinstance(selection,dict) and {'servers','rules','default'}<=set(selection)<=
-          {'servers','rules','default','domains','resumeRouting','allowDirect','xray','theme','assignments'} and
+          {'servers','rules','default','domains','resumeRouting','allowDirect','xray','theme','assignments','keenetic'} and
           type(selection.get('theme',False)) is bool and
           type(selection.get('xray',False)) is bool and
           type(selection.get('domains',False)) is bool and
@@ -967,7 +1025,9 @@ def merge_selection(selection,st,source,options,links,c,bindings=None):
     servers=chosen('servers',options)
     rules=chosen('rules',source['rules'])
     owners=chosen('assignments',bindings or {}) if 'assignments' in selection else []
+    devices=chosen('keenetic',routers or {}) if 'keenetic' in selection else []
     if not (owners or servers or rules or selection['default'] or selection.get('domains') or selection.get('xray')):
+        if devices:return copy.deepcopy(st),[],set(),dict(servers=[],routes=[],affected=[],keeneticOnly=True)
         check(selection.get('theme'),'Выберите хотя бы один пункт.')
         return st,[],set(),dict(servers=[],routes=[],affected=[],themeOnly=True)
     fresh=copy.deepcopy(st)
@@ -1102,11 +1162,15 @@ def settings(q,st,c):
         raise P.PairError('Проверьте ключи, Amnezia и доступность сетевых маршрутов на входе.') from None
     options=compare_nodes(st,fresh,data['peers'],data.get('ssh'),data.get('outbounds'))
     bindings=binding_options(st,fresh,data) if op=='settings_preview' or isinstance(q.get('selection'),dict) and q['selection'].get('assignments') else {}
+    routers={}
+    if data.get('keenetic'):
+        routers={ref:[name,data['keenetic'][ref]['url'],ref in st.get('keenetic',{})]
+                 for name,ref in N.read_peers().values() if ref in data['keenetic']}
     if op=='settings_preview':
         # Из копии возвращаем только доступные назначения текущих клиентов.
         count=sum(line.strip()=='[Peer]' for line in data['amnezia'][FILES[0]].splitlines())
         return dict(origin=P.gateway(),time=data['time'],clients=count,servers=list(options.values()),
-                    xrayCount=len(data.get('xray',{})),theme=data.get('theme'),
+                    xrayCount=len(data.get('xray',{})),theme=data.get('theme'),keenetic=routers,
                     exitProfiles=restored_profiles(st,fresh),sameExits=sorted(same_exits(st,fresh)),assignments=bindings,
                     rules=fresh['rules'],default=fresh['default'],routing=routing_info(data['routes']),
                     domains=len(fresh['domainRouting']['lists']) if 'domainRouting' in fresh else None)
@@ -1114,7 +1178,9 @@ def settings(q,st,c):
     check(isinstance(selected,dict) and (selected.get('domains') is True or
           not ('resumeRouting' in selected or 'allowDirect' in selected)),'Выберите списки и правила из копии.')
     resume_routing(selected,data,fresh)
-    merged,prepared,keep,review=merge_selection(selected,st,fresh,options,links,c,bindings)
+    merged,prepared,keep,review=merge_selection(selected,st,fresh,options,links,c,bindings,routers)
+    if selected.get('keenetic'):
+        review['keenetic']=[routers[ref] for ref in selected['keenetic']]
     if selected.get('theme'):
         check('theme' in data,'В этой копии нет темы панели.')
         review['theme']=data['theme']
@@ -1132,10 +1198,11 @@ def settings(q,st,c):
     # Профиль записывает сама панель. Для одной темы не трогаем маршруты и их ревизию.
     if review.get('themeOnly'):return dict(ok=True,themeOnly=True,theme=review['theme'])
     if selected.get('resumeRouting'):ensure_router()
+    if selected.get('keenetic'):restore_keenetic(data,merged,set(selected['keenetic']))
     if selected.get('xray'):restore_xray(data,merged)
     restore_ssh(data,merged,selected['servers'])
     restore_outbounds(data,merged,selected['servers'])
-    if server_metadata_only(selected,options):
+    if review.get('keeneticOnly') or server_metadata_only(selected,options):
         merged['rev']+=1
         N.save(merged)
         result=dict(ok=True)
@@ -1152,12 +1219,16 @@ def transfer(q,st,c):
             x['theme']=q['theme']
         address,port,count=conf_info(x['amnezia'])
         archive=plain_copy(x) if fmt=='json' else seal(x,q['phrase'])
-        return dict(archive=archive,format=fmt,routing=routing_info(x['routes']),clients=count,port=N.OUTSIDE or port,sshCount=len(x.get('ssh',{})))
+        return dict(archive=archive,format=fmt,routing=routing_info(x['routes']),clients=count,port=N.OUTSIDE or port,
+                    sshCount=len(x.get('ssh',{})),keeneticCount=len(x.get('keenetic',{})))
     data=read_archive(q)
     if q['op'] in ('clients_preview','clients_restore'):return restore_clients(q,data,st)
     summary,links,previous,files,fresh=plan(data,st,c)
     if q['op']=='preview':
-        return dict(summary,profiles=profile_choices(profile_parts(files)[1]),token=profile_token(q,previous))
+        profiles=profile_choices(profile_parts(files)[1])
+        for row in profiles:
+            if row['id'] in data.get('keenetic',{}):row['keenetic']=data['keenetic'][row['id']]['url']
+        return dict(summary,profiles=profiles,token=profile_token(q,previous))
     check(q['op']=='restore' and q.get('confirm')==P.gateway(),'Введите IPv4 нового входа.')
     verify_profile_token(q,previous)
     files=subset(files,q.get('clients'))
@@ -1248,6 +1319,14 @@ def with_client_state(st,data,selected):
         entries=dict(st.get('clientEntries',{}))
         for ref in selected:entries.pop(ref,None)
         st=dict(st,clientEntries={**entries,**labels})
+    if data.get('keenetic') or st.get('keenetic'):
+        # A peer removed outside the panel may have left an old credential.
+        # Returning a client restores only the access shown in the preview.
+        selected=set(selected)
+        others={ref:item for ref,item in st.get('keenetic',{}).items() if ref not in selected}
+        st=dict(st,keenetic=others)
+        restore_keenetic(data,st,selected)
+        if not st['keenetic']:st.pop('keenetic')
     return st
 
 def valid_ref(s):
@@ -1363,6 +1442,11 @@ def edit_profile(st,current,items,head,ref,new_name,replacement=None):
     fresh=dict(st,rev=st['rev']+1)
     if new_name is None:
         fresh=with_entry(fresh,ref,None)
+        if ref in st.get('keenetic',{}):
+            fresh['keenetic']=dict(st['keenetic'])
+            del fresh['keenetic'][ref]
+            if replacement:store_keenetic(fresh,N._ref(replacement['key']),**open_keenetic(st,ref))
+            if not fresh['keenetic']:fresh.pop('keenetic')
         if ref in st.get('clientExits',{}):
             fresh=N.with_exit(fresh,ref,None)
             if replacement:fresh=N.with_exit(fresh,N._ref(replacement['key']),st['clientExits'][ref])

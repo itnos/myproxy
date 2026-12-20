@@ -716,6 +716,21 @@ html:has(#mpl-editor[open]){overflow:hidden}
 #mp-route-lab #mpl-editor :is(input[type=text],select){border-radius:8px;background:var(--mat);padding:9px 10px;min-height:40px;font-size:14px}
 #mp-route-lab .mp-editor-label{font-size:12px;font-weight:570;color:var(--soft);margin-top:5px}
 #mp-route-lab .mp-editor-note{color:var(--ac);background:var(--tint);padding:10px 12px;border-radius:9px;font-size:12.5px}
+#mp-route-lab .mp-keenetic-help{color:var(--soft);font-size:13px;line-height:1.45}
+#mp-route-lab .mp-keenetic-help summary{display:flex;align-items:center;gap:8px;min-height:32px;color:var(--ac);cursor:pointer;list-style:none;font-weight:560}
+#mp-route-lab .mp-keenetic-help summary::-webkit-details-marker{display:none}
+#mp-route-lab .mp-keenetic-help summary span{flex:none;border-radius:50%;border:1.5px solid currentColor;text-align:center;line-height:17px;width:20px;height:20px}
+#mp-route-lab .mp-keenetic-help summary:after{content:'';width:7px;height:7px;flex:none;margin:0 5px 3px auto;border-right:1.6px solid;border-bottom:1.6px solid;transform:rotate(45deg)}
+#mp-route-lab .mp-keenetic-help[open] summary:after{margin-bottom:-3px;transform:rotate(225deg)}
+#mp-route-lab .mp-keenetic-help ol{margin:8px 0 10px;padding-left:22px}
+#mp-route-lab .mp-keenetic-help li+li{margin-top:9px}
+#mp-route-lab .mp-keenetic-help li::marker{color:var(--ac);font-weight:600}
+#mp-route-lab .mp-keenetic-help strong{color:var(--ink)}
+#mp-route-lab .mp-keenetic-actions{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px}
+#mp-route-lab .mp-keenetic-info,#mp-route-lab .mp-keenetic-status{border-radius:9px;padding:11px 13px;background:var(--mat);font-size:13px}
+#mp-route-lab .mp-keenetic-status{background:color-mix(in srgb,var(--green) 9%,var(--sheet));color:var(--green)}
+#mp-route-lab .mp-keenetic-status .mp-info{color:var(--ink);margin-top:3px}
+@media (pointer:coarse){#mp-route-lab .mp-keenetic-help summary{min-height:44px}}
 #mp-route-lab .mp-editor-policies{max-height:45dvh;overflow:auto;overscroll-behavior:contain;font-size:13px}
 #mp-route-lab .mp-editor-policies>div{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--edge)}
 #mp-route-lab .mp-editor-policies b{font-weight:620}

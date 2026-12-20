@@ -2047,6 +2047,89 @@
 		if(c.incomplete)detail('Часть данных недоступна. Итог может быть неполным. Попробуйте обновить статистику.')
 	}
 
+	function keeneticHelp(){
+		const help=make('details','mp-keenetic-help'),head=make('summary')
+		head.append(make('span','','?'),'Где создать токен и что включить')
+		const steps=make('ol')
+		const step=(title,text)=>{
+			const item=make('li')
+			item.append(make('strong','',title),make('div','',text))
+			steps.append(item)
+		}
+		step('Доменное имя','Войдите в Keenetic как администратор. В разделе «Доменное имя» зарегистрируйте имя с SSL-сертификатом или используйте уже настроенное.')
+		step('Удалённый доступ','Откройте «Управление → Пользователи и доступ → Локальные пользователи и службы». В разделе «Удалённое управление» выберите «Только HTTPS» и сохраните. В разделе «Доменное имя» проверьте галочку «Разрешить доступ из интернета». Страница входа станет доступна извне.')
+		step('Адрес роутера','В разделе «Службы управления» посмотрите порт HTTPS. Укажите домен с этим портом, например https://router.keenetic.pro:8443. Для порта 443 номер можно пропустить.')
+		step('Отдельный токен MyProxy','В «Пользователи и доступ» откройте «Токены доступа → Добавить токен». В описании укажите MyProxy, нажмите «Создать токен» и сразу скопируйте его. Полное значение показывается один раз.')
+		help.append(head,steps,txt('Если вкладки нет, проверьте права администратора и версию системы. На Netcraze создание токена в панели доступно с NDMS 5.2.','mp-info'))
+		return help
+	}
+	function keeneticOption(c){
+		const hint=()=>c.keenetic?'Токен сохранён · '+c.keenetic:'Подключить роутер и проверить доступ'
+		option('Роутер Keenetic',hint(),()=>show())
+		const entry=fields.lastElementChild
+		entry.setAttribute('aria-haspopup','dialog')
+		const update=url=>{
+			if(url)c.keenetic=url
+			else delete c.keenetic
+			entry.querySelector('small').textContent=hint()
+		}
+		const open=()=>openEditor('Роутер Keenetic',c.name+' · '+c.address)
+		function show(result){
+			if(!c.keenetic)return edit()
+			const body=open(),details=make('div','mp-keenetic-info')
+			details.append(make('strong','',c.keenetic),make('small','','Токен сохранён на сервере MyProxy'))
+			body.append(details)
+			const status=txt('','mp-keenetic-status')
+			status.setAttribute('role','status')
+			if(result){
+				status.append(make('strong','','✓ Подключение проверено · '+clock(result.checkedAt)),
+					txt('Списков доменов — '+result.lists+' · Маршрутов DNS — '+result.routes))
+			}else status.hidden=true
+			const actions=make('div','mp-keenetic-actions')
+			actions.append(bt('Заменить токен',edit),bt('Удалить из MyProxy',forget,'mp-action mp-block'))
+			body.append(status,actions,keeneticHelp())
+			const test=bt('Проверить подключение',()=>task(async()=>{
+				status.hidden=true
+				show(await api({op:'keenetic_test',...identity(c)}))
+			},'Проверяю HTTPS, токен и доступ к спискам…'),'mp-mainbtn')
+			editorActions.append(test)
+		}
+		function edit(){
+			const body=open()
+			body.append(keeneticHelp())
+			const url=input('Адрес роутера',c.keenetic||'','url',255,body)
+			url.placeholder='https://router.keenetic.pro:8443'
+			url.autocapitalize='off'
+			const token=input(c.keenetic?'Новый токен доступа':'Токен доступа','','password',1024,body)
+			token.placeholder='Вставьте токен MyProxy'
+			token.autocapitalize='off'
+			body.append(txt('Сервер проверит HTTPS и прочитает списки доменов и маршруты DNS. Настройки роутера не изменятся.'+
+				(c.keenetic?' Прежний токен заменится только после успешной проверки.':''),'mp-editor-note'))
+			const submit=bt('Проверить и сохранить',()=>task(async()=>{
+				const result=await api({op:'keenetic_store',...identity(c),url:url.value.trim(),credential:token.value.trim()})
+				token.value=''
+				db.rev=result.rev
+				update(result.url)
+				show(result)
+			},'Проверяю HTTPS, токен и доступ к спискам…'),'mp-mainbtn')
+			function validate(){submit.disabled=!url.value.trim()||!token.value.trim()}
+			token.oninput=validate
+			url.oninput=validate
+			validate()
+			editorButtons(submit,c.keenetic?()=>show():null)
+		}
+		function forget(){
+			const body=open()
+			body.append(make('h3','','Удалить доступ из MyProxy?'),txt(c.keenetic,'mp-readout'),
+				txt('Для повторной проверки потребуется ввести токен заново. Чтобы отозвать сам токен, удалите его и на роутере в разделе «Токены доступа». Правила и клиент сохранятся.'))
+			editorButtons(bt('Удалить из MyProxy',()=>task(async()=>{
+				const result=await api({op:'keenetic_forget',...identity(c),confirm:c.name})
+				db.rev=result.rev
+				update(null)
+				closeEditor()
+			},'Удаляю сохранённый доступ…'),'mp-mainbtn mp-danger-fill'),()=>show())
+		}
+	}
 	function clientCard(c){
 		screen(c.name,'Клиент')
 		summary('IP в VPN · '+c.address+'\nВход · '+(c.entry||'—')+'\nВыход · '+(c.paused?'На паузе':clientExit(c)))
@@ -2061,6 +2144,7 @@
 		option('Основной выход',exitName(c.exitId)+' · '+sourceLabel(c),()=>chooseExit(c))
 		clientUsage(c)
 		option('Скачать конфиг','Для AmneziaVPN или роутера. Адрес и порт берутся из настроек.',()=>clientConfig(c))
+		keeneticOption(c)
 		const links=(db.xray||[]).filter(item=>item.client===c.ref)
 		option('Подписки Xray',links.length?'Открыть подписки этого клиента.':'Подключить Xray с теми же правилами.',()=>xrayList(c.ref))
 		option('Переименовать',c.manual?'Ручной выбор выхода сохранится.':'Выход определяется по новому имени.',()=>clientEditor(c))
@@ -2073,6 +2157,7 @@
 			say('back','← К клиенту');el('back').onclick=()=>clientCard(c)
 			summary(c.name+' · '+c.address)
 			detail('Подключение прервётся. Выданный ключ перестанет работать на всех устройствах, которые его используют.'+(links.length?' Подписки Xray сохранятся без доступа. При смене клиента панель выдаст новые ссылки.':''))
+			if(c.keenetic)detail('MyProxy удалит сохранённый токен Keenetic. Отозвать его можно в настройках роутера.')
 			const name=input('Введите имя клиента для подтверждения','','text',128)
 			const pass=input('Пароль администратора MyProxy','','password',192)
 			fields.append(bt('Удалить из Amnezia',()=>task(async()=>{
@@ -3551,7 +3636,7 @@
 		else{
 			option('Восстановить настройки','Выбрать тему панели, серверы, выходы, назначения клиентов и правила сайтов из копии. Клиенты Amnezia сохранятся.',()=>migration('settings'))
 			if(n||db.pending||Object.keys(db.rules).length||db.domainRouting||db.xray?.length)
-				option('Очистить настройки MyProxy','Отключить выходы, удалить подписки Xray, назначения клиентов и списки доменов и IP. Интернет через VPN перестанет работать.',resetSettings,true)
+				option('Очистить настройки MyProxy','Отключить выходы, удалить подписки Xray, доступы Keenetic, назначения клиентов и списки доменов и IP. Интернет через VPN перестанет работать.',resetSettings,true)
 			else detail('Серверов и выходов пока нет. Для возврата маршрутов выберите «Восстановить настройки».')
 		}
 		fields.append(make('h2','mp-divider','Переезд на другой сервер'))
@@ -3563,6 +3648,7 @@
 		const names=Object.values(db.nodes).map(x=>x.name)
 		summary((names.length?'Отключатся '+names.join(', ')+'. ':'')+'Будет удалено выходов — '+Object.keys(db.rules).length+'.')
 		detail('Панель удалит импортированные выходы и ссылки подписок, ключи Xray, сохранённые доступы SSH, местные ключи туннелей, правила и списки доменов и IP. Выход по умолчанию снова будет заблокирован.'+(db.pending?' Открытое приглашение будет отменено.':'')+' Клиенты Amnezia, пароль администратора и настройки на выходных серверах сохранятся.')
+		if(db.clients.some(c=>c.keenetic))detail('Сохранённые доступы Keenetic будут удалены из MyProxy. На самих роутерах токены останутся действующими.')
 		fields.append(txt('Интернет через VPN будет заблокирован до настройки маршрутов. Если вы открыли панель через этот VPN, заранее проверьте доступ к ней по IP вне VPN.','mp-readout mp-block'))
 		detail('Для возврата настроек понадобится копия MyProxy. Для файла .mpbackup сохраните и пароль архива.')
 		fields.append(bt('Сначала проверить копию',()=>migration('settings')))
@@ -3658,6 +3744,12 @@
 				choice('assignments',ref,user,from+' → '+to,'replace')
 			}
 		}
+		if(Object.keys(info.keenetic||{}).length){
+			fields.append(make('h2','mp-divider','Доступ к роутерам Keenetic'))
+			for(const [ref,[name,url,exists]] of Object.entries(info.keenetic)){
+				choice('keenetic',ref,name,url+(exists?' · Заменит сохранённый токен.':' · Вернёт токен из копии.'),exists?'replace':'add',!exists)
+			}
+		}
 		if(info.xrayCount){
 			fields.append(make('h2','mp-divider','Подписки Xray'))
 			choice('xray',null,'Вернуть подписки и ключи · '+info.xrayCount,
@@ -3681,7 +3773,7 @@
 			const selection={servers:[],rules:[],assignments:[],default:false}
 			for(const {box,group,id} of controls)if(box.checked){
 				if(id===null)selection[group]=true
-				else selection[group].push(id)
+				else (selection[group]??=[]).push(id)
 			}
 			if(selection.domains)Object.assign(selection,resumeOptions(resume,info.routing))
 			const plan=await send('settings_plan',{selection})
@@ -3732,6 +3824,9 @@
 			fields.append(d)
 		}
 		if(plan.theme)pair('Тема панели',themeNames.get(plan.theme))
+		for(const [name,url,exists] of plan.keenetic||[]){
+			pair('Keenetic · '+name,url+' · '+(exists?'Заменится сохранённый токен.':'Токен будет восстановлен.')+' Проверить подключение можно в карточке клиента.')
+		}
 		for(const entry of plan.servers){
 			pair(restoreActions[entry.action]+' · '+entry.name,(['access','metadata'].includes(entry.action)?'Туннель не изменится':entry.replaced.length?'Будут отключены местные туннели — '+entry.replaced.join(', '):entry.disabled?'Сервер будет выключен':'Сервер будет включён')+
 				(entry.replaced.length&&entry.disabled?'. Сервер останется выключенным после восстановления':'')+
@@ -3743,10 +3838,11 @@
 			fields.append(txt(change.before+' → '+change.after+
 				(change.rules.length?'. Изменится выход для '+change.rules.join(', ')+'.':''),'mp-readout mp-block'))
 		}
-		if(!plan.themeOnly)detail('Текущие клиенты Amnezia и пароль панели сохранятся. Соединения на изменённых маршрутах могут прерваться. После восстановления проверьте связь с выходами.')
+		if(!plan.themeOnly&&!plan.keeneticOnly)detail('Текущие клиенты Amnezia и пароль панели сохранятся. Соединения на изменённых маршрутах могут прерваться. После восстановления проверьте связь с выходами.')
 		main('Восстановить выбранное',()=>task(async()=>{
 			const result=await send('settings_restore',{selection,token:plan.token,confirm:true})
 			await finishRestore(result,plan.themeOnly?'Тема панели восстановлена.':
+				plan.keeneticOnly?'Доступы Keenetic восстановлены. Проверьте подключение в карточке клиента.':
 				'Выбранные настройки восстановлены. '+(selection.domains?'Маршрутизация по доменам и IP '+(selection.resumeRouting?'включена. ':'выключена. '):'')+'Проверьте связь с выходами.')
 		},'Восстанавливаю выбранные настройки…'))
 		fields.append(bt('Отменить',transfer))
@@ -3763,6 +3859,7 @@
 			const box=make('input');box.type='checkbox'
 			const body=make('span')
 			body.append(make('b','',profile.name),make('small','',profile.address))
+			if(profile.action==='add'&&profile.keenetic)body.append(make('small','','С токеном Keenetic · '+profile.keenetic))
 			box.disabled=profile.action!=='add'
 			label.dataset.action=box.disabled?'same':'add'
 			if(!box.disabled)controls.push({box,profile})
@@ -3774,6 +3871,7 @@
 		const next=bt('Проверить выбор',()=>{
 			const picked=controls.filter(c=>c.box.checked).map(c=>c.profile)
 			screen(moving?'Подтвердите перенос':'Вернуть клиентов','3 из 3 · Подтверждение',true)
+			for(const profile of picked)if(profile.keenetic)detail('Восстановится токен Keenetic · '+profile.name+' · '+profile.keenetic)
 			say('back','← Изменить выбор')
 			el('back').onclick=()=>{
 				chooseProfiles(info,moving,apply)
@@ -3896,6 +3994,7 @@
 				const count=Object.values(db.nodes).filter(s=>s.ssh).length
 				note.textContent=plain?'В JSON видны конфиги выходов, ссылки подписок, ключи Xray, пароли и закрытые ключи SSH, ключи Amnezia и туннелей. Получив файл, другой человек может войти на ваши серверы. Не пересылайте его.':
 					(count?'В копию войдут данные для входа по SSH. Серверов — '+count+'. ':'Сохранённых подключений SSH нет. ')+'Храните пароль архива отдельно от файла.'
+				note.textContent+=plain?' Сохранённые токены Keenetic будут видны целиком и дадут доступ к роутерам.':' Сохранённые токены Keenetic войдут в зашифрованную копию.'
 				submit.textContent=plain?'Скачать открытый JSON':'Создать и скачать'
 			}
 		}
@@ -3942,6 +4041,7 @@
 					if(info.routing.lists!==undefined)detail((info.routing.enabled?'Маршрутизация включена. ':'Маршрутизация выключена. ')+ruleTotals(info.routing))
 				}
 				detail('Серверов с сохранённым доступом SSH — '+info.sshCount+'.')
+				if(info.keeneticCount)detail('Роутеров Keenetic с токеном — '+info.keeneticCount+'.'+(plain?' Полные токены находятся в разделе keenetic, поле token.':''))
 				if(plain)fields.append(txt('В начале файла есть сводка overview. В разделе ssh поле secret содержит пароль или закрытый ключ. Не пересылайте этот файл.','mp-backup-warning'))
 				else detail('Для восстановления понадобится пароль архива.')
 				if(!db.nodes['0'])main('Проверить копию',()=>migration('settings'))

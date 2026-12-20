@@ -254,6 +254,9 @@ def manage():
             res[0].set_cookie('__Host-mp-show-login','1',max_age=45,secure=True,samesite='Strict',path='/')
         return res
     if isinstance(q,dict) and q.get('op')=='set_theme':return save_theme(q)
+    if isinstance(q,dict) and isinstance(q.get('op'),str) and q['op'] in ingress.KEENETIC_OPS:
+        if not ingress.keenetic_fields(q):return err('Проверьте данные Keenetic.',400)
+        return send_control(q)
     if not isinstance(q,dict) or q.get('op') not in ('state','server_status','default','rule','delete','exit_save','exit_delete','exit_cleanup','client_exit','probe','server_switch','server_edit','remove','fingerprint','add','ssh_pin','invite','revoke','update_check','update_install','update_status',
                                                     'xray_save','xray_pause','xray_resume','xray_remove','xray_rotate','xray_link','xray_original','xray_test',
                                                     'client_add','client_rename','client_pause','client_resume','client_rotate','client_issued','route_probe'): return err()

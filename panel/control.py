@@ -113,6 +113,60 @@ def manage_ssh(q):
             st['rev']+=1;N.save(st)
     return {'ok':True}
 
+def probe_keenetic(access):
+    # Pinning, TLS and parsing of external input run without root. Pass the
+    # token over stdin only. The worker emits counts or a fixed diagnostic.
+    user=pwd.getpwnam('myproxy')
+    try:
+        p=sp.run(['/usr/bin/python3','-B',str(BASE/'ingress.py'),'--keenetic-test'],
+                 cwd=str(BASE),user=user.pw_uid,group=user.pw_gid,extra_groups=(),
+                 input=json.dumps(access),stdout=sp.PIPE,stderr=sp.DEVNULL,text=True,timeout=16,
+                 env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8'})
+    except sp.TimeoutExpired:
+        raise Reject('Роутер не ответил вовремя. Проверьте доступ по HTTPS.') from None
+    error='Не удалось проверить подключение к Keenetic.'
+    require(p.returncode==0 and len(p.stdout)<=2048,error)
+    data=json.loads(p.stdout)
+    require(type(data) is dict,error)
+    if 'error' in data:raise Reject(data['error'][:180])
+    require(set(data)=={'lists','routes'} and all(type(n) is int and n>=0 for n in data.values()),error)
+    return data
+
+def manage_keenetic(q):
+    require(I.keenetic_fields(q) and T.valid_ref(q['ref']) and isinstance(q['address'],str),
+            'Проверьте данные клиента Keenetic.')
+    op,ref=q['op'],q['ref']
+    def current():
+        st=N.settings()
+        require(not U.running() and not T.journal().exists() and st['rev']==q['rev'] and
+                N.read_peers().get(q['address'])==(q['previous'],ref),
+                'Клиент или настройки изменились. Откройте карточку заново.')
+        return st
+    with lock:
+        st=current()
+        if op=='keenetic_store':
+            access=dict(url=I.keenetic_url(q['url']),token=I.keenetic_token(q.pop('credential')))
+        else:
+            require(ref in st.get('keenetic',{}),'Для этого клиента токен Keenetic не сохранён.')
+            if op=='keenetic_forget':
+                require(q['confirm']==q['previous'],'Подтвердите удаление доступа Keenetic.')
+                del st['keenetic'][ref]
+                if not st['keenetic']:st.pop('keenetic')
+                st['rev']+=1
+                N.save(st)
+                return dict(ok=True,rev=st['rev'])
+            access=T.open_keenetic(st,ref)
+    # A failed or timed out check must never replace a working credential.
+    # Never hold the routing lock while waiting on the remote router.
+    counts=probe_keenetic(access)
+    with lock:
+        st=current()
+        if op=='keenetic_store':
+            T.store_keenetic(st,ref,**access)
+            st['rev']+=1
+            N.save(st)
+        return dict(ok=True,url=access['url'],rev=st['rev'],checkedAt=int(time.time()),**counts)
+
 def ingress6():
     try:
         addr=ip.IPv6Address(R.route('-6','2606:4700:4700::1111')[1])
@@ -476,6 +530,7 @@ def server_status(st,only=None,*,routes=None):
 
 def public(st):
     out=json.loads(json.dumps(st))
+    routers=out.pop('keenetic',{})
     out.pop('xray',None)
     try:
         out['xray']=xray_public(st)
@@ -530,6 +585,9 @@ def public(st):
             v['move']=P.command('move',k,cfg['transport'],cfg.get('v6') or cfg['v4'],v['ownerKey'])
     try:
         clients=N.client_rows(st)
+        for client in clients:
+            if client['ref'] in routers:
+                client['keenetic']=routers[client['ref']]['url']
         if dns_watching:
             for c in clients:
                 primary=None if c.get('paused') else N.dns_primary(st,c['name'],N.gateway(st,c.get('serverId')),c['ref'])
@@ -1167,10 +1225,11 @@ def run(q):
             if roster and roster[0]==st['rev'] and time.monotonic()-roster[1]<35:
                 result['clientsAt'],result['clientStats']=N.client_stats(roster[2],result['observedAt'])
         return result
-    if op in ('outbound_preview','outbound_add','outbound_refresh','xray_save','xray_remove','xray_link','xray_original','xray_pause','xray_resume','xray_test','xray_rotate','add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','update_check','update_install','addresses','domains','domain_preview','route_probe','settings_restore','restore'):
+    if op in I.KEENETIC_OPS or op in ('outbound_preview','outbound_add','outbound_refresh','xray_save','xray_remove','xray_link','xray_original','xray_pause','xray_resume','xray_test','xray_rotate','add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','update_check','update_install','addresses','domains','domain_preview','route_probe','settings_restore','restore'):
         if not busy.acquire(False): raise Reject('Уже выполняется другая операция. Повторите чуть позже.')
         try:
             require(not U.running(),'Идёт обновление панели. Дождитесь завершения.')
+            if op in I.KEENETIC_OPS:return manage_keenetic(q)
             if op.startswith('outbound_'):
                 try:return outbound(q)
                 except ValueError:raise Reject('Не удалось проверить адрес профиля. Нужен другой публичный сервер.') from None
@@ -1341,7 +1400,7 @@ class WebWatchdog:
 def routing_stamp(st):
     # Ревизия защищает форму от устаревших изменений. Для сети важны
     # только параметры подключения, назначения, правила и состояние выходов.
-    config={k:v for k,v in st.items() if k not in ('rev','nodes','_healthy','clientEntries','exitProfiles','clientExits')}
+    config={k:v for k,v in st.items() if k not in ('rev','nodes','_healthy','clientEntries','exitProfiles','clientExits','keenetic')}
     config['prefixes']=N.prefix_index(st)
     config['clientExits']=st.get('clientExits',{})
     config['nodes']={k:{f:v for f,v in row.items() if f not in ('name','code')}

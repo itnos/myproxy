@@ -479,6 +479,104 @@ def renew_site(c):
         (N.ROOT/'.site-error').touch()
         print('Check MyProxy domain and certificate',flush=True)
     finally:c.busy.release()
+
+
+KEENETIC_OPS={'keenetic_store':{'url','credential'},'keenetic_test':set(),'keenetic_forget':{'confirm'}}
+
+def keenetic_fields(q):
+    return set(q)=={'op','rev','ref','previous','address'}|KEENETIC_OPS[q['op']]
+
+def keenetic_url(value):
+    """One HTTPS management origin, never a user-supplied API path."""
+    import exit_profile as E
+    error='Укажите HTTPS-адрес роутера без пути. Например, https://router.keenetic.pro:8443.'
+    expect(isinstance(value,str) and len(value)<=255,error)
+    match=re.fullmatch(r'(?:https://)?([a-zA-Z0-9.-]+)(?::([0-9]{1,5}))?/?',value.strip(),re.I)
+    expect(match,error)
+    try:
+        name=domain_name(match[1])
+        E._host(name)
+    except (ValueError,Stop):raise Stop(error) from None
+    port=int(match[2] or 443)
+    expect(port in (443,5083,5443,8083,8443,65083),'Проверьте порт HTTPS в разделе «Службы управления» на роутере.')
+    return 'https://'+name+(':'+str(port) if port!=443 else '')
+
+def keenetic_token(value):
+    expect(isinstance(value,str) and re.fullmatch(r'[\x21-\x7e]{8,1024}',value),
+           'Скопируйте токен целиком, без пробелов и переносов строк.')
+    return value
+
+def keenetic_counts(reply):
+    # Do not accept the HTML login page, a redirect or an RCI error wrapped in HTTP 200.
+    error='Роутер не вернул списки и маршруты. Проверьте версию системы и права токена.'
+    expect(type(reply) is list and len(reply)==2,error)
+    sizes=[]
+    for obj,(section,field) in zip(reply,(('object-group','fqdn'),('dns-proxy','route'))):
+        for k in ('show','rc',section,field):
+            expect(type(obj) is dict and k in obj and not obj.get('error')
+                   and obj.get('status') in (None,'ok','success'),error)
+            obj=obj[k]
+        if type(obj) is list:
+            expect((field=='route' or not obj) and all(isinstance(v,dict) and not v.get('error')
+                   and v.get('status')!='error' for v in obj),error)
+        else:
+            expect(type(obj) is dict and 'error' not in obj and all(isinstance(v,dict) for v in obj.values()),error)
+        sizes.append(len(obj))
+    return dict(lists=sizes[0],routes=sizes[1])
+
+def keenetic_probe(url,token):
+    """Runs under the unprivileged service user. Only fixed read-only RCI calls."""
+    import http.client, ssl
+    from contextlib import closing
+    from urllib.parse import urlsplit
+    import exit_profile as E
+    target=urlsplit(keenetic_url(url))
+    token=keenetic_token(token)
+    try:address=E.resolve_outbound(target.hostname)
+    except ValueError:raise Stop('Проверьте домен. Он должен указывать на публичный адрес роутера.') from None
+    port=target.port or 443
+    ctx=ssl.create_default_context()
+    def connect():
+        c=http.client.HTTPSConnection(target.hostname,port,context=ctx,timeout=5)
+        # Keep TLS hostname verification. Neither the DNS resolver nor a
+        # redirect can change the numeric destination between these requests.
+        c.auto_open=0
+        with socket.create_connection((address,port),timeout=5) as raw:
+            c.sock=ctx.wrap_socket(raw,server_hostname=target.hostname)
+        return c
+    headers={'Host':target.netloc,'Accept':'application/json','Connection':'close','Accept-Encoding':'identity'}
+    try:
+        # Require a router challenge before disclosing the token, including
+        # when rechecking a saved address. Never follow redirects or use HTTP.
+        with closing(connect()) as c:
+            c.request('GET','/rci/show/system',headers=headers)
+            with c.getresponse() as r:
+                expect(r.status!=403,'Роутер запретил доступ. Проверьте удалённое управление по HTTPS.')
+                expect(r.status==401 and any(r.getheader(k) for k in
+                       ('X-NDM-Challenge','X-NDMA-Challenge','WWW-Authenticate')),
+                       'По этому адресу нет запроса авторизации Keenetic. Проверьте домен и порт.')
+        query=[{'show':{'rc':{'object-group':{'fqdn':{}}}}},
+               {'show':{'rc':{'dns-proxy':{'route':{}}}}}]
+        with closing(connect()) as c:
+            c.request('POST','/rci/',body=json.dumps(query).encode(),headers={
+                **headers,'Content-Type':'application/json','X-NDMA-TKN':token,
+                'Origin':target.geturl(),'Referer':target.geturl()+'/'})
+            with c.getresponse() as r:
+                expect(r.status!=401,'Роутер отклонил токен. Проверьте его или создайте новый.')
+                expect(r.status!=403,'Роутер запретил чтение. Проверьте права токена и удалённый доступ.')
+                expect(r.status==200 and r.getheader('Content-Encoding','identity').lower()=='identity',
+                       'Не удалось прочитать настройки Keenetic. Проверьте адрес и права токена.')
+                limit=4*1024*1024
+                data=r.read(limit+1)
+                expect(len(data)<=limit and r.length in (None,0),'Получен слишком большой или неполный ответ Keenetic.')
+                return keenetic_counts(json.loads(data))
+    except ssl.SSLError:
+        raise Stop('Не удалось проверить HTTPS. Проверьте сертификат и доменное имя роутера.') from None
+    except (OSError,http.client.HTTPException):
+        raise Stop('Нет связи с роутером. Проверьте домен, порт и удалённый доступ по HTTPS.') from None
+    except (ValueError,RecursionError):
+        raise Stop('Вместо данных Keenetic получен неверный ответ. Проверьте адрес.') from None
+
 def maintain_port(st):
     import network as N
     if 'endpoint' not in st:return
@@ -488,6 +586,12 @@ def maintain_port(st):
         set_port(N.OUTSIDE)
         raise
 if __name__=='__main__':
+    if sys.argv[1:]==['--keenetic-test']:
+        try:result=keenetic_probe(**json.load(sys.stdin))
+        except Stop as e:result={'error':str(e)}
+        except Exception:result={'error':'Не удалось проверить подключение к Keenetic.'}
+        print(json.dumps(result))
+        sys.exit(0)
     if sys.argv[1:]==['--xray-sync']:
         configure_xray();sys.exit(0)
     if len(sys.argv)==3 and sys.argv[1]=='--site-sync':
