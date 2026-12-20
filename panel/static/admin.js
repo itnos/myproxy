@@ -363,26 +363,28 @@
 	columnButtons('server','.mp-col-proto,.mp-col-traffic>span')
 	const selectedRow={server:null,client:null}
 	const clientType=c=>db.xray?.some(item=>item.client===c.ref)?'Amnezia + Xray':'Amnezia'
-	function trackRow(element,type,id,button,open){
-		function mark(value){
-			element.classList.toggle('mp-highlight',value)
-			if(type==='server'||root.clientWidth<=693)press(button,value)
-		}
+	function trackRow(element,type,id,caption){
 		element.dataset.rowId=id
-		mark(selectedRow[type]===id)
+		function mark(row,value){
+			row.classList.toggle('mp-highlight',value)
+			press(row.querySelector('[data-row-caption]'),value)
+		}
+		// Явная цель касания под именем исключает попадание в соседнюю кнопку.
+		caption.dataset.rowCaption=''
+		caption.setAttribute('role','button')
+		caption.tabIndex=0
+		caption.onkeydown=event=>{
+			if(event.key!=='Enter'&&event.key!==' ')return
+			event.preventDefault()
+			if(!event.repeat)caption.click()
+		}
+		mark(element,selectedRow[type]===id)
 		element.addEventListener('click',event=>{
-			const target=event.target.closest('button,a,input,select,textarea')
-			if(target&&target!==button)return
-			const scroll=element.closest('.mp-table-scroll')
-			if(target===button&&(type==='client'?root.clientWidth>693:scroll.scrollWidth<=scroll.clientWidth)){open();return}
-			const previous=scroll.querySelector('.mp-highlight')
-			if(previous&&previous!==element){
-				previous.classList.remove('mp-highlight')
-				const was=previous.querySelector('[aria-pressed]')
-				if(was)press(was,false)
-			}
+			if(event.target.closest('button,a,input,select,textarea'))return
+			const previous=element.closest('.mp-table-scroll').querySelector('.mp-highlight')
+			if(previous&&previous!==element)mark(previous,false)
 			selectedRow[type]=selectedRow[type]===id?null:id
-			mark(selectedRow[type]===id)
+			mark(element,selectedRow[type]===id)
 		})
 	}
 	function renderClients(){
@@ -397,15 +399,10 @@
 		for(const c of db.clients){
 			const tr=make('tr')
 			const name=make('th','mp-client-name')
-			const client=make('button','mp-peer-link',c.name)
-			const more=bt('',()=>clientCard(c),'mp-peer-more mp-edit-button')
-			more.append(icon('edit'))
-			more.title='Открыть карточку клиента'
-			more.setAttribute('aria-label','Карточка клиента · '+c.name)
-			trackRow(tr,'client',c.ref,client,()=>chooseExit(c))
-			client.title=c.name
-			client.append(make('small','mp-mini',clientType(c)))
-			name.append(more,client)
+			const client=bt(c.name,()=>clientCard(c),'mp-peer-link')
+			client.title='Открыть карточку клиента'
+			const captionType=make('small','mp-mini',clientType(c))
+			name.append(client,captionType)
 			name.scope='row'
 			const entry=clientCell('mp-peer-entry','Вход',c.entry||'—')
 			entry.title=c.entry?'Адрес в последнем конфиге MyProxy':'Нет данных о выданном конфиге'
@@ -414,7 +411,7 @@
 			const caption=make('strong','',exitName(c.exitId))
 			caption.append(icon('down'))
 			const reason=make('small','mp-mini',sourceLabel(c))
-			if(c.manual){reason.classList.add('mp-by-hand');reason.prepend(icon('edit'))}
+			if(c.manual)reason.classList.add('mp-by-hand')
 			pick.append(caption,reason)
 			pick.setAttribute('aria-haspopup','dialog')
 			pick.setAttribute('aria-label','Основной выход · '+c.name+' · '+exitName(c.exitId)+' · '+sourceLabel(c))
@@ -427,21 +424,12 @@
 			for(const [caption,value] of [['Скачано',traffic(c.downloadBytes)],['Отправлено',traffic(c.uploadBytes)],['Последняя связь',lastContact(c.lastSeen)]]){
 				tr.append(clientCell('mp-figure',caption,value))
 			}
+			trackRow(tr,'client',c.ref,captionType)
 			rows.append(tr)
 		}
 		body.replaceChildren(rows)
 		scroll.scrollLeft=position
-		clientTriggers()
 	}
-	function clientTriggers(){
-		const touch=root.clientWidth<=693
-		for(const link of el('clients').querySelectorAll('.mp-peer-link')){
-			link.removeAttribute(touch?'aria-haspopup':'aria-pressed')
-			if(touch)press(link,link.closest('tr').classList.contains('mp-highlight'))
-			else link.setAttribute('aria-haspopup','dialog')
-		}
-	}
-	matchMedia('(max-width:693px)').addEventListener('change',clientTriggers)
 	const sampleName='Alex'
 	// Poll only the visible server list. Never probe tunnels or renew an idle login.
 	let statusRequest=null,pendingTimer=0
@@ -481,12 +469,12 @@
 			if(data.rev!==view.rev){
 				// A subscription or another administrator changed the configuration.
 				// A menu can refer to a removed or replaced server. Wait until it closes.
-				if(el('servers').querySelector('.mp-server-menu[aria-expanded=true]')){
+				if(expandedServer()){
 					say('server-sync','Настройки изменились. Закройте меню, чтобы обновить список.')
 					return
 				}
 				const fresh=await api({op:'state',background:true},'/api/manage',request.signal)
-				if(!current()||el('servers').querySelector('.mp-server-menu[aria-expanded=true]'))return
+				if(!current()||expandedServer())return
 				db=fresh
 				render(el('message').textContent,true)
 				return
@@ -511,17 +499,17 @@
 	}
 
 	let usagePeriod='today'
+	const expandedServer=()=>el('servers').querySelector('.mp-server-title[aria-expanded=true]')
 	function closeServerMenu(restoreFocus=false){
-		const button=el('servers').querySelector('.mp-server-menu[aria-expanded=true]')
+		const button=expandedServer()
 		if(!button)return
 		button.setAttribute('aria-expanded','false')
 		button.title='Подробнее и действия'
-		button.closest('.mp-srow').querySelector('.mp-server-title').setAttribute('aria-expanded','false')
 		document.getElementById(button.getAttribute('aria-controls')).hidden=true
 		if(restoreFocus)button.focus({preventScroll:true})
 	}
 	document.addEventListener('click',event=>{
-		if(!event.target.closest('.mp-server-menu,.mp-server-title,.mp-server-drawer,.mp-periods,.mp-server-meter'))closeServerMenu()
+		if(!event.target.closest('.mp-server-title,.mp-server-drawer,.mp-periods,.mp-server-meter'))closeServerMenu()
 	},true)
 	el('servers').addEventListener('keydown',event=>{
 		if(event.key==='Escape')closeServerMenu(true)
@@ -627,7 +615,7 @@
 			line.dataset.server=key
 			const strip=make('div','mp-sline')
 			const title=make('button','mp-server-title')
-			title.title=s.name
+			title.title='Подробнее и действия'
 			title.append(flag(s),make('strong','',s.name))
 			const badge=make('span'),addr=make('span','mp-server-ip mp-mono')
 			const last=make('span','mp-server-last'),connection=txt('','mp-mini'),checked=txt('','mp-mini')
@@ -712,27 +700,21 @@
 			const drawer=make('div','mp-server-drawer')
 			drawer.id='mpl-server-actions-'+key
 			drawer.hidden=true
-			const menu=bt('',()=>{
+			title.setAttribute('aria-controls',drawer.id)
+			title.setAttribute('aria-expanded','false')
+			title.onclick=()=>{
 				const opening=drawer.hidden
 				closeServerMenu()
 				if(opening){
 					drawer.hidden=false
-					menu.setAttribute('aria-expanded','true')
 					title.setAttribute('aria-expanded','true')
-					menu.title='Свернуть'
+					title.title='Свернуть'
 				}
-			},'mp-server-menu mp-edit-button')
-			menu.append(icon('edit'))
-			menu.setAttribute('aria-controls',drawer.id)
-			menu.setAttribute('aria-expanded','false')
-			menu.setAttribute('aria-label','Действия · '+s.name)
-			menu.title='Подробнее и действия'
-			title.setAttribute('aria-controls',drawer.id)
-			title.setAttribute('aria-expanded','false')
-			trackRow(strip,'server',key,title,menu.onclick)
+			}
 			const protocol=make('div','mp-server-method')
 			protocol.append(proto,last)
 			strip.append(power,title,info,protocol)
+			trackRow(strip,'server',key,info)
 			line.append(strip)
 			const meta=make('div','mp-server-meta')
 			const handshake=txt('','mp-mini')
@@ -753,7 +735,6 @@
 			}
 			if(links.length)meta.append(txt(links.join(' · '),'mp-mini'))
 			const redrawUsage=appendUsage(strip,s)
-			strip.append(menu)
 			serverRows.set(key,data=>{
 				Object.assign(s,data)
 				showHandshake()
@@ -1198,7 +1179,7 @@
 		function leave(message=''){
 			render(message,true)
 			window.scrollTo(0,scroll)
-			el('servers').querySelector('[data-server="'+id+'"] .mp-server-menu')?.focus({preventScroll:true})
+			el('servers').querySelector('[data-server="'+id+'"] .mp-server-title')?.focus({preventScroll:true})
 		}
 		el('back').onclick=()=>leave()
 		const name=input('Имя сервера',node.name,'text',32)
