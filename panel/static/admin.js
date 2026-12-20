@@ -98,9 +98,9 @@
 		label.append(node); parent.append(label)
 		return node
 	}
-	function input(label,value='',type='text',max=64){
+	function input(label,value='',type='text',max=64,parent=fields){
 		const i=make('input'); i.type=type;i.value=value;i.maxLength=max;i.autocomplete=type==='password'?'new-password':'off';i.spellcheck=false
-		return control(label,i)
+		return control(label,i,parent)
 	}
 	function select(label,items,choice,parent=fields){
 		const sel=make('select');sel.setAttribute('aria-label',label)
@@ -138,11 +138,73 @@
 		const lock=[...root.querySelectorAll('button,input,select,textarea')].filter(n=>!n.disabled)
 		lock.forEach(n=>n.disabled=true)
 		notice('error','');notice('message','')
-		say('wait',wait)
-		try{await fn()}catch(e){notice(el('flow').hidden?'message':'error',e.message||'Ошибка сети. Обновите страницу.')}
-		finally{loading=false;lock.forEach(n=>n.disabled=false);say('wait','')}
+		if(editor.open){notice('editor-error','');notice('editor-wait',wait)}
+		else say('wait',wait)
+		try{await fn()}catch(e){
+			notice(editor.open?'editor-error':el('flow').hidden?'message':'error',e.message||'Ошибка сети. Обновите страницу.')
+			if(editor.open)el('editor-error').scrollIntoView({block:'nearest'})
+		}finally{
+			loading=false
+			lock.forEach(n=>n.disabled=false)
+			say('wait','')
+			notice('editor-wait','')
+		}
+	}
+	const editor=el('editor'),editorFields=el('editor-fields'),editorActions=el('editor-actions')
+	const closeEditor=()=>editor.close()
+	el('editor-close').onclick=closeEditor
+	editor.oncancel=e=>{if(loading)e.preventDefault()}
+	editor.onclick=e=>{
+		if(loading||e.target!==editor)return
+		const r=editor.getBoundingClientRect()
+		if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)closeEditor()
+	}
+	editor.onclose=()=>{
+		if(editor.open)return
+		editorFields.replaceChildren()
+		editorActions.replaceChildren()
+		if(dashboardOpen())followStartup()
+	}
+	function openEditor(title,subtitle=''){
+		stopStatus()
+		say('editor-heading',title)
+		notice('editor-sub',subtitle)
+		notice('editor-error','')
+		notice('editor-wait','')
+		editorFields.replaceChildren()
+		editorActions.replaceChildren()
+		if(!editor.open)editor.showModal()
+		else el('editor-close').focus({preventScroll:true})
+		editor.scrollTop=0
+		return editorFields
+	}
+	function editorButtons(save,back){
+		const group=make('div','mp-editor-buttons')
+		group.append(bt(back?'Назад':'Отмена',back||closeEditor,'mp-editor-cancel'),save)
+		editorActions.append(group)
+	}
+	let feedbackTimer
+	function applyEditor(req,message){
+		const home=el('flow').hidden
+		return task(async()=>{
+			const result=await api(req)
+			closeEditor()
+			await load(result.warning||(home?'':message),home)
+			if(!home)return
+			if(!result.warning){
+				clearTimeout(feedbackTimer)
+				notice('client-feedback',message)
+				feedbackTimer=setTimeout(()=>notice('client-feedback',''),3600)
+			}
+			const buttons=el('exits').querySelectorAll('[data-exit]')
+			const focus=req.op==='client_exit'?
+				[...el('clients').rows].find(tr=>tr.dataset.rowId===req.ref)?.querySelector('.mp-pick-exit'):
+				[...buttons].find(b=>b.dataset.exit===(req.op==='default'?'':req.exitId))||el('add-exit')
+			focus?.focus({preventScroll:true})
+		},'Применяю и проверяю…')
 	}
 	function screen(title,step,settings=false){
+		if(editor.open)closeEditor()
 		stopStatus()
 		say('back',settings?'← К настройкам':'← На главную')
 		el('back').onclick=settings?transfer:()=>task(()=>load())
@@ -183,7 +245,9 @@
 		const buttons=items.map(([id,profile])=>{
 			const line=make('div','mp-exit-line')
 			const open=bt('',()=>id?editExit(id):editDefault(),'mp-exit-link')
+			open.setAttribute('aria-haspopup','dialog')
 			const name=make('span','mp-exit-heading')
+			if(!id)name.append(icon('pin'))
 			name.append(make('strong','',exitName(id)))
 			if(profile.prefix)name.append(make('small','mp-prefix-code',profile.prefix+'-'))
 			const path=make('span','mp-exit-path'),key=exitTarget(id)
@@ -191,17 +255,17 @@
 			for(const sid of ids){
 				if(path.childElementCount)path.append(' → ')
 				const active=current===sid&&db.nodes[sid]&&!db.nodes[sid].disabled
-				path.append(make('span',active?'mp-active-hop':'',namedServer(sid)))
+				path.append(make('span',active?'mp-active-hop':db.nodes[sid]?.disabled?'mp-off-hop':'',namedServer(sid)))
 			}
 			if(!key)path.textContent='Блокировка'
 			else if(!current||db.nodes[current]?.disabled)path.append(make('span','mp-block',' · Нет выхода'))
-			if(ids.length>1)path.append(waitLabel(key))
+			if(ids.length>1)path.title=gatewayLabel(key)
 			const count=db.clients.filter(c=>c.exitId===id).length
 			const users=make('span','mp-exit-users',String(count))
-			users.prepend(icon('user'))
+			users.prepend(icon('users'))
 			users.title='Клиентов · '+count
 			users.setAttribute('aria-label',users.title)
-			open.append(name,path,users,make('span','mp-go','›'))
+			open.append(name,path,users,icon('down'))
 			open.title='Изменить выход «'+exitName(id)+'»'
 			open.dataset.exit=id
 			line.append(open)
@@ -265,11 +329,44 @@
 		cell.append(label,value)
 		return cell
 	}
+	function columnButtons(type,selector){
+		const scroll=el(type+'-scroll'),table=scroll.firstElementChild
+		const pager=make('span','mp-column-buttons')
+		pager.hidden=true
+		scroll.closest('.mp-dashboard').querySelector('.mp-dash-foot').append(pager)
+		function move(step){
+			const x=scroll.scrollLeft,w=scroll.clientWidth
+			const left=table.getBoundingClientRect().left
+			const columns=[...table.querySelectorAll(selector)].map(n=>n.getBoundingClientRect().left-left)
+			const next=step>0?columns.filter(p=>p>x+1&&p<=x+w).pop():columns.find(p=>p>Math.max(0,x-w)&&p<x-1)
+			scroll.scrollTo({left:step<0&&x<=w?0:next??x+step*w,behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'})
+		}
+		for(const [step,label] of [[-1,'Предыдущие столбцы'],[1,'Следующие столбцы']]){
+			const button=bt('',()=>move(step),'mp-column')
+			button.append(icon('down'))
+			button.setAttribute('aria-controls',scroll.id)
+			button.setAttribute('aria-label',label+(type==='server'?' серверов':' клиентов'))
+			pager.append(button)
+		}
+		function refresh(){
+			const max=scroll.scrollWidth-scroll.clientWidth
+			pager.hidden=max<=1
+			pager.firstChild.disabled=scroll.scrollLeft<1
+			pager.lastChild.disabled=scroll.scrollLeft>=max-1
+		}
+		const observer=new ResizeObserver(refresh)
+		observer.observe(table)
+		observer.observe(scroll)
+		scroll.addEventListener('scroll',refresh)
+	}
+	columnButtons('client','thead th')
+	columnButtons('server','.mp-col-proto,.mp-col-traffic>span')
 	const selectedRow={server:null,client:null}
+	const clientType=c=>db.xray?.some(item=>item.client===c.ref)?'Amnezia + Xray':'Amnezia'
 	function trackRow(element,type,id,button,open){
 		function mark(value){
 			element.classList.toggle('mp-highlight',value)
-			press(button,value)
+			if(type==='server'||root.clientWidth<=693)press(button,value)
 		}
 		element.dataset.rowId=id
 		mark(selectedRow[type]===id)
@@ -277,11 +374,12 @@
 			const target=event.target.closest('button,a,input,select,textarea')
 			if(target&&target!==button)return
 			const scroll=element.closest('.mp-table-scroll')
-			if(scroll.scrollWidth<=scroll.clientWidth&&target===button){open();return}
+			if(target===button&&(type==='client'?root.clientWidth>693:scroll.scrollWidth<=scroll.clientWidth)){open();return}
 			const previous=scroll.querySelector('.mp-highlight')
 			if(previous&&previous!==element){
 				previous.classList.remove('mp-highlight')
-				press(previous.querySelector('.mp-peer-link,.mp-server-title'),false)
+				const was=previous.querySelector('[aria-pressed]')
+				if(was)press(was,false)
 			}
 			selectedRow[type]=selectedRow[type]===id?null:id
 			mark(selectedRow[type]===id)
@@ -300,26 +398,30 @@
 			const tr=make('tr')
 			const name=make('th','mp-client-name')
 			const client=make('button','mp-peer-link',c.name)
-			const more=bt('⋯',()=>clientCard(c),'mp-peer-more')
+			const more=bt('',()=>clientCard(c),'mp-peer-more mp-edit-button')
+			more.append(icon('edit'))
+			more.title='Открыть карточку клиента'
 			more.setAttribute('aria-label','Карточка клиента · '+c.name)
-			trackRow(tr,'client',c.ref,client,()=>clientCard(c))
+			trackRow(tr,'client',c.ref,client,()=>chooseExit(c))
 			client.title=c.name
+			client.append(make('small','mp-mini',clientType(c)))
 			name.append(more,client)
 			name.scope='row'
 			const entry=clientCell('mp-peer-entry','Вход',c.entry||'—')
 			entry.title=c.entry?'Адрес в последнем конфиге MyProxy':'Нет данных о выданном конфиге'
 			if(!c.entry)entry.classList.add('mp-muted')
 			const pick=bt('',()=>chooseExit(c),'mp-pick-exit')
-			pick.append(make('strong','',exitName(c.exitId)),make('small','mp-mini',sourceLabel(c)))
-			pick.title='Основной выход · '+c.name
+			const caption=make('strong','',exitName(c.exitId))
+			caption.append(icon('down'))
+			const reason=make('small','mp-mini',sourceLabel(c))
+			if(c.manual){reason.classList.add('mp-by-hand');reason.prepend(icon('edit'))}
+			pick.append(caption,reason)
+			pick.setAttribute('aria-haspopup','dialog')
+			pick.setAttribute('aria-label','Основной выход · '+c.name+' · '+exitName(c.exitId)+' · '+sourceLabel(c))
 			const dest=clientCell('mp-dest','Сейчас через',c.paused?'На паузе':unavailable(c)?clientExit(c):destination(c.serverId))
 			dest.title=gatewayLabel(routeFor(c))
 			if(c.paused||!serverById(c.serverId))dest.classList.add('mp-muted')
-			if(db.xray?.some(item=>item.client===c.ref)){
-				const methods=make('small','mp-mini','Amnezia + Xray')
-				methods.title='У клиента есть подписка Xray'
-				name.append(methods)
-			}
+			if(grouped(c)&&c.serverId&&gatewayIds(routeFor(c))[0]!==c.serverId&&!c.paused)dest.append(make('small','mp-mini','Резерв'))
 			if(c.incomplete)name.append(make('small','mp-mini','Неполные данные'))
 			tr.append(name,clientCell('mp-assignment','Выход',pick),dest,make('td','mp-mono',c.address),entry)
 			for(const [caption,value] of [['Скачано',traffic(c.downloadBytes)],['Отправлено',traffic(c.uploadBytes)],['Последняя связь',lastContact(c.lastSeen)]]){
@@ -329,7 +431,17 @@
 		}
 		body.replaceChildren(rows)
 		scroll.scrollLeft=position
+		clientTriggers()
 	}
+	function clientTriggers(){
+		const touch=root.clientWidth<=693
+		for(const link of el('clients').querySelectorAll('.mp-peer-link')){
+			link.removeAttribute(touch?'aria-haspopup':'aria-pressed')
+			if(touch)press(link,link.closest('tr').classList.contains('mp-highlight'))
+			else link.setAttribute('aria-haspopup','dialog')
+		}
+	}
+	matchMedia('(max-width:693px)').addEventListener('change',clientTriggers)
 	const sampleName='Alex'
 	// Poll only the visible server list. Never probe tunnels or renew an idle login.
 	let statusRequest=null,pendingTimer=0
@@ -340,7 +452,7 @@
 		}
 	}
 	const serverRows=new Map(),lastTap=new Map()
-	const dashboardOpen=()=>db&&!document.hidden&&!el('admin').hidden&&el('flow').hidden&&!loading
+	const dashboardOpen=()=>db&&!document.hidden&&!el('admin').hidden&&el('flow').hidden&&!loading&&!editor.open
 	function stopStatus(){
 		statusRequest?.abort()
 		statusRequest=null
@@ -600,7 +712,7 @@
 			const drawer=make('div','mp-server-drawer')
 			drawer.id='mpl-server-actions-'+key
 			drawer.hidden=true
-			const menu=bt('⋯',()=>{
+			const menu=bt('',()=>{
 				const opening=drawer.hidden
 				closeServerMenu()
 				if(opening){
@@ -609,7 +721,8 @@
 					title.setAttribute('aria-expanded','true')
 					menu.title='Свернуть'
 				}
-			},'mp-server-menu')
+			},'mp-server-menu mp-edit-button')
+			menu.append(icon('edit'))
 			menu.setAttribute('aria-controls',drawer.id)
 			menu.setAttribute('aria-expanded','false')
 			menu.setAttribute('aria-label','Действия · '+s.name)
@@ -836,16 +949,15 @@
 		return {box,value}
 	}
 	function gatewayEditor(initial,allowBlock,changed){
-		let key=initial||null
-		const first=select('Сервер',[['',allowBlock?'Блокировка':'Выберите сервер'],...serversForRoute()],gatewayIds(key)[0]||'')
-		const list=make('div'),checks=make('div'),verified=new Map()
-		fields.append(list,checks)
+		const ids=gatewayIds(initial),verified=new Map()
+		const group=make('div','mp-editor-order'),list=make('div','mp-editor-rows'),checks=make('div','mp-editor-checks')
+		group.append(make('span','','Серверы по приоритету'),list)
+		editorFields.append(group)
+		const delay=select('Переключиться при сбое через',
+			Array.from({length:30},(_,i)=>[String(60*(i+1)),(i+1)+' мин']),failureWait(initial),editorFields)
+		editorFields.append(checks)
+		delay.onchange=()=>changed()
 		function refresh(){
-			const ids=gatewayIds(key)
-			first.value=ids[0]||''
-			const label=ids.length>1?'Первый сервер':'Сервер'
-			first.parentElement.firstChild.textContent=label
-			first.setAttribute('aria-label',label)
 			for(const id of verified.keys())if(!ids.includes(id))verified.delete(id)
 			checks.replaceChildren()
 			for(const id of ids){
@@ -858,94 +970,131 @@
 				control('Сверил отпечаток «'+node.name+'» с консолью сервера',box,checks).parentElement.classList.add('check')
 			}
 			checks.hidden=!verified.size
+			delay.parentElement.hidden=ids.length<2
+			list.replaceChildren()
+			const available=serversForRoute().filter(([id])=>!ids.includes(id))
+			function picker(label,options,value){
+				const pick=make('select')
+				pick.setAttribute('aria-label',label)
+				for(const [id,name] of options){
+					const emoji=id&&flag(serverById(id))
+					pick.add(new Option((emoji?emoji.textContent+' ':'')+name,id))
+				}
+				pick.value=value
+				return pick
+			}
+			function update(index){
+				refresh()
+				changed()
+				list.querySelectorAll('select')[index]?.focus({preventScroll:true})
+			}
+			ids.forEach((id,i)=>{
+				const row=make('div','mp-editor-rank')
+				const options=[[id,serverById(id)?target(id):'Сервер удалён'],...available]
+				if(allowBlock&&ids.length===1)options.push(['','Блокировка'])
+				const pick=picker('Сервер '+(i+1),options,id)
+				pick.onchange=()=>{
+					if(pick.value)ids[i]=pick.value
+					else ids.splice(i,1)
+					update(i)
+				}
+				row.append(make('span','',String(i+1)),pick)
+				if(ids.length>1){
+					const up=bt('',()=>{
+						ids.splice(i-1,2,id,ids[i-1])
+						update(i-1)
+					},'mp-editor-icon')
+					up.disabled=i===0
+					up.setAttribute('aria-label','Поднять '+namedServer(id))
+					up.append(icon('up'))
+					const remove=bt('',()=>{ids.splice(i,1);update(Math.min(i,ids.length-1))},'mp-editor-icon')
+					remove.setAttribute('aria-label','Убрать '+namedServer(id))
+					remove.append(icon('close'))
+					row.append(up,remove)
+				}
+				list.append(row)
+			})
+			if(!ids.length||available.length&&ids.length<32){
+				const label=ids.length?'Добавить резервный сервер':allowBlock?'Блокировка':'Выберите сервер'
+				const add=picker(ids.length?label:'Сервер',[['',label],...available],'')
+				add.onchange=()=>{if(add.value){ids.push(add.value);update(ids.length-1)}}
+				list.append(add)
+			}
 		}
-		function show(){
-			list.hidden=!key
-			if(key){
-				const order=serverOrder(key.startsWith('chain:')?key:'node:'+key,t=>{
-					key=t.startsWith('node:')?serverIds(t)[0]:t
-					refresh()
-					changed()
-				})
-				list.replaceChildren(order.box)
-			}else list.replaceChildren()
-			refresh()
-		}
-		first.onchange=()=>{
-			const ids=gatewayIds(key),id=first.value
-			const rest=ids.includes(id)?ids.filter(n=>n!==id):ids.slice(1)
-			key=!id?null:rest.length?orderedTarget([id,...rest],failureWait(key)):id
-			show()
-			changed()
-		}
-		show()
-		return {value:()=>key,request(){
+		refresh()
+		return {value:()=>ids.length>1?orderedTarget(ids,delay.value):ids[0]||null,request(){
 			const confirmations={}
 			for(const [id,box] of verified)if(box.checked)confirmations[id]=serverById(id).fingerprint
-			return gatewayIds(key).length>1?{servers:gatewayIds(key).map(Number),delay:Number(failureWait(key)),confirmations}:
-				{id:key?Number(key):null,confirm:confirmations[key]||null}
+			return ids.length>1?{servers:ids.map(Number),delay:Number(delay.value),confirmations}:
+				{id:ids.length?Number(ids[0]):null,confirm:confirmations[ids[0]]||null}
 		}}
 	}
 	function editDefault(){
-		screen('Выход по умолчанию','Выходы')
+		const body=openEditor('Выход по умолчанию','Для клиентов без подходящего префикса и тех, кому этот выход назначен вручную.')
 		const selection=gatewayEditor(db.default,true,update)
 		const affected=defaultClients()
-		const preview=txt('','mp-readout')
+		const preview=txt('','mp-info')
 		preview.setAttribute('role','status')
-		fields.append(preview)
+		body.append(preview)
 		function update(){
-			const key=selection.value()
-			preview.textContent=(key===db.default?'':'После применения · ')+gatewayLabel(key)+' · клиентов — '+affected.length
+			preview.textContent=(affected.length?'Клиенты · '+affected.map(c=>c.name).join(', '):'Клиенты пока не назначены.')+
+				(selection.value()?'':' Для основного выхода включится блокировка.')
+			preview.classList.toggle('mp-block',!selection.value())
 		}
 		update()
-		if(affected.length)detail(affected.map(c=>c.name).join(', '))
-		detail('Здесь клиенты без подходящего префикса и те, кому «По умолчанию» назначено вручную. Пауза и правила для сайтов сохраняются.')
-		main('Применить',()=>change({op:'default',...selection.request()},'Выход по умолчанию сохранён.'))
+		editorButtons(bt('Сохранить и применить',()=>applyEditor({op:'default',...selection.request()},'Выход по умолчанию сохранён.'),'mp-mainbtn'))
 	}
 	function editExit(id=null,server=null){
 		const old=db.exitProfiles[id]
-		screen(old?'Изменить выход':'Добавить выход','Выходы')
-		if(!serversForRoute().length){detail('Сначала добавьте сервер.');main('Добавить сервер',onboard);return}
-		const name=input('Название выхода',old?.name||'')
-		name.placeholder='Например, Дом'
-		const selection=gatewayEditor(old?db.rules[id]:server,false,show)
-		const code=input('Префикс · необязательно',old?.prefix?old.prefix+'-':'','text',11)
+		const body=openEditor(old?'Изменить выход':'Новый выход')
+		const servers=serversForRoute()
+		if(!servers.length&&!old){
+			body.append(txt('Сначала добавьте сервер.'))
+			editorButtons(bt('Добавить сервер',onboard,'mp-mainbtn'))
+			return
+		}
+		const name=input('Название выхода',old?.name||'','text',64,body)
+		name.placeholder='Например, Для поездок'
+		const initial=old?db.rules[id]:server||servers.find(([key])=>!db.nodes[key].disabled)?.[0]
+		const selection=gatewayEditor(initial,false,show)
+		const code=input('Префикс · необязательно',old?.prefix?old.prefix+'-':'','text',11,body)
 		code.placeholder='Например, WORK-'
 		code.setAttribute('aria-describedby','mpl-exit-example')
-		const example=txt('')
+		const example=make('small','mp-mini')
 		example.id='mpl-exit-example'
-		fields.append(example)
-		const hint=txt('','mp-readout')
+		code.parentElement.append(example)
+		const hint=txt('','mp-info')
 		hint.setAttribute('role','status')
 		let affected=[]
 		const save=bt('Сохранить и применить',()=>{
-			change({op:'exit_save',exitId:id,name:name.value.trim(),prefix:prefix(code.value),affected,...selection.request()},'Выход сохранён.')
+			applyEditor({op:'exit_save',exitId:id,name:name.value.trim(),prefix:prefix(code.value),affected,...selection.request()},'Выход сохранён.')
 		},'mp-mainbtn')
 		function show(){
 			const p=prefix(code.value)
 			const sample=p||'WORK'
 			example.textContent='С префиксом '+sample+'- клиент '+sample+'-'+sampleName+' получит этот выход автоматически. Оставьте поле пустым для ручного назначения.'
-			const conflict=!!p&&exits().some(([k,v])=>k!==id&&v.prefix===p)
+			const conflict=p&&exits().find(([k,v])=>k!==id&&v.prefix===p)
 			const invalid=code.value.trim()!==''&&!/^[A-Z][A-Z0-9]{1,9}$/.test(p)
-			const current=db.clients.filter(c=>c.exitId===id)
-			const changed=db.clients.filter(c=>!c.manual&&(c.exitId===id)!==Boolean(p&&namePrefix(c.name)===p))
+			const matching=c=>Boolean(p&&namePrefix(c.name)===p)
+			const changed=db.clients.filter(c=>!c.manual&&(c.exitId===id)!==matching(c))
 			affected=changed.map(c=>c.ref).sort()
-			save.disabled=!name.value.trim()||!selection.value()||conflict||invalid
+			save.disabled=!name.value.trim()||!selection.value()||!!conflict||invalid
+			const assigned=db.clients.filter(c=>c.manual?c.exitId===id:matching(c))
 			const lines=[]
-			if(current.length)lines.push('Клиентов · '+current.length+' — '+current.map(c=>c.name).join(', '))
 			if(invalid)lines.push('Префикс должен начинаться с буквы и содержать от 2 до 10 латинских букв или цифр.')
-			else if(conflict)lines.push('Этот префикс уже используется другим выходом.')
-			else if(changed.length){
-				lines.push('Изменится автоматический выбор')
+			else if(conflict)lines.push('Префикс '+p+'- уже у выхода «'+exitName(conflict[0])+'».')
+			else{
+				lines.push(assigned.length?'Клиенты · '+assigned.map(c=>c.name).join(', '):'Клиенты пока не назначены.')
+				if(changed.length)lines.push('Изменится автоматический выбор')
 				for(const c of changed)lines.push(c.name+' → '+(c.exitId===id?'По умолчанию':name.value.trim()||'Новый выход'))
 			}
 			hint.textContent=lines.join('\n')
-			hint.classList.toggle('mp-block',invalid||conflict)
-			hint.hidden=!lines.length
+			hint.classList.toggle('mp-block',invalid||!!conflict)
 		}
 		name.oninput=code.oninput=show
-		fields.append(hint,save)
-		if(old)fields.append(bt('Удалить выход',()=>deleteExit(id),'mp-danger'))
+		body.append(hint)
+		editorButtons(save)
+		if(old)editorActions.append(bt('Удалить выход',()=>deleteExit(id),'mp-danger'))
 		show()
 	}
 	function absentOwners(id){
@@ -963,61 +1112,84 @@
 		fields.append(bt('Удалить устаревшие назначения',()=>change({op:'exit_cleanup',removed},left?'Показанные назначения удалены. В настройках осталось проверить ещё '+left+'.':'Устаревшие назначения удалены.'),'mp-danger'))
 	}
 	function deleteExit(id){
-		const name=exitName(id)
-		screen('Удалить выход «'+name+'»?','Выходы')
-		say('back','← К выходу');el('back').onclick=()=>editExit(id)
+		const name=exitName(id),scroll=editor.scrollTop
+		const previous=[...editorFields.childNodes],actions=[...editorActions.childNodes]
+		const back=()=>{
+			openEditor('Изменить выход').append(...previous)
+			editorActions.append(...actions)
+			editor.scrollTop=scroll
+			editorActions.querySelector('.mp-danger').focus({preventScroll:true})
+		}
 		const clients=db.clients.filter(c=>c.exitId===id)
 		const affected=clients.map(c=>c.ref).sort(),removed=absentOwners(id)
 		const p=db.exitProfiles[id].prefix
+		const body=openEditor('Удалить выход «'+name+'»?',(p?'Префикс '+p+'- также удалится. ':'')+'Серверы, клиенты и правила сайтов сохранятся.')
 		if(removed.length&&affected.length+removed.length>400){
-			detail('Сначала проверьте назначения без клиента. Затем откройте выход заново и подтвердите удаление.')
-			fields.append(bt('Проверить назначения',()=>cleanupExits(removed)))
+			body.append(txt('Сначала проверьте назначения без клиента. Затем откройте выход заново и подтвердите удаление.'))
+			editorButtons(bt('Проверить назначения',()=>{closeEditor();cleanupExits(removed)},'mp-mainbtn'),back)
 			return
 		}
-		detail((p?'Префикс '+p+'- также удалится. ':'')+'Серверы, клиенты и правила сайтов сохранятся.')
-		if(removed.length)detail('Назначений без клиента — '+removed.length+'. После проверки в Amnezia они удалятся вместе с выходом.')
-		const submit=bt('Подтвердить удаление',()=>change({op:'exit_delete',exitId:id,confirm:name,affected,removed,replacement:dest?.value},'Выход «'+name+'» удалён.'),'mp-danger')
+		if(removed.length)body.append(txt('Назначений без клиента — '+removed.length+'. После проверки в Amnezia они удалятся вместе с выходом.'))
+		const submit=bt('Подтвердить удаление',()=>applyEditor({op:'exit_delete',exitId:id,confirm:name,affected,removed,replacement:dest?.value},'Выход «'+name+'» удалён.'),'mp-danger')
 		let dest
 		if(affected.length){
-			summary('Клиентов · '+affected.length+'\n'+clients.map(c=>c.name+' · '+sourceLabel(c)).join('\n'))
-			dest=select('Переназначить клиентов',[['choose','Выберите замену'],...exitOptions(id)],'choose')
-			const status=txt('','mp-info')
-			fields.append(status)
+			body.append(txt(clients.map(c=>c.name).join(', ')))
+			dest=select('Переназначить клиентов',[['choose','Выберите замену'],...exitOptions(id)],'choose',body)
+			const status=make('small','mp-mini')
+			dest.parentElement.append(status)
 			dest.onchange=()=>{
 				submit.disabled=dest.value==='choose'
-				status.textContent=submit.disabled?'Удаление доступно после выбора замены.':
+				status.textContent=submit.disabled?'Выбранный выход закрепится вручную за всеми перечисленными клиентами.':
 					'Для всех перечисленных клиентов закрепим выход вручную · '+gatewayLabel(exitTarget(dest.value))+'. Пауза сохранится.'
 				status.classList.toggle('mp-block',!submit.disabled&&!exitTarget(dest.value))
 			}
 			dest.onchange()
-		}else summary('У выхода нет клиентов.')
-		fields.append(submit)
+		}else body.append(txt('У выхода нет клиентов.'))
+		editorButtons(submit,back)
 	}
 	const exitOptions=skip=>['',...Object.keys(db.rules)].filter(id=>id!==skip).map(id=>[id,exitName(id)])
-	function chooseExit(c,fromCard=false){
-		screen('Основной выход',c.name)
-		if(fromCard){say('back','← К клиенту');el('back').onclick=()=>clientCard(c)}
-		summary(c.name+' · '+c.address+(c.paused?' · На паузе':''))
+	function exitServerName(id){
+		const key=exitTarget(id)
+		if(!key)return 'Блокировка'
+		const node=serverById(currentGateway(key,id))
+		return node&&!node.disabled?node.name:'Нет доступных серверов'
+	}
+	function chooseExit(c){
+		const body=openEditor(c.name,c.address+' · '+clientType(c)+(c.paused?' · На паузе':''))
+		const options=make('div','mp-exit-options')
+		const note=txt('','mp-editor-note')
+		note.setAttribute('role','status')
+		body.append(make('h3','','Основной выход'))
 		let choice=c.manual?c.exitId:null
 		const lost=c.manual&&c.exitId&&!Object.hasOwn(db.rules,c.exitId)
-		if(lost)detail('Назначенный выход не найден. До выбора нового выхода доступ закрыт.')
-		const save=bt('Сохранить и применить',()=>change({op:'client_exit',...identity(c),exitId:choice},'Выход клиента «'+c.name+'» сохранён.'),'mp-mainbtn')
-		save.disabled=!!lost
-		function radio(key,name,id){
+		if(lost)body.append(txt('Назначенный выход не найден. До выбора нового выхода доступ закрыт.','mp-info mp-block'))
+		const save=bt('Сохранить и применить',()=>applyEditor({op:'client_exit',...identity(c),exitId:choice},'Выход клиента «'+c.name+'» сохранён.'),'mp-mainbtn')
+		function preview(){
+			save.disabled=!!lost&&choice===c.exitId
+			note.hidden=save.disabled
+			const message=choice===null?'При смене имени выход определится заново.':choice===''?
+				'Общий выход сохранится даже при совпадении префикса.':'Выбранный выход важнее префикса и сохранится при смене имени.'
+			note.textContent=message+(c.paused?' Пауза и правила для сайтов сохранятся.':' Правила для сайтов сохранятся.')
+		}
+		function radio(key,name,description){
 			const label=make('label','mp-exit-radio')
 			const box=make('input')
-			box.type='radio';box.name='exit';box.checked=key===choice
-			box.onchange=()=>{choice=key;save.disabled=false}
+			box.type='radio';box.name='exit';box.value=key===null?'auto':key;box.checked=key===choice
+			box.onchange=()=>{choice=key;preview()}
 			const text=make('span')
-			text.append(make('strong','',name),make('small','mp-mini',(key===null?exitName(id)+' · ':'')+gatewayLabel(exitTarget(id))))
-			label.append(box,text);fields.append(label)
+			text.append(make('strong','',name),make('small','mp-mini',description))
+			label.append(box,text);options.append(label)
 		}
-		radio(null,'Автоматически',c.autoExit)
-		fields.append(make('h2','', 'Назначить вручную'))
-		for(const [id,name] of exitOptions())radio(id,name,id)
-		detail('Ручной выбор важнее префикса и сохранится при смене имени. Действует для Amnezia и Xray. Пауза и правила сайтов сохраняются.')
-		if(db.domainRouting?.enabled)detail('При смене выхода соединения других клиентов могут ненадолго прерваться.')
-		fields.append(save)
+		const automatic=c.autoExit,code=db.exitProfiles[automatic]?.prefix
+		const label=exitName(automatic),server=exitServerName(automatic)
+		const suffix=label===server||label.endsWith(' · '+server)?'':' · '+server
+		radio(null,'Автоматически',(code?'Префикс '+code+'- → ':'')+label+suffix)
+		options.append(make('div','mp-editor-label','Назначить вручную'))
+		for(const [id,name] of exitOptions())radio(id,name,exitServerName(id))
+		body.append(options,note)
+		if(db.domainRouting?.enabled)body.append(txt('При смене выхода соединения других клиентов могут ненадолго прерваться.'))
+		editorButtons(save)
+		preview()
 	}
 	function editServer(id){
 		const node=db.nodes[id],scroll=window.scrollY
@@ -1133,13 +1305,13 @@
 		fields.append(bt('Отозвать код',()=>revoke(p),'mp-danger'))
 	}
 	function onboard(){
-		screen('Новый выходной сервер','Способ подключения')
-		option('Импорт конфига или подписки','AmneziaWG, Xray или ссылка HTTPS',importServers)
-		detail('Для входа по SSH подойдёт IPv4 или IPv6. Перед установкой MyProxy проверит, доступен ли входной сервер с нового VPS по IPv6.')
-		main('IPv6 через SSH',()=>serverForm(false))
-		detail('При наличии только IPv4 запустите команду из GitHub на выходном VPS. Он сам установит соединение со входом. Нужна доступность HTTPS и двусторонний обмен UDP.')
-		if(!db.pending)main('Обратное подключение по IPv4',()=>serverForm(true))
-		else detail('Сначала завершите приглашение для '+db.pending.name+' или отзовите его в списке серверов.')
+		if(!el('flow').hidden)render()
+		const body=openEditor('Добавить сервер','Способ подключения')
+		option('Импорт конфига или подписки','AmneziaWG, Xray или ссылка HTTPS',importServers,false,body)
+		option('IPv6 через SSH','Подойдёт IPv4 или IPv6. Перед установкой MyProxy проверит доступность входного сервера по IPv6.',()=>serverForm(false),false,body)
+		if(!db.pending)option('Обратное подключение по IPv4','Запустите команду из GitHub на выходном VPS. Нужны HTTPS и двусторонний обмен UDP.',()=>serverForm(true),false,body)
+		else body.append(txt('Сначала завершите приглашение для '+db.pending.name+' или отзовите его в списке серверов.'))
+		editorActions.append(bt('Отмена',closeEditor,'mp-editor-cancel'))
 	}
 	const outboundApi=(op,args)=>api({op:'outbound_'+op,...args},'/api/transfer')
 	function importServers(){
@@ -1590,23 +1762,28 @@
 	}
 	function identity(c){return {ref:c.ref,previous:c.name,address:c.address}}
 	function clientEditor(c){
-		screen(c?'Переименовать клиента':'Новый клиент','Клиенты Amnezia')
-		if(c){say('back','← К клиенту');el('back').onclick=()=>clientCard(c)}
+		if(c){
+			screen('Переименовать клиента','Клиенты Amnezia')
+			say('back','← К клиенту');el('back').onclick=()=>clientCard(c)
+		}
+		const body=c?fields:openEditor('Создать клиента')
 		const a=db.endpoint
 		if(!c&&!a?.ready){
-			detail('Проверьте порт и доступность Amnezia перед созданием клиента.')
-			main('Домен и порт',addresses);return
+			body.append(txt('Проверьте порт и доступность Amnezia перед созданием клиента.'))
+			editorButtons(bt('Домен и порт',addresses,'mp-mainbtn'))
+			return
 		}
-		const name=input('Имя клиента',c?.name||'','text',64)
+		const name=input('Имя клиента',c?.name||'','text',64,body)
 		name.placeholder=sampleName
-		const choice=c?null:select('Основной выход',[['auto','Автоматически'],...exitOptions()],'auto')
+		const choice=c?null:select('Основной выход',[['auto','Автоматически'],...exitOptions()],'auto',body)
 		if(choice)choice.onchange=show
-		const view=txt('','mp-readout')
-		fields.append(view)
+		const view=txt('',c?'mp-readout':'mp-editor-note')
+		body.append(view)
 		function show(){
 			const manual=c?c.manual:choice.value!=='auto'
 			const id=manual?(c?c.exitId:choice.value):autoExit(name.value)
 			const dest=gatewayLabel(exitTarget(id))
+			if(choice)choice.options[0].textContent='Автоматически · '+exitName(autoExit(name.value))
 			view.textContent=!name.value.trim()?'Укажите имя, чтобы увидеть маршрут.':(c?.paused?'На паузе. После включения · ':'')+(manual?'Вручную · ':'Автоматически · ')+exitName(id)+' → '+dest
 			view.classList.toggle('mp-block',!!name.value.trim()&&dest==='Блокировка')
 		}
@@ -1616,15 +1793,15 @@
 			main('Сохранить имя',()=>change({op:'client_rename',...identity(c),name:name.value.trim()},'Имя и маршрут обновлены.'))
 			return
 		}
-		detail('VPN · '+a.host+':'+a.port+' · UDP')
-		const format=select('Формат подключения',[['app','AmneziaVPN · ключ и QR-код'],['router','Роутер · файл AmneziaWG (.conf)']])
-		detail('Оба формата будут доступны сразу после создания. Для каждого устройства создайте отдельного клиента.')
-		main('Создать клиента',()=>task(async()=>{
+		body.append(txt('VPN · '+a.host+':'+a.port+' · UDP'))
+		const format=select('Формат подключения',[['app','AmneziaVPN · ключ и QR-код'],['router','Роутер · файл AmneziaWG (.conf)']],'app',body)
+		body.append(txt('Оба формата будут доступны сразу после создания. Для каждого устройства создайте отдельного клиента.'))
+		editorButtons(bt('Создать клиента',()=>task(async()=>{
 			const exitId=choice.value==='auto'?null:choice.value
 			const info=await api({op:'client_add',name:name.value.trim(),exitId})
 			info.exitId=exitId??autoExit(info.name)
 			showProfile(info,format.value)
-		},'Регистрирую клиента в Amnezia…'))
+		},'Регистрирую клиента в Amnezia…'),'mp-mainbtn'))
 	}
 	function clientConfig(c){
 		const a=db.endpoint
@@ -1801,7 +1978,7 @@
 		}
 		fields.lastElementChild.textContent+='\nВсего · ↓ '+traffic(c.downloadBytes)+' · ↑ '+traffic(c.uploadBytes)
 		fields.lastElementChild.style.whiteSpace='pre-line'
-		option('Основной выход',exitName(c.exitId)+' · '+sourceLabel(c),()=>chooseExit(c,true))
+		option('Основной выход',exitName(c.exitId)+' · '+sourceLabel(c),()=>chooseExit(c))
 		clientUsage(c)
 		option('Скачать конфиг','Для AmneziaVPN или роутера. Адрес и порт берутся из настроек.',()=>clientConfig(c))
 		const links=(db.xray||[]).filter(item=>item.client===c.ref)
@@ -1935,21 +2112,43 @@
 		}else fields.append(bt('Готово',close))
 	}
 	window.addEventListener('pagehide',()=>fields.replaceChildren())
+	const routeTargets=[['client','Основной маршрут клиента'],['direct','Напрямую с вашего сервера'],['block','Блокировать']]
+	function routeLabel(t){
+		if(t==='paused')return 'Приостановлено'
+		if(serverIds(t).length)return viaServer(t)+waitLabel(t)
+		return routeTargets.find(([k])=>t===k)?.[1]||'Нет сервера, блокировка'
+	}
+	function siteRules(){
+		const policy=db.domainRouting
+		const body=openEditor('Правила для сайтов',policy?.enabled?'Действующие назначения':'Маршрутизация по доменам и IP выключена.')
+		if(policy?.enabled){
+			const list=make('div','mp-editor-policies')
+			const clients=new Map(db.clients.map(c=>[c.ref,c.name]))
+			const names=new Map(policy.lists.map(group=>[group.id,group.name]))
+			function row(name,owner,target){
+				const line=make('div'),label=make('span')
+				label.append(make('b','',name),make('small','',owner))
+				line.append(label,make('b','',routeLabel(target)))
+				list.append(line)
+			}
+			const rules=policy.rules.filter(ruleOn)
+			for(const r of rules.filter(r=>r.client).concat(rules.filter(r=>!r.client))){
+				if(r.client&&!clients.has(r.client))continue
+				row(names.get(r.list),r.client?clients.get(r.client):'Все клиенты',r.target)
+			}
+			row('Остальные сайты','Когда домен виден',policy.default)
+			body.append(list)
+		}
+		body.append(txt('Ручной выбор действует там, где используется основной выход клиента. Отдельные правила сайтов и блокировки сохраняются.','mp-editor-note'))
+		editorButtons(bt('Открыть маршрутизацию',()=>domainEditor({fromDashboard:true}),'mp-mainbtn'))
+	}
 	function domainEditor({saved='',showDns=false,fromDashboard=false}={}){
 		const d=JSON.parse(JSON.stringify(db.domainRouting||{enabled:false,default:'client',confirmed:'client',unknown:'client',lists:[],rules:[]}))
 		let initial=JSON.stringify(d)
 		const checkEch=policy=>policy?.ech!==false
-		const modes=[['client','Основной маршрут клиента'],['direct','Напрямую с вашего сервера'],['block','Блокировать']]
-		const targets=modes
+		const targets=routeTargets
 		const routeClients=db.clients
 		const clients=routeClients.map(c=>[c.ref,c.name+' · '+c.address+(c.paused||(!c.serverId&&!unavailable(c))?' · заблокирован':!c.serverId?' · нет обычного выхода':'')])
-		const routeLabel=t=>{
-			if(t==='paused')return 'Приостановлено'
-			if(serverIds(t).length)return viaServer(t)+waitLabel(t)
-			const known=targets.find(([k])=>t===k)
-			if(known)return known[1]
-			return 'Нет сервера, блокировка'
-		}
 		const outputsFor=t=>t&&!serverIds(t).length&&!targets.some(([k])=>t===k)?[...targets,[t,routeLabel(t)]]:targets
 		const group=id=>d.lists.find(g=>g.id===id)
 		const isIP=v=>/^(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:\/(?:[0-9]|[12][0-9]|3[0-2]))?$/.test(v)
@@ -3691,7 +3890,7 @@
 	}
 	el('new-client').onclick=()=>clientEditor()
 	el('transfer').onclick=transfer
-	el('domains').onclick=()=>domainEditor({fromDashboard:true})
+	el('domains').onclick=siteRules
 	root.addEventListener('click',event=>{
 		const trigger=event.target.closest('.mp-question')
 		if(!trigger)return
