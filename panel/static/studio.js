@@ -156,26 +156,52 @@
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>{ if (state.art) draw() })
   let changing=false
   if (location.hash) history.replaceState(null,'','/')
+  let attempt=0
+  async function waitForSite(id,reason){
+    // Повторяем только проверку веб-службы. Пароль и cookie в неё не попадают.
+    for(let i=0;i<6;i++){
+      await new Promise(resolve=>setTimeout(resolve,5000))
+      if(id!==attempt||!el('art').hidden)return
+      if(document.hidden)continue
+      const request=new AbortController()
+      const timer=setTimeout(()=>request.abort(),3000)
+      try{
+        const r=await fetch('/private/admin.js',{method:'HEAD',credentials:'omit',mode:'same-origin',
+          cache:'no-store',redirect:'error',signal:request.signal})
+        if(r.status===401){
+          if(id===attempt)notice('error',reason+' Сайт снова отвечает. Нажмите «Войти», чтобы повторить вход.')
+          return
+        }
+      }catch{}finally{clearTimeout(timer)}
+    }
+    if(id===attempt)notice('error',reason+' Проверьте соединение и состояние службы сайта.')
+  }
   async function login(data) {
     const request=new AbortController()
     const timeout=setTimeout(()=>request.abort(),15000)
     let r,j
     try {
       r=await fetch('/api/login',{method:'POST',mode:'same-origin',referrerPolicy:'strict-origin',redirect:'error',headers:{'Content-Type':'application/json','X-MP':'1'},body:JSON.stringify(data),signal:request.signal})
-      if(r.status>=500) throw Error()
-      if(r.status!==429) j=await r.json()
+      if(r.status!==429){
+        j=await r.json()
+        if(!j||typeof j!=='object'||(r.ok&&j.ok!==true))throw Error()
+      }
     } catch {
-      // The server may have saved the new password before the connection failed.
-      // Never replay a password change automatically.
       if(changing){
         changeMode(false)
         throw Error('Не удалось подтвердить смену пароля. Через минуту попробуйте войти с новым паролем.')
       }
-      throw Error('Панель не отвечает. Проверьте соединение и попробуйте войти через минуту.')
+      if(r&&r.status===500)throw Error('Ошибка службы входа (HTTP 500). Проверьте журнал сайта.')
+      if(r&&![502,503,504].includes(r.status))throw Error('Сайт вернул неожиданный ответ при входе (HTTP '+r.status+').')
+      const reason=r?'Служба входа временно недоступна (HTTP '+r.status+').':
+        request.signal.aborted?'Сайт не ответил за 15 секунд.':'Браузер не получил ответ от сайта.'
+      waitForSite(attempt,reason)
+      throw Error(reason+' Проверяю связь…')
     } finally { clearTimeout(timeout) }
     if(r.status===429) throw Error('Слишком много попыток. Повторите позже.')
     if(!r.ok) {
       if (changing && r.status===401) changeMode(false)
+      if(r.status>=500&&r.status!==503)throw Error('Ошибка службы входа (HTTP '+r.status+'). Проверьте журнал сайта.')
       throw Error(j.error||'Проверьте данные входа.')
     }
     return j
@@ -188,7 +214,7 @@
     el('password').focus()
   }
   el('entrance').onclick=show
-  el('close').onclick=()=>location.replace('/')
+  el('close').onclick=()=>{attempt++;location.replace('/')}
   if(loginOnOpen)show()
   function changeMode(on) {
     changing=on
@@ -205,6 +231,8 @@
   }
   el('form').onsubmit=async e=>{
     e.preventDefault()
+    if(el('enter').disabled)return
+    attempt++
     notice('error','')
     const pass=el('password').value
     if(changing && pass!==el('repeat').value) return notice('error','Пароли не совпадают.')

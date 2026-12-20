@@ -336,6 +336,7 @@ class ClientUsage:
         self.writer=threading.Lock()
         self.sample=threading.Lock()
         self.records={}
+        self.latest=None
         self.dirty=False
         self.error=False
         if not path:return
@@ -410,8 +411,14 @@ class ClientUsage:
         with self.sample:
             traffic=_peer_stats('transfer',2)
             times=_peer_stats('latest-handshakes',1)
+            measured={}
             for key in traffic.keys()|times.keys():
-                self.amnezia(_ref(key),traffic.get(key),times.get(key,(None,))[0])
+                ref=_ref(key)
+                last=times.get(key,(None,))[0]
+                self.amnezia(ref,traffic.get(key),last)
+                measured[ref]=(key in traffic,last)
+            # Для фонового чтения нужны только результаты последнего замера, без ключей.
+            self.latest=(int(time.time()),measured)
             return traffic,times
     def describe(self,ref,known,handshake,connected):
         with self.lock:
@@ -500,6 +507,20 @@ def watch_usage():
         except Exception:pass
         time.sleep(10)
 
+
+def client_stats(peers,now):
+    """Снимок для открытой панели. Не запускает docker и не ждёт сбора статистики."""
+    if not peers:return now,{}
+    sample=usage.latest
+    if not sample or not 0<=now-sample[0]<35:return None,None
+    at,measured=sample
+    if not measured:return None,None
+    missing=_xray_owners if not (_xray_meter and _xray_meter.ready) else ()
+    result={}
+    for addr,(name,ref) in peers.items():
+        known,last=measured.get(ref,(False,None))
+        result[ref]=dict(name=name,address=addr,**usage.describe(ref,known,last,ref not in missing))
+    return at,result
 
 def client_rows(st):
     peers=_named_peers()

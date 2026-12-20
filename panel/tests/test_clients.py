@@ -164,6 +164,40 @@ def clients(root):
     print('PASS app edits, stale data, rename without private key, pause/resume, delete confirmation and rollback')
     assert len(events)>0
 
+def live_stats(root):
+    load_lab(root)
+    peers=N.read_peers()
+    addr,(name,ref)=next(iter(peers.items()))
+    key=N._named_peers()[addr][1]
+    rev=N.settings()['rev']
+    roster=(rev,C.time.monotonic(),peers)
+    meter=N.ClientUsage()
+    with patch.object(N,'usage',meter),patch.object(C,'_client_roster',roster),patch.object(N,'status',return_value=None):
+        def read():
+            return request('server_status',includeClients=True)
+        assert read()['clientStats'] is None
+        assert 'clientStats' not in request('server_status')
+        assert 'clientStats' not in C.run(dict(op='server_status',rev=rev-1,includeClients=True))
+        with patch.object(N,'_peer_stats',side_effect=[{key:(80,120)},{key:(101,)}]):
+            meter.poll()
+        meter.xray(ref,5,6,119)
+        with patch.object(N,'_named_peers') as names,patch.object(meter,'poll') as poll,patch.object(N,'apply') as apply:
+            status=read()
+            data=status['clientStats'][ref]
+            assert data['name']==name and data['address']==addr
+            assert data['uploadBytes']==85 and data['downloadBytes']==126
+            assert data['lastSeen']==119 and data['amnezia']['lastSeen']==101 and data['xray']['lastSeen']==119
+            assert status['clientsAt']<=status['observedAt'] and key not in json.dumps(status)
+            assert read()['clientStats']==status['clientStats']
+            with patch.object(C,'_client_roster',(rev,C.time.monotonic()-40,peers)):
+                assert read()['clientStats'] is None
+            with patch.object(C,'_client_roster',(rev,C.time.monotonic(),{})):
+                assert read()['clientStats']=={}
+            with patch.object(meter,'latest',(status['observedAt']-40,meter.latest[1])):
+                assert read()['clientStats'] is None
+            assert not names.called and not poll.called and not apply.called
+    print('PASS обновление клиентов по снимку, Amnezia и Xray, устаревшие данные, без повторного опроса и изменения маршрутов')
+
 def issued(root):
     files,runtime,events=load_lab(root)
     st=N.settings()
@@ -316,5 +350,5 @@ def move(root):
     print('PASS migration with optional previous UDP port, conflict refusal, domain off until DNS is ready')
 
 if __name__=='__main__':
-    for test in (clients,issued,sites,move):
+    for test in (clients,live_stats,issued,sites,move):
         with tempfile.TemporaryDirectory() as tmp:test(Path(tmp))

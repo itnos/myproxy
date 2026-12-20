@@ -1,7 +1,7 @@
 """Single-worker WSGI service. No VPN privileges, no generic proxy/command endpoint."""
 from flask import Flask, request, jsonify, send_from_directory, render_template_string, abort, redirect
-from argon2 import PasswordHasher
-from argon2.exceptions import VerifyMismatchError
+from argon2 import PasswordHasher,extract_parameters
+from argon2.exceptions import HashingError,VerificationError,VerifyMismatchError
 import hashlib, json, os, re, secrets, socket, threading, time
 from pathlib import Path
 import ingress
@@ -42,6 +42,21 @@ def save_theme(q):
 def digest(s): return hashlib.sha256(s.encode()).hexdigest()
 def read():
     return json.loads((DB/'auth.json').read_text())
+def login_account():
+    # Тот же файл и права, что при входе. Не создаём сессию и не меняем пароль.
+    try:
+        account=read()
+        if (not isinstance(account,dict) or account.get('version')!=2 or
+                type(account.get('must_change')) is not bool or
+                (account['must_change'] and (type(account.get('until')) not in (int,float) or
+                                             not 0<=account['until']<float('inf'))) or
+                not isinstance(account.get('hash'),str)):
+            raise ValueError()
+        extract_parameters(account['hash'])
+        return account
+    except (OSError,ValueError,TypeError,KeyError,IndexError,RecursionError) as exc:
+        print('MyProxy: не удалось прочитать учётную запись admin, '+type(exc).__name__,flush=True)
+        return None
 def store(s):
     tmp=DB/'.auth-next'
     tmp.write_text(json.dumps(s))
@@ -156,6 +171,12 @@ def headers(response):
 def private_asset(asset):
     if asset not in ('admin.js','admin.html'):return err(code=401)
     if not authorized():
+        # Этим запросом установщик, в том числе старый, проверяет запуск сайта.
+        # От nginx запросы приходят с публичным Host и X-Real-IP.
+        if (asset=='admin.html' and request.remote_addr=='127.0.0.1' and
+                request.host=='127.0.0.1:18787' and 'X-Real-IP' not in request.headers
+                and login_account() is None):
+            return err('Служба входа не готова.',503)
         # Only a browser navigation should receive an HTML login page.
         # Keep HTTP 401 for script requests, old installers and health checks.
         if request.headers.get('Sec-Fetch-Mode')=='navigate' or 'text/html' in request.headers.get('Accept','').lower():
@@ -182,8 +203,8 @@ def login():
         def failed():
             failures[addr]=(attempts[0]+1,attempts[1])
             return err('Проверьте логин и пароль. Временный пароль действует 24 часа.',401)
-        db=read()
-        if db.get('version')!=2: return err('Требуется обновить доступ.',503)
+        db=login_account()
+        if db is None:return err('Служба не может прочитать учётную запись. Проверьте журнал myproxy-web.',503)
         action=q.get('action','login')
         password=q.get('password','')
         if action=='change':
@@ -194,7 +215,10 @@ def login():
             if not valid_password(password):
                 return err('Введите новый пароль длиной от 15 до 192 символов.',400)
             if password!=q.get('confirm'): return err('Пароли не совпадают.',400)
-            db=set_password(password)
+            try:db=set_password(password)
+            except (OSError,HashingError,MemoryError) as exc:
+                print('MyProxy: ошибка записи учётной записи, '+type(exc).__name__,flush=True)
+                return err('Не удалось записать пароль. Проверьте журнал myproxy-web.',503)
         elif action=='login':
             if (set(q)-{'action','username','password'} or q.get('username')!='admin' or
                     not isinstance(password,str) or not 10<=len(password)<=192):
@@ -202,6 +226,9 @@ def login():
             if db['must_change'] and now>=db['until']: return failed()
             try: ph.verify(db['hash'],password)
             except VerifyMismatchError: return failed()
+            except (VerificationError,ValueError,MemoryError) as exc:
+                print('MyProxy: сбой при проверке пароля, '+type(exc).__name__,flush=True)
+                return err('Служба не смогла проверить пароль. Проверьте журнал myproxy-web.',503)
         else: return err()
         failures.pop(addr,None)
         return issue_session(now,db)

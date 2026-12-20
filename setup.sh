@@ -1,5 +1,5 @@
 #!/bin/bash
-# MyProxy v1.6.19. Parse the whole function before running anything.
+# MyProxy v1.6.20. Parse the whole function before running anything.
 myproxy_setup() (
   set -euo pipefail
   umask 077
@@ -39,17 +39,75 @@ mp_done() {
   printf 'MyProxy · %s за %02d:%02d\n' "$1" "$((elapsed/60))" "$((elapsed%60))"
 }
   trap 'mp_stop_timer' EXIT
-  local file=install.sh expected='b72b150e42eda90aaaa9d2cfe65a132c90ab620bd05f57d8a28edd91a98693dc' url tmp
+  local file=install.sh expected='e63e42d88a50240f40ae0185ee5f778cbb4e76d14f153246eb7ccf27debf90bb' url tmp
   if [[ "$#" -gt 0 && "$1" == --exit ]]; then
     shift
     file=install-exit.sh
-    expected='08133d0700191911985eb922a8359d484142237a835dddb9d8ec2d2143584d42'
+    expected='268eda230fc560cae8e5cdd3cfc9ccc739a08940ccec5a0e09314059677293c8'
   fi
   if [[ "$#" -eq 0 || "$1" != --check ]]; then
     export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     if [[ "$EUID" != 0 || "$(uname -s)" != Linux ]]; then
       echo 'Запустите скрипт в консоли вашего Linux-сервера под пользователем root.' >&2
       exit 1
+    fi
+    if [[ "${1:-}" == --update ]]; then
+      [[ "$#" == 1 && "$file" == install.sh ]] || { echo 'Используйте --update отдельно на входном сервере.' >&2; exit 1; }
+      /usr/bin/python3 -IB - <<'PY'
+import fcntl,json,socket,sys,time
+from pathlib import Path
+base=Path('/opt/myproxy-panel')
+if not (base/'updater.py').is_file():
+    sys.exit('Нет установленной панели с поддержкой обновлений. Используйте полную установку на входном сервере.')
+sys.path.insert(0,str(base))
+import updater as U
+
+def update(ref):
+    old=U.current()
+    if U.version(old)>U.version(ref):
+        sys.exit('Установлена более новая версия '+old+'. Понижение версии отменено.')
+    if old==ref:
+        print('MyProxy уже обновлён до '+ref+'.')
+        return
+    print('MyProxy · '+old+' → '+ref+' · загружаю и проверяю подпись',flush=True)
+    U.SOURCE='https://github.com/itnos/myproxy/releases/download/'+ref+'/panel.mpupdate'
+    raw=U.download()
+    data=U.verify(raw)
+    U.require(data['version']==ref,'Неверная версия в пакете. Обновление отменено.')
+    token=U.identify(raw)
+    with U.LOCK.open('a') as lock:
+        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:sys.exit('Уже идёт установка. Дождитесь завершения.')
+        U.require(not U.running() and U.current()==old,'Версия изменилась или обновление уже запущено.')
+        rev=json.loads((U.STATE.parent/'routes.json').read_text())['rev']
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as sock:
+            sock.settimeout(12)
+            try:sock.connect(str(U.RUN/'manage.sock'))
+            except OSError:
+                sys.exit('Служба myproxy-control не отвечает. Установка не началась. Проверьте журнал myproxy-control.')
+            U.replace(U.STAGED,raw)
+            fcntl.flock(lock,fcntl.LOCK_UN)
+            request=dict(op='update_install',rev=rev,target=ref,token=token)
+            sock.sendall(json.dumps(request).encode()+b'\n')
+            reply=json.loads(sock.makefile('rb').readline(8192))
+        if 'error' in reply:sys.exit(reply['error'])
+        U.require(reply['update']['token']==token,'Не удалось подтвердить запуск. Проверьте журнал myproxy-update.')
+    print('MyProxy · обновление запущено. Дождитесь проверки служб.',flush=True)
+    for _ in range(230):
+        status=U.status()
+        if not status or status['token']!=token:break
+        if status['phase']=='failed':sys.exit(status['message'])
+        if status['phase']=='done' and U.current()==ref:
+            print('MyProxy · Установлена '+ref+'. Обновите страницу и войдите с прежним паролем.')
+            return
+        time.sleep(1)
+    sys.exit('Не удалось подтвердить результат. Проверьте журнал myproxy-update.')
+try:update('v1.6.20')
+except U.UpdateError as exc:sys.exit(str(exc))
+except (OSError,KeyError,TypeError,ValueError):
+    sys.exit('Не удалось подтвердить обновление. Проверьте службы myproxy-control и myproxy-update и установленную версию.')
+PY
+      exit $?
     fi
     if [[ "$file" == install.sh ]]; then
 if [[ ${1:-} != --check && ${1:-} != --reset-password && "$(id -u)" = 0 ]]; then
@@ -72,10 +130,10 @@ fi
       apt-get -y --no-remove --no-install-recommends install wget ca-certificates
     fi
   fi
-  url="https://raw.githubusercontent.com/itnos/myproxy/v1.6.19/$file"
+  url="https://raw.githubusercontent.com/itnos/myproxy/v1.6.20/$file"
   tmp=$(mktemp -d)
   trap 'mp_stop_timer; rm -rf -- "$tmp"' EXIT
-  mp_stage 'v1.6.19 · Загружаю и проверяю установщик'
+  mp_stage 'v1.6.20 · Загружаю и проверяю установщик'
   if command -v wget >/dev/null; then
     wget --https-only -nv -T 30 -t 3 -O "$tmp/run.sh" "$url" || {
       echo 'Не удалось скачать установщик с GitHub. Проверьте интернет на сервере и повторите запуск.' >&2

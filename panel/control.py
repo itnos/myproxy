@@ -1145,6 +1145,8 @@ def restore_routes(q):
             except T.RouterMissing:
                 if retry:raise Reject('Не удалось подготовить маршрутизацию. Настройки не изменены.')
 
+_client_roster=None
+
 def run(q):
     op=q['op']
     if op=='update_status':return dict(version=U.current(),update=U.status())
@@ -1157,8 +1159,14 @@ def run(q):
             st=N.settings()
             routes={}
             gateway_status(routes,st)
+            roster=_client_roster
         # Чтение статистики и времени рукопожатия не задерживает переключение.
-        return server_status(st,routes=routes)
+        result=server_status(st,routes=routes)
+        if q.get('includeClients') is True and q.get('rev')==st['rev']:
+            result['clientStats']=None
+            if roster and roster[0]==st['rev'] and time.monotonic()-roster[1]<35:
+                result['clientsAt'],result['clientStats']=N.client_stats(roster[2],result['observedAt'])
+        return result
     if op in ('outbound_preview','outbound_add','outbound_refresh','xray_save','xray_remove','xray_link','xray_original','xray_pause','xray_resume','xray_test','xray_rotate','add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','update_check','update_install','addresses','domains','domain_preview','route_probe','settings_restore','restore'):
         if not busy.acquire(False): raise Reject('Уже выполняется другая операция. Повторите чуть позже.')
         try:
@@ -1341,6 +1349,7 @@ def routing_stamp(st):
     return R.hashof(json.dumps(config,sort_keys=True).encode())
 
 def monitor():
+    global _client_roster
     stamp=None; ticks=0; renewal=0; retry_xray=retry_bridge=0
     while True:
         N.recheck.clear()
@@ -1360,6 +1369,8 @@ def monitor():
                     contents=N.host_block(paths,port)
                     if put(ROOT/'fresh.nft',contents) or not cmd('nft','list','table','inet','mp_fresh',soft=True): N.nft(contents)
                 peers=N.read_peers()
+                # Переиспользуем уже прочитанные имена и идентификаторы для списка клиентов.
+                _client_roster=(st['rev'],time.monotonic(),peers)
                 N.sync_imports(st,retire=False)
                 st=N.snapshot(N.runtime_routes(st))
                 inputs=(pid,routing_stamp(st),peers)

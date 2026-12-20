@@ -106,21 +106,40 @@ def start(q):
         record('failed',target,token,msg)
         raise UpdateError(msg) from None
     return dict(update=item)
-def restart(changes):
-    services=[]
-    if any(n.endswith('.py') and n!='web.py' for n in changes):services.append('myproxy-control.service')
-    if 'web.py' in changes:services.append('myproxy-web.service')
-    if services:sp.run(['systemctl','restart',*services],check=True,timeout=35)
+def control_ready(expected):
+    try:
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
+            s.settimeout(1);s.connect(str(RUN/'manage.sock'))
+            s.sendall(b'{"op":"update_status"}\n')
+            reply=json.loads(s.makefile('rb').readline(4096))
+        return isinstance(reply,dict) and reply.get('version')==expected
+    except (OSError,ValueError):return False
+def restart(services,expected,attempted):
+    if 'control' in services:
+        attempted.add('control')
+        sp.run(['systemctl','restart','myproxy-control.service'],check=True,timeout=35)
+    if 'web' in services:
+        # При совместном restart systemd останавливает сайт до запуска контроллера.
+        # Если тот завис ещё до запуска Python, оставляем действующую форму входа.
+        deadline=time.monotonic()+8
+        ready=False
+        for _ in range(12):
+            if time.monotonic()>=deadline:break
+            ready=control_ready(expected)
+            if ready:break
+            time.sleep(0.5)
+        require(ready,'Служба управления не отвечает. Перезапуск сайта отменён.')
+        attempted.add('web')
+        sp.run(['systemctl','restart','myproxy-web.service'],check=True,timeout=35)
 def health(expected):
+    deadline=time.monotonic()+12
     for attempt in range(12):
+        if time.monotonic()>=deadline:break
         try:
-            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
-                s.settimeout(2);s.connect(str(RUN/'manage.sock'))
-                s.sendall(b'{"op":"update_status"}\n')
-                reply=json.loads(s.makefile('rb').readline(4096))
-            code=sp.check_output(['/usr/bin/curl','-q','--noproxy','*','-s','-o','/dev/null','-w','%{http_code}',
-                                  '--max-time','2','http://127.0.0.1:18787/private/admin.html'],timeout=3)
-            if code==b'401' and reply.get('version')==expected:return True
+            if control_ready(expected):
+                code=sp.check_output(['/usr/bin/curl','-q','--noproxy','*','-s','-o','/dev/null','-w','%{http_code}',
+                                      '--max-time','2','http://127.0.0.1:18787/private/admin.html'],timeout=3)
+                if code==b'401':return True
         except (OSError,ValueError,sp.SubprocessError):pass
         time.sleep(0.5)
     return False
@@ -132,17 +151,19 @@ def install(files,target):
         require(path.is_file() and not path.is_symlink(),'Установка панели неполная. Используйте полный установщик.')
     original={name:(BASE/name).read_bytes() for name in FILES}
     changes=[name for name in FILES if original[name]!=files[name].encode()]
+    services={'web' if n=='web.py' else 'control' for n in changes if n.endswith('.py')}
+    attempted=set()
     written=[]
     try:
         for name in changes:
             replace(BASE/name,files[name].encode(),0o644)
             written.append(name)
-        restart(changes)
+        restart(services,target,attempted)
         require(health(target),'Проверка панели не прошла.')
     except Exception:
         try:
             for name in reversed(written):replace(BASE/name,original[name],0o644)
-            restart(written)
+            restart(attempted,previous,set())
             if not health(previous):raise RuntimeError()
         except Exception:raise UpdateError('Обновление прервано. Не удалось подтвердить восстановление панели. Проверьте её через консоль.') from None
         raise UpdateError('Обновление не прошло проверку. Восстановлена версия '+previous+'.') from None

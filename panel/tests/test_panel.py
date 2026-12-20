@@ -52,9 +52,28 @@ def main():
             return api('login',who,username='admin',password=password)
         def change(password=pw,who=client):
             return api('login',who,action='change',password=password,confirm=password)
+        # При обновлении curl обращается к веб-службе напрямую, без nginx и сеанса.
+        def ready():
+            return second.get('/private/admin.html',base_url='http://127.0.0.1:18787',
+                              environ_base={'REMOTE_ADDR':'127.0.0.1'}).status_code
+        stored=W.read()
+        assert ready()==401
+        for bad in (None,{},dict(stored,hash='bad'),dict(stored,until=None)):
+            with patch.object(W,'read',return_value=bad):
+                assert ready()==503 and sign().status_code==503
+                assert private()==401 and page().status_code==302
+        with patch.object(W,'read',side_effect=PermissionError('secret-path')):
+            assert ready()==503 and b'secret-path' not in sign().data
+        with patch.object(W,'ph') as verifier:
+            verifier.verify.side_effect=W.VerificationError('secret-error')
+            failure=sign()
+            assert failure.status_code==503 and b'secret-error' not in failure.data
+        assert not W.sessions and not W.failures and W.read()==stored
+        print('PASS проверка учётной записи при запуске, ошибки чтения и проверки пароля без сброса доступа')
         assert api('manage',op='state').status_code==401 and private()==401
         assert api('manage',op='set_theme',theme='dark').status_code==401
         assert api('manage',op='server_status').status_code==401
+        assert api('manage',op='server_status',rev=1,includeClients=True).status_code==401
         assert page().status_code==302 and page().location=='/#login' and 'no-store' in page().headers['Cache-Control']
         assert client.get('/private/admin.html',base_url=W.ORIGIN,headers={'Accept':'*/*'}).status_code==401
         assert client.get('/private/admin.html',base_url=W.ORIGIN,headers={'Sec-Fetch-Mode':'navigate'}).location=='/#login'
@@ -86,6 +105,9 @@ def main():
         assert api('login',action='change',password=pw,confirm='').status_code==400
         assert private()==401 and W.read()['must_change']
         assert sign(who=second).json['change_required']
+        with patch.object(W,'set_password',side_effect=OSError('secret-path')):
+            failure=change()
+            assert failure.status_code==503 and b'secret-path' not in failure.data and W.read()==stored
         result=change()
         assert result.status_code==200 and result.json['change_required'] is False
         assert result.headers['Set-Cookie']!=cookie
@@ -203,6 +225,7 @@ def main():
             last=time.time()-1190
             for session in W.sessions.values():session['seen']=last
             assert api('manage',op='server_status',rev=1).status_code==200
+            assert api('manage',op='server_status',rev=1,includeClients=True).status_code==200
             assert api('manage',op='state',rev=1,background=True).status_code==200
             assert W.sessions and all(s['seen']==last for s in W.sessions.values())
             assert api('manage',op='state',rev=1).status_code==200

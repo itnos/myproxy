@@ -184,6 +184,7 @@
 		editorActions.append(group)
 	}
 	let feedbackTimer
+	const clientFeedback=text=>keepDashboardPosition(()=>notice('client-feedback',text))
 	function applyEditor(req,message){
 		const home=el('flow').hidden
 		return task(async()=>{
@@ -193,8 +194,8 @@
 			if(!home)return
 			if(!result.warning){
 				clearTimeout(feedbackTimer)
-				notice('client-feedback',message)
-				feedbackTimer=setTimeout(()=>notice('client-feedback',''),3600)
+				clientFeedback(message)
+				feedbackTimer=setTimeout(()=>clientFeedback(''),3600)
 			}
 			const buttons=el('exits').querySelectorAll('[data-exit]')
 			const focus=req.op==='client_exit'?
@@ -277,7 +278,8 @@
 	}
 	function syncGateways(data){
 		if(!data.gatewayExits)return false
-		let changed=false
+		const exits=['',...Object.keys(db.rules)]
+		const active=exits.map(id=>currentGateway(exitTarget(id),id))
 		db.gatewayExits=data.gatewayExits
 		db.byPrefix=data.byPrefix||{}
 		for(const c of db.clients){
@@ -285,10 +287,10 @@
 			const key=routeFor(c),p=c.exitId
 			const choice=currentGateway(key,p)
 			const dns=data.dnsByPrefix?.[p]
-			if(choice!==c.serverId){c.serverId=choice;changed=true}
-			if(dns!==undefined&&dns!==c.dnsExit){c.dnsExit=dns;changed=true}
+			c.serverId=choice
+			if(dns!==undefined)c.dnsExit=dns
 		}
-		return changed
+		return exits.some((id,i)=>active[i]!==currentGateway(exitTarget(id),id))
 	}
 	const defaultClients=()=>db.clients.filter(c=>c.exitId==='')
 	function preview(){
@@ -362,6 +364,31 @@
 	columnButtons('client','thead th')
 	columnButtons('server','.mp-col-proto,.mp-col-traffic>span')
 	const selectedRow={server:null,client:null}
+	// Снимаем положение после ответа сервера, чтобы не отменить жест во время запроса.
+	function keepDashboardPosition(update){
+		if(el('admin').hidden)return update()
+		const y=window.scrollY
+		const scrollers=['client','server'].map(type=>{
+			const box=el(type+'-scroll'),left=box.scrollLeft
+			return {box,left,end:left>0&&box.scrollWidth-box.clientWidth-left<1}
+		})
+		const visible=row=>{
+			const rect=row.getBoundingClientRect()
+			return rect.top<innerHeight&&rect.bottom>0
+		}
+		const row=y>0&&[...el('clients').rows,...el('servers').querySelectorAll('[data-row-id]')].find(visible)
+		const top=row&&row.getBoundingClientRect().top
+		const list=row&&row.closest('#mpl-clients,#mpl-servers')
+		update()
+		for(const {box,left,end} of scrollers){
+			const x=end?box.scrollWidth-box.clientWidth:left
+			if(Math.abs(box.scrollLeft-x)>0.5)box.scrollLeft=x
+		}
+		if(!y)return
+		const anchor=row&&(row.isConnected?row:[...list.querySelectorAll('[data-row-id]')].find(r=>r.dataset.rowId===row.dataset.rowId))
+		const shift=anchor?anchor.getBoundingClientRect().top-top:y-window.scrollY
+		if(Math.abs(shift)>0.5)window.scrollBy(0,shift)
+	}
 	const clientType=c=>db.xray?.some(item=>item.client===c.ref)?'Amnezia + Xray':'Amnezia'
 	function trackRow(element,type,id,caption){
 		element.dataset.rowId=id
@@ -387,13 +414,42 @@
 			mark(element,selectedRow[type]===id)
 		})
 	}
+	const clientRows=new Map()
+	let recentTimer,clockStamp,clockOffset=0
+	function markRecent(at){
+		clearTimeout(recentTimer)
+		// Повторная отрисовка того же замера не продлевает пять минут.
+		if(at&&at!==clockStamp){
+			clockStamp=at
+			clockOffset=at*1000-Date.now()
+		}
+		if(document.hidden||el('admin').hidden)return
+		const now=Date.now()+clockOffset
+		let next=Infinity
+		for(const {c,tr} of clientRows.values()){
+			const t=c.lastSeen
+			const age=now-t*1000
+			const recent=Number.isSafeInteger(t)&&t>0&&age>=0&&age<300000
+			tr.classList.toggle('mp-recent',recent)
+			if(recent)next=Math.min(next,300000-age)
+		}
+		if(Number.isFinite(next))recentTimer=setTimeout(markRecent,next)
+	}
+	function clientSync(ok){
+		const at=db.clientsAt||db.observedAt
+		const n=db.clients.length
+		const label='По умолчанию · '+defaultClients().length+' из '+n+(at?' · данные на '+clock(at):'')
+		el('count').classList.toggle('mp-waiting',!ok)
+		say('count',ok?label:label+' · жду обновления')
+	}
 	function renderClients(){
-		const scroll=el('client-scroll'),position=scroll.scrollLeft
+		clientRows.clear()
+		db.clientsAt??=db.observedAt
 		if(!db.clients.some(c=>c.ref===selectedRow.client))selectedRow.client=null
 		const body=el('clients'), rows=document.createDocumentFragment()
 		const n=db.clients.length
 		say('client-count',n)
-		say('count','По умолчанию · '+defaultClients().length+' из '+n+(db.observedAt?' · данные на '+clock(db.observedAt):''))
+		clientSync(true)
 		el('peer-table').hidden=!n
 		notice('empty',n?'':db.sync?'В Amnezia пока нет клиентов.':'Не удалось получить список клиентов.')
 		for(const c of db.clients){
@@ -415,23 +471,41 @@
 			pick.append(caption,reason)
 			pick.setAttribute('aria-haspopup','dialog')
 			pick.setAttribute('aria-label','Основной выход · '+c.name+' · '+exitName(c.exitId)+' · '+sourceLabel(c))
-			const dest=clientCell('mp-dest','Сейчас через',c.paused?'На паузе':unavailable(c)?clientExit(c):destination(c.serverId))
-			dest.title=gatewayLabel(routeFor(c))
-			if(c.paused||!serverById(c.serverId))dest.classList.add('mp-muted')
-			if(grouped(c)&&c.serverId&&gatewayIds(routeFor(c))[0]!==c.serverId&&!c.paused)dest.append(make('small','mp-mini','Резерв'))
-			if(c.incomplete)name.append(make('small','mp-mini','Неполные данные'))
-			tr.append(name,clientCell('mp-assignment','Выход',pick),dest,make('td','mp-mono',c.address),entry)
-			for(const [caption,value] of [['Скачано',traffic(c.downloadBytes)],['Отправлено',traffic(c.uploadBytes)],['Последняя связь',lastContact(c.lastSeen)]]){
-				tr.append(clientCell('mp-figure',caption,value))
+			const incomplete=make('small','mp-mini','Неполные данные')
+			name.append(incomplete)
+			const dest=clientCell('mp-dest','Сейчас через','')
+			const down=clientCell('mp-figure','Скачано',''),up=clientCell('mp-figure','Отправлено','')
+			const seen=clientCell('mp-figure','Последняя связь','')
+			tr.append(name,clientCell('mp-assignment','Выход',pick),dest,make('td','mp-mono',c.address),entry,down,up,seen)
+			let lastSeen,via
+			function refresh(){
+				incomplete.hidden=!c.incomplete
+				if(!dest.title||via!==c.serverId){
+					via=c.serverId
+					dest.title=gatewayLabel(routeFor(c))
+					dest.classList.toggle('mp-muted',c.paused||!serverById(via))
+					dest.replaceChildren(dest.firstChild,c.paused?'На паузе':unavailable(c)?clientExit(c):destination(via))
+					if(grouped(c)&&via&&gatewayIds(routeFor(c))[0]!==via&&!c.paused)dest.append(make('small','mp-mini','Резерв'))
+				}
+				for(const [cell,value] of [[down,c.downloadBytes],[up,c.uploadBytes]]){
+					const text=traffic(value)
+					if(cell.lastChild.data!==text)cell.lastChild.data=text
+				}
+				if(lastSeen!==c.lastSeen||seen.childElementCount===1){
+					lastSeen=c.lastSeen
+					seen.lastChild.replaceWith(lastContact(lastSeen))
+				}
 			}
+			clientRows.set(c.ref,{c,tr,refresh})
+			refresh()
 			trackRow(tr,'client',c.ref,captionType)
 			rows.append(tr)
 		}
 		body.replaceChildren(rows)
-		scroll.scrollLeft=position
+		markRecent(db.observedAt)
 	}
 	const sampleName='Alex'
-	// Poll only the visible server list. Never probe tunnels or renew an idle login.
+	// На открытой главной читаем готовые замеры без запуска проверок и продления сеанса.
 	let statusRequest=null,pendingTimer=0
 	function followStartup(){
 		clearTimeout(pendingTimer)
@@ -464,9 +538,12 @@
 		statusRequest=request
 		const timer=setTimeout(()=>request.abort(),8000)
 		try{
-			const data=await api({op:'server_status'},'/api/manage',request.signal)
+			const data=await api({op:'server_status',includeClients:true},'/api/manage',request.signal)
 			if(!current())return
-			if(data.rev!==view.rev){
+			const stats=data.clientStats
+			const rosterChanged=stats&&(Object.keys(stats).length!==clientRows.size||db.clients.some(c=>
+				stats[c.ref]?.name!==c.name||stats[c.ref]?.address!==c.address))
+			if(data.rev!==view.rev||rosterChanged){
 				// A subscription or another administrator changed the configuration.
 				// A menu can refer to a removed or replaced server. Wait until it closes.
 				if(expandedServer()){
@@ -475,23 +552,35 @@
 				}
 				const fresh=await api({op:'state',background:true},'/api/manage',request.signal)
 				if(!current()||expandedServer())return
+				// При временной недоступности Amnezia служба возвращает пустой список.
+				// Не убираем уже показанные строки, пока не получим достоверный ответ.
+				if(!fresh.sync&&!fresh.clients.length&&view.clients.length)throw Error()
 				db=fresh
 				render(el('message').textContent,true)
 				return
 			}
 			if(!data.observedAt||!data.nodes||[...serverRows.keys()].some(key=>!data.nodes[key]))throw Error()
-			for(const [key,refresh] of serverRows)refresh(data.nodes[key])
-			if((data.xrayReady!==undefined&&db.xrayReady!==data.xrayReady)||db.reloadOnSwitch!==data.reloadOnSwitch){
-				if(data.xrayReady!==undefined)db.xrayReady=data.xrayReady
-				db.reloadOnSwitch=data.reloadOnSwitch
-				showSync()
-			}
-			if(syncGateways(data))renderClients()
-			if(data.gatewayExits)renderExits()
-			syncNote(data.observedAt)
+			keepDashboardPosition(()=>{
+				for(const [key,refresh] of serverRows)refresh(data.nodes[key])
+				if((data.xrayReady!==undefined&&db.xrayReady!==data.xrayReady)||db.reloadOnSwitch!==data.reloadOnSwitch){
+					if(data.xrayReady!==undefined)db.xrayReady=data.xrayReady
+					db.reloadOnSwitch=data.reloadOnSwitch
+					showSync()
+				}
+				if(syncGateways(data))renderExits()
+				db.observedAt=data.observedAt
+				if(stats)db.clientsAt=data.clientsAt||data.observedAt
+				for(const {c,refresh} of clientRows.values()){
+					if(stats)Object.assign(c,stats[c.ref])
+					refresh()
+				}
+				markRecent(data.observedAt)
+				clientSync(!!stats)
+				syncNote(data.observedAt)
+			})
 			followStartup()
 		}catch{
-			if(current())syncNote(null)
+			if(current())keepDashboardPosition(()=>{syncNote(null);clientSync(false)})
 		}finally{
 			clearTimeout(timer)
 			if(statusRequest===request)statusRequest=null
@@ -550,6 +639,11 @@
 		}
 	}
 	function render(msg,keepPosition=false){
+		if(keepPosition)return keepDashboardPosition(()=>dashboard(msg))
+		dashboard(msg)
+		window.scrollTo(0,0)
+	}
+	function dashboard(msg){
 		el('back').onclick=null
 		if(!db.exitProfiles&&Object.keys(db.rules).length)throw Error('Обновите службу управления и перезагрузите страницу.')
 		db.exitProfiles??={}
@@ -568,7 +662,6 @@
 		notice('endpoint-warning',db.endpoint&&!db.endpoint.ready?'Дополнительный порт VPN недоступен. Откройте настройки домена и порта.':db.endpoint&&!db.endpoint.siteOK?'Проверьте HTTPS в настройках домена. Вход по IP сохранён.':'')
 		renderServers()
 		renderClients()
-		if(!keepPosition)window.scrollTo(0,0)
 	}
 	function prefixSettings(){
 		screen('Проверить имя','Автоматический выбор',true)
@@ -587,7 +680,6 @@
 	}
 	function renderServers(){
 		if(!Object.hasOwn(db.nodes,selectedRow.server))selectedRow.server=null
-		const scroll=el('server-scroll'),position=scroll.scrollLeft
 		const servers=el('servers');servers.replaceChildren()
 		serverRows.clear()
 		followStartup()
@@ -763,7 +855,6 @@
 			drawer.append(meta,acts)
 			line.append(drawer);servers.append(line)
 		}
-		scroll.scrollLeft=position
 		if(!Object.keys(db.nodes).length)servers.append(txt('Добавьте сервер по SSH, из конфига или подписки.'))
 	}
 	async function load(msg,keepPosition=false){db=await api({op:'state'});render(msg,keepPosition)}
@@ -780,14 +871,15 @@
 		releaseRequest=api({op:'update_check'}).then(info=>{
 			releaseInfo=info
 			releaseError=''
-			showRelease()
 			return info
 		}).catch(error=>{
 			releaseInfo=null
 			releaseError=error.message||'Не удалось проверить обновления на GitHub.'
-			showRelease()
 			throw error
-		}).finally(()=>{releaseRequest=null})
+		}).finally(()=>{
+			releaseRequest=null
+			keepDashboardPosition(showRelease)
+		})
 		return releaseRequest
 	}
 	async function trackUpdate(job){
@@ -1943,7 +2035,7 @@
 			db=fresh
 			clientCard(current)
 		},'Обновляю статистику…'))
-		section.append(table,row(txt(db.observedAt?'На '+clock(db.observedAt):''),refresh))
+		section.append(table,row(txt(db.observedAt?'На '+clock(db.clientsAt||db.observedAt):''),refresh))
 		fields.append(section)
 		if(c.incomplete)detail('Часть данных недоступна. Итог может быть неполным. Попробуйте обновить статистику.')
 	}
@@ -3895,8 +3987,9 @@
 	setInterval(checkIdle,15000)
 	setInterval(pollServers,10000)
 	document.addEventListener('visibilitychange',()=>{
-		if(document.hidden)return stopStatus()
+		if(document.hidden){clearTimeout(recentTimer);return stopStatus()}
 		checkIdle()
+		markRecent()
 		pollServers()
 	})
 	window.addEventListener('pagehide',stopStatus)

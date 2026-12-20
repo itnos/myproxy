@@ -59,6 +59,22 @@ def main():
         (U.BASE/'static').mkdir()
         for name,body in U.verify(old)['files'].items():(U.BASE/name).write_text(body)
         (U.BASE/'routes.json').write_bytes(b'keep')
+        # В ОС служба может числиться запущенной ещё до появления сокета.
+        release=dict(U.verify(old)['files'],**{'control.py':'# control 10','web.py':'# web 10',
+            'repository.json':U.verify(good)['files']['repository.json']})
+        with patch.object(U.sp,'run') as system,patch.object(U,'control_ready',return_value=False),\
+                patch.object(U,'health',return_value=True) as probe,patch.object(U.time,'sleep'):
+            refused(U.install,release,'v1.2.10')
+            assert [c.args[0][-1] for c in system.call_args_list]==['myproxy-control.service']*2
+            probe.assert_called_once_with('v1.2.9')
+            assert all((U.BASE/n).read_text()==v for n,v in U.verify(old)['files'].items())
+        with patch.object(U.sp,'run') as system,patch.object(U,'control_ready',side_effect=[False,True,True]) as ready,\
+                patch.object(U,'health',side_effect=[False,True]),patch.object(U.time,'sleep'):
+            refused(U.install,release,'v1.2.10')
+            assert [c.args[0][-1] for c in system.call_args_list]==['myproxy-control.service','myproxy-web.service']*2
+            assert [c.args[0] for c in ready.call_args_list]==['v1.2.10','v1.2.10','v1.2.9']
+            assert U.current()=='v1.2.9'
+        print('PASS сайт остаётся запущенным при сбое контроллера, очерёдность и откат обеих служб')
         with patch.object(U,'download',return_value=good) as fetch,patch.object(U.sp,'run') as system,patch.object(U,'health',return_value=True) as health:
             info=U.check()
             assert info['newer'] and U.current()=='v1.2.9' and not system.called
