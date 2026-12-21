@@ -244,7 +244,7 @@ def manage():
     active=authorized(touch=False)
     q=request_object() if active else None
     # A visible dashboard must still time out when the administrator is away.
-    poll=isinstance(q,dict) and (q.get('op')=='server_status' or
+    poll=isinstance(q,dict) and (q.get('op') in ('server_status','keenetic_progress') or
                                  (q.get('op')=='state' and q.get('background') is True))
     if not active or (not poll and not authorized()):
         res=err('Сеанс завершён. Войдите снова.',401)

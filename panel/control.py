@@ -11,7 +11,10 @@ from network import R,ROOT,BASE,B,CONF,LEG,CT,cmd,put,path
 SOCK='/run/myproxy-control/manage.sock'
 lock=threading.RLock()
 busy=threading.Lock()
+_domain_waiter=threading.Lock()
+DOMAIN_WAIT=20
 class Reject(Exception): pass
+class RouteConflict(Reject): pass
 def require(ok,why):
     if not ok: raise Reject(why)
 def code(s):
@@ -137,12 +140,211 @@ def probe_keenetic(access):
 _ks_status={}
 _ks_changed=threading.Event()
 _ks_writer=threading.Lock()
-def ks_status(record,ref):
+# DNS progress is operational state, deliberately separate from routes.json.
+# A batch checkpoint never bumps rev, changes an export or rewrites the router.
+_ks_requests={}
+_ks_results={}
+_ks_retry={}
+def ks_dns_path(ref):
+    require(T.valid_ref(ref),I.KS_BAD)
+    return N.ROOT/('keenetic-dns-'+ref+'.json')
+
+def ks_dns_read(record,ref):
+    sync=record.get('sync',{})
+    if not sync.get('parts') or sync['hold'] or sync['pending']:return None
+    try:
+        data=json.loads(ks_dns_path(ref).read_text())
+        if (data.get('scope')==sync['scope'] and type(data['known']) is list and
+                type(data['batch']) is dict and all(v in ('new','retry','ok','missing') for v in data['batch'].values())):
+            return data
+    except (OSError,ValueError,KeyError,TypeError,AttributeError):pass
+    return None
+
+def ks_dns_write(ref,data):
+    path=ks_dns_path(ref)
+    if data is None:path.unlink(missing_ok=True)
+    else:N.put(path,json.dumps(data,separators=(',',':'))+'\n')
+
+def ks_dns_domains(sources):
+    return {I.ks_hash(name):name for group in sources for name in group['domains'] if not N.is_ipv4_item(name)}
+
+def ks_dns_force(st,ref):
+    """Queue an explicit read-only pass without changing sync settings or rev."""
+    record=st['keenetic'][ref]
+    sync=record.get('sync',{})
+    require(sync.get('parts') and not sync['hold'] and not sync['pending'] and
+            any(I.ks_kind(k)=='d' for k in sync['parts']),'Сначала синхронизируйте доменные списки с Keenetic.')
+    require(ref not in st.get('paused',[]) and N.domain_enabled(st),'Включите клиента и маршрутизацию.')
+    previous=ks_dns_read(record,ref)
+    require(ref not in _ks_requests and (not ks_dns_ready(previous) or ref in _ks_retry),
+            'Синхронизация или обновление DNS уже выполняется.')
+    names=ks_dns_domains(ks_sources(st,ref))
+    known=set(previous['known']) if previous else set(names)
+    batch={k:'new' for k in names if k in known}
+    require(batch,'Нет общих доменов. Сначала синхронизируйте списки с Keenetic.')
+    data=dict(scope=sync['scope'],known=sorted(known),batch=batch)
+    if not previous or previous.get('inventory'):data['inventory']=True
+    ks_dns_write(ref,data)
+    _ks_retry.pop(ref,None)
+    _ks_changed.set()
+    return dict(ok=True,status=ks_status(st,ref))
+
+def ks_dns_accept(record,ref,job,manual):
+    """Called under lock only after a verified apply (including no-op sync)."""
+    sync=record.get('sync',{})
+    if not sync.get('parts'):
+        ks_dns_write(ref,None)
+        return
+    if not job['rulesEnabled']:return
+    current=ks_dns_domains(job['sources'])
+    previous=ks_dns_read(record,ref)
+    # A restore is allowed to use different hardware. Start afresh only
+    # after the administrator has checked and confirmed the binding.
+    if (job.get('sync') or {}).get('hold'):previous=None
+    previous=previous or {}
+    known=set(previous.get('known',()))
+    batch={k:'new' for k in current if k not in known}
+    added=bool(batch)
+    # Keep progress stable when a user adds a name halfway through a run.
+    # Once complete, the next counter describes just the newly added names.
+    old=previous.get('batch',{})
+    if not added or any(k in current and v in ('new','retry') for k,v in old.items()):
+        batch.update((k,v) for k,v in old.items() if k in current)
+    if not current:
+        ks_dns_write(ref,None)
+        return
+    data=dict(previous,scope=sync['scope'],known=sorted(current),batch=batch)
+    data.pop('inventory',None)
+    if manual or added:
+        data.pop('stopped',None)
+        data.pop('failures',None)
+        data.pop('after',None)
+    if data!=previous:ks_dns_write(ref,data)
+
+def ks_dns_ready(data):
+    return data and not data.get('stopped') and any(v in ('new','retry') for v in data['batch'].values())
+
+def ks_dns_status(data):
+    values=list(data['batch'].values())
+    done=values.count('ok')
+    missed=values.count('missing')
+    return dict(total=len(values),processed=done+missed,confirmed=done,missing=missed,
+                stopped=bool(data.get('stopped')),waiting=bool(data.get('failures')),
+                checking=bool(data.get('inventory')))
+
+def ks_dns_checkpoint(record,ref,job,manual):
+    try:
+        ks_dns_accept(record,ref,job,manual)
+        _ks_retry.pop(ref,None)
+    except OSError:
+        # Configuration was already acknowledged. Never report a failed
+        # router commit or attempt a second write because the disk is full.
+        _ks_retry[ref]='Не удалось сохранить очередь DNS.'
+
+def ks_dns_step(st,ref):
+    """Bound each slice so saves, new names and other routers have priority."""
+    record=st['keenetic'][ref]
+    data=ks_dns_read(record,ref)
+    if not ks_dns_ready(data):return
+    try:
+        names=ks_dns_domains(ks_sources(st,ref))
+        inventory=data.get('inventory',False)
+        keys=[k for state in ('new','retry') for k,v in data['batch'].items()
+              if v==state and k in names]
+        if not inventory:keys=keys[:I.KS_DNS_BATCH]
+        # Removed names may be absent before a manual apply. Drop them from
+        # the work queue rather than issuing a diagnostic for stale settings.
+        dropped=[k for k,v in data['batch'].items() if v in ('new','retry') and k not in names]
+        if keys:
+            peers=[a for a,(_,key) in N.read_peers().items() if key==ref]
+            require(len(peers)==1,I.KS_CHANGED)
+            job=ks_job(st,ref,peers[0],False)
+            with lock:
+                if not ks_dns_current(st,ref,data):return
+            reply=ks_worker(dict(job,warm=[names[k] for k in keys],inventory=inventory))
+            result=reply['eligible' if inventory else 'confirmed']
+            require(type(result) is list and len(result)==len(keys) and
+                    all(type(x) is bool for x in result),I.KS_BAD)
+        else:result=[]
+    except Exception:
+        result=None
+    with lock:
+        # A simultaneous edit of the sources does not invalidate DNS results
+        # for the same confirmed router. The next apply reconciles removals.
+        if not ks_dns_current(st,ref,data,finished=True):return
+        if result is None:
+            # A transport error is not a negative DNS response. Do not loop
+            # on an unavailable router or a firmware without diagnostics.
+            n=data.get('failures',0)+1
+            data.update(failures=n,after=int(time.time())+(15,60,180,300)[min(n-1,3)])
+            if n>=4:data['stopped']=True
+        elif inventory:
+            data.pop('inventory')
+            data['batch']={k:'new' for k,eligible in zip(keys,result) if eligible}
+            data['known']=sorted(data['batch'])
+            data.pop('failures',None)
+            data.pop('after',None)
+            if not data['batch']:_ks_retry[ref]='Сначала синхронизируйте списки с Keenetic.'
+        else:
+            for k in dropped:data['batch'].pop(k)
+            for k,ok in zip(keys,result):
+                data['batch'][k]='ok' if ok else 'missing' if data['batch'][k]=='retry' else 'retry'
+            data.pop('failures',None)
+            data.pop('after',None)
+            if 'new' not in data['batch'].values() and 'retry' in data['batch'].values():
+                data['after']=time.time()+3
+        try:ks_dns_write(ref,data)
+        except OSError:_ks_retry[ref]='Не удалось сохранить прогресс DNS.'
+
+def ks_dns_current(st,ref,data,*,finished=False):
+    fresh=N.settings()
+    return (not U.running() and not T.journal().exists() and
+            ref not in fresh.get('paused',[]) and fresh.get('keenetic',{}).get(ref)==st['keenetic'][ref]
+            and (finished or ref not in _ks_requests and fresh.get('domainRouting')==st.get('domainRouting')) and
+            ks_dns_read(st['keenetic'][ref],ref)==data)
+
+def ks_start(q,st):
+    ref=q['ref']
+    record=st['keenetic'][ref]
+    require(type(q['auto']) is type(q['exclusive']) is bool and
+            isinstance(q['ticket'],str) and re.fullmatch('[0-9a-f]{64}',q['ticket']),I.KS_BAD)
+    require(ref not in _ks_requests,'Запрос уже принят. Дождитесь завершения синхронизации.')
+    _ks_results.pop(ref,None)
+    _ks_requests[ref]=(record['box'],dict(q,op='keenetic_apply',clear=False))
+    _ks_changed.set()
+    return dict(ok=True,status=ks_status(st,ref))
+
+def ks_submit(ref):
+    with lock:
+        if ref not in _ks_requests:return
+        box,q=_ks_requests[ref]
+    try:
+        result=manage_keenetic(q,queued=True)
+        if result is False:return
+        completion=dict(appliedRev=result['rev'])
+    except Exception as e:
+        completion=dict(applyError=str(e)[:200] if isinstance(e,(I.Stop,Reject)) else
+                        'Проверьте списки Keenetic. Применение не подтверждено.')
+    with lock:
+        if _ks_requests.get(ref)==(box,q):
+            del _ks_requests[ref]
+            _ks_results[ref]=(box,completion)
+
+def ks_status(st,ref):
+    record=st['keenetic'][ref]
     sync=record.get('sync',{})
     status=dict(auto=sync.get('auto',False),exclusive=sync.get('exclusive',True),hold=sync.get('hold',False),updated=sync.get('updated',0),
                 count=len(sync.get('parts',{})),pending=bool(sync.get('pending')))
     last=_ks_status.get(ref)
     if status['auto'] and not status['hold'] and last and last[0]==record['box']:status.update(last[1])
+    if _ks_requests.get(ref,(None,))[0]==record['box']:status['applying']=True
+    if _ks_results.get(ref,(None,))[0]==record['box']:status.update(_ks_results[ref][1])
+    data=ks_dns_read(record,ref)
+    if data and data['batch']:
+        status['dns']=dict(ks_dns_status(data),paused=not N.domain_enabled(st) or ref in st.get('paused',[]))
+    status['canRefreshDns']=bool(not status['hold'] and not status['pending'] and not status.get('applying') and
+        N.domain_enabled(st) and ref not in st.get('paused',[]) and any(I.ks_kind(k)=='d' for k in sync.get('parts',{})))
+    if ref in _ks_retry:status['dnsError']=_ks_retry[ref]
     return status
 
 def ks_sources(st,ref):
@@ -192,7 +394,7 @@ def ks_worker(job):
     if 'error' in data:raise Reject(data['error'][:200])
     return data
 
-def ks_execute(q,current,background=False):
+def ks_execute(q,current,background=False,queued=False):
     ref=q['ref']
     clear=q.get('clear',False)
     require(type(clear) is bool,I.KS_BAD)
@@ -219,10 +421,12 @@ def ks_execute(q,current,background=False):
     # A user can edit rules or pause automatic updates during a slow read.
     # Only reserve the writer when a change is actually needed. Revalidate
     # the revision, client and ownership state under the lock below.
-    reserve=background and preview['report']['changed'] and preview['report']['canApply']
+    reserve=queued or (background and preview['report']['changed'] and preview['report']['canApply'])
     if not reserve:return ks_commit(q,current,job,before,preview,background)
     with _ks_writer:
-        if not busy.acquire(False):return False
+        # Give a pending panel save priority over the next router. A skipped
+        # write is replanned from current settings by ks_background.
+        if _domain_waiter.locked() or not busy.acquire(False):return False
         try:return ks_commit(q,current,job,before,preview,background)
         finally:busy.release()
 
@@ -237,11 +441,12 @@ def ks_commit(q,current,job,before,preview,background):
         record=st['keenetic'][ref]
         require(record==before,I.KS_CHANGED)
         if q['op']=='keenetic_preview':
-            return dict(ok=True,plan=report,status=ks_status(record,ref),rev=st['rev'])
+            return dict(ok=True,plan=report,status=ks_status(st,ref),rev=st['rev'])
         require(background or q['ticket']==report['ticket'],I.KS_CHANGED)
         require(report['canApply'],'Маршрутизация в MyProxy выключена. Списки на роутере сохранены.')
         if background and not report['changed']:
             _ks_status[ref]=(record['box'],dict(checked=int(time.time())))
+            ks_dns_checkpoint(record,ref,job,False)
             return
         if report['changed']:
             # Durable allowlist of only the old, intermediate and intended
@@ -263,7 +468,11 @@ def ks_commit(q,current,job,before,preview,background):
         _ks_status.pop(ref,None)
         if not background:st['rev']+=1
         N.save(st)
-        return dict(ok=True,rev=st['rev'],status=ks_status(record,ref),plan=report)
+        _ks_results.pop(ref,None)
+        _ks_retry.pop(ref,None)
+        ks_dns_checkpoint(record,ref,job,not background)
+        _ks_changed.set()
+        return dict(ok=True,rev=st['rev'],status=ks_status(st,ref),plan=report)
 
 def ks_due(st,schedule,now):
     """Changed clients are due immediately. The periodic check catches drift."""
@@ -305,7 +514,7 @@ def ks_background(st,ref):
         retry=60
     return time.monotonic()+retry
 
-def ks_tick(schedule,pool=None,running=None):
+def ks_tick(schedule,pool=None,running=None,*,jobs=False,deadlines=None):
     if busy.locked():return
     with lock:
         if U.running() or T.journal().exists():return
@@ -317,8 +526,24 @@ def ks_tick(schedule,pool=None,running=None):
     for url,(ref,signature,future) in list((running or {}).items()):
         if not future.done():continue
         del running[url]
+        if signature is None:
+            if future.exception() is not None:_ks_retry[ref]='Не удалось завершить задание Keenetic.'
+            continue
         if ref in schedule and schedule[ref][0]==signature:
             schedule[ref]=(signature,future.result() if not future.exception() else now+60)
+    if jobs:
+        # Confirmed requests have priority over automatic writes and DNS.
+        with lock:
+            for ref,(box,q) in list(_ks_requests.items()):
+                record=st.get('keenetic',{}).get(ref)
+                if not record or record['box']!=box:
+                    _ks_requests.pop(ref,None)
+                    continue
+                url=record['url']
+                if url in running:continue
+                future=pool.submit(ks_submit,ref)
+                running[url]=(ref,None,future)
+                future.add_done_callback(lambda done:_ks_changed.set())
     for ref,(signature,due) in sorted(schedule.items(),key=lambda item:item[1][1]):
         if due>now:continue
         if pool is None:
@@ -330,6 +555,18 @@ def ks_tick(schedule,pool=None,running=None):
         running[url]=(ref,signature,future)
         schedule[ref]=(signature,float('inf'))
         future.add_done_callback(lambda done:_ks_changed.set())
+    if jobs and N.domain_enabled(st):
+        for ref,record in st.get('keenetic',{}).items():
+            url=record['url']
+            if url in running or ref in _ks_retry or ref in st.get('paused',[]):continue
+            data=ks_dns_read(record,ref)
+            if not ks_dns_ready(data):continue
+            if data.get('after',0)>time.time():
+                if deadlines is not None:deadlines.append(data['after'])
+                continue
+            future=pool.submit(ks_dns_step,st,ref)
+            running[url]=(ref,None,future)
+            future.add_done_callback(lambda done:_ks_changed.set())
     return True
 
 def watch_keenetic():
@@ -337,24 +574,30 @@ def watch_keenetic():
     schedule={}
     running={}
     last=None
+    retry=float('inf')
     with ThreadPoolExecutor(max_workers=4,thread_name_prefix='keenetic') as pool:
         while True:
-            _ks_changed.clear()
+            if _ks_changed.is_set():
+                _ks_changed.clear()
+                last=None  # Manual DNS requests don't touch routes.json.
             try:
-                # The event wakes this loop immediately on a successful save.
-                # The file stamp also covers restarts, restores and other edits.
+                # Do not parse every list and DNS checkpoint on idle ticks.
                 stat=N.CONF.stat()
                 stamp=(stat.st_ino,stat.st_mtime_ns)
                 due=any(due<=time.monotonic() for _,due in schedule.values())
-                if last!=stamp or due or any(f.done() for _,_,f in running.values()):
-                    if ks_tick(schedule,pool,running):last=stamp
+                if (last!=stamp or due or _ks_requests or time.time()>=retry or
+                        any(f.done() for _,_,f in running.values())):
+                    deadlines=[]
+                    if ks_tick(schedule,pool,running,jobs=True,deadlines=deadlines):
+                        last=stamp
+                        retry=min(deadlines,default=float('inf'))
             except Exception:
                 _ks_changed.wait(15)
                 continue
             _ks_changed.wait(2)
 
 
-def manage_keenetic(q):
+def manage_keenetic(q,queued=False):
     require(I.keenetic_fields(q) and T.valid_ref(q['ref']) and isinstance(q['address'],str),
             'Проверьте данные клиента Keenetic.')
     op,ref=q['op'],q['ref']
@@ -364,7 +607,7 @@ def manage_keenetic(q):
                 N.read_peers().get(q['address'])==(q['previous'],ref),
                 'Клиент или настройки изменились. Откройте карточку заново.')
         return st
-    if op in ('keenetic_preview','keenetic_apply','keenetic_compare'):return ks_execute(q,current)
+    if op in ('keenetic_preview','keenetic_apply','keenetic_compare'):return ks_execute(q,current,queued=queued)
     with lock:
         st=current()
         if op=='keenetic_store':
@@ -374,6 +617,8 @@ def manage_keenetic(q):
                     'Для смены адреса сначала отключите привязку старого роутера.')
         else:
             require(ref in st.get('keenetic',{}),'Для этого клиента токен Keenetic не сохранён.')
+            if op=='keenetic_start':return ks_start(q,st)
+            if op=='keenetic_dns':return ks_dns_force(st,ref)
             if op=='keenetic_pause':
                 record=st['keenetic'][ref]
                 require(record.get('sync'),'Синхронизация ещё не настроена.')
@@ -382,7 +627,11 @@ def manage_keenetic(q):
                 _ks_status.pop(ref,None)
                 st['rev']+=1
                 N.save(st)
-                return dict(ok=True,rev=st['rev'],status=ks_status(record,ref))
+                data=ks_dns_read(record,ref)
+                if ks_dns_ready(data):
+                    data['stopped']=True
+                    ks_dns_write(ref,data)
+                return dict(ok=True,rev=st['rev'],status=ks_status(st,ref))
             if op=='keenetic_forget':
                 require(q['confirm']==q['previous'],'Подтвердите удаление доступа Keenetic.')
                 _ks_status.pop(ref,None)
@@ -390,6 +639,9 @@ def manage_keenetic(q):
                 if not st['keenetic']:st.pop('keenetic')
                 st['rev']+=1
                 N.save(st)
+                _ks_results.pop(ref,None)
+                _ks_retry.pop(ref,None)
+                ks_dns_write(ref,None)
                 return dict(ok=True,rev=st['rev'])
             access=T.open_keenetic(st,ref)
     # A failed or timed out check must never replace a working credential.
@@ -404,7 +656,7 @@ def manage_keenetic(q):
             st['rev']+=1
             N.save(st)
         return dict(ok=True,url=access['url'],rev=st['rev'],checkedAt=int(time.time()),
-                    status=ks_status(st['keenetic'][ref],ref),**counts)
+                    status=ks_status(st,ref),**counts)
 
 def ingress6():
     try:
@@ -827,7 +1079,7 @@ def public(st):
         for client in clients:
             if client['ref'] in routers:
                 client['keenetic']=routers[client['ref']]['url']
-                client['keeneticSync']=ks_status(routers[client['ref']],client['ref'])
+                client['keeneticSync']=ks_status(st,client['ref'])
         if dns_watching:
             for c in clients:
                 primary=None if c.get('paused') else N.dns_primary(st,c['name'],N.gateway(st,c.get('serverId')),c['ref'])
@@ -1363,7 +1615,9 @@ def route_probe(q):
 def domains(q):
     with lock:
         st=N.settings()
-        require(q.get('rev')==st['rev'],'Настройки изменились. Обновите страницу.')
+        if q.get('rev')!=st['rev']:
+            if q['op']=='domains':raise RouteConflict('Настройки изменились. Правки остались в форме.')
+            raise Reject('Настройки изменились. Обновите страницу.')
         d=N.domain_settings(q.get('config'))
         N.check_targets(dict(st,domainRouting=d))
         links=T.open_xray(st)
@@ -1445,10 +1699,29 @@ def restore_routes(q):
 
 _client_roster=None
 
+def reserve_operation(op):
+    if op=='domains':
+        # Only one save may wait. Never wait under lock or with a snapshot
+        # of settings. Check the revision after the previous writer finishes.
+        require(_domain_waiter.acquire(False),'Уже ожидается сохранение маршрутов. Правки остались в форме.')
+        try:
+            if busy.acquire(timeout=DOMAIN_WAIT):return
+            task='Идёт синхронизация с Keenetic.' if _ks_writer.locked() else 'Сервер ещё занят.'
+            raise Reject(task+' Правки остались в форме. Повторите сохранение чуть позже.')
+        finally:_domain_waiter.release()
+    if not busy.acquire(False):raise Reject('Уже выполняется другая операция. Повторите чуть позже.')
+
 def run(q):
     op=q['op']
     if op=='update_status':return dict(version=U.current(),update=U.status())
     require(not T.journal().exists(),'Служба завершает изменение настроек. Обновите данные чуть позже.')
+    if op=='keenetic_progress':
+        require(I.keenetic_fields(q) and T.valid_ref(q['ref']),I.KS_BAD)
+        with lock:
+            st=N.settings()
+            record=st.get('keenetic',{}).get(q['ref'])
+            require(record,'Клиент больше не подключён к Keenetic.')
+            return dict(ok=True,status=ks_status(st,q['ref']))
     if op=='xray_sub':
         require(set(q)=={'op','token'},'Нет доступа.')
         return xray_sub(q.get('token'))
@@ -1466,9 +1739,10 @@ def run(q):
                 result['clientsAt'],result['clientStats']=N.client_stats(roster[2],result['observedAt'])
         return result
     if op in I.KEENETIC_OPS or op in ('outbound_preview','outbound_add','outbound_refresh','xray_save','xray_remove','xray_link','xray_original','xray_pause','xray_resume','xray_test','xray_rotate','add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','update_check','update_install','addresses','domains','domain_preview','route_probe','settings_restore','restore'):
-        if not busy.acquire(False): raise Reject('Уже выполняется другая операция. Повторите чуть позже.')
+        reserve_operation(op)
         notify_routers=False
         try:
+            require(not T.journal().exists(),'Служба завершает изменение настроек. Обновите данные чуть позже.')
             require(not U.running(),'Идёт обновление панели. Дождитесь завершения.')
             if op in I.KEENETIC_OPS:return manage_keenetic(q)
             if op.startswith('outbound_'):
@@ -1741,6 +2015,7 @@ class Handler(socketserver.StreamRequestHandler):
             except (ConnectionError,socket.timeout):return
             self.connection.settimeout(450)
             res=run(request)
+        except RouteConflict as e:res={'error':str(e),'conflict':'routing'}
         except (Reject,P.PairError,U.UpdateError,I.Stop,N.DomainError) as e:res={'error':str(e)}
         except Exception as e:
             print('Request failed:',type(e).__name__,getattr(e.__traceback__,'tb_lineno',0),flush=True)

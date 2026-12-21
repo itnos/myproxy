@@ -141,7 +141,7 @@ class Sync(unittest.TestCase):
         for other in ('manual','MyProxy-Test','MyProxy 01','child.user.example'):
             self.assertNotIn(other,json.dumps(plan))
         self.assertEqual(plan['access'],['8.8.8.8','router.example.org'])
-        self.assertEqual([x['name'] for x in plan['parts']],['MyProxy 02','MyProxy 03'])
+        self.assertEqual([(x['name'],x['kind']) for x in plan['parts']],[('MyProxy 02','d'),('MyProxyIP 03','i')])
         self.assertEqual(st,N.settings())
         self.assertFalse(self.router.writes)
         self.assertNotIn(self.token,json.dumps(plan))
@@ -169,6 +169,48 @@ class Sync(unittest.TestCase):
         self.apply(clear=True)
         self.assertNotIn('sync',N.settings()['keenetic'][self.ref])
         self.assertEqual(self.router.original,self.router.rc)
+        self.check_foreign()
+    def test_ip_names_skip_foreign_groups_and_detect_renames(self):
+        self.router.rc[0]['manual-ip']=group('MyProxyIP 03','8.8.8.8')
+        self.router.rc[1].append(route('manual-ip',2))
+        self.router.original=clone(self.router.rc)
+        self.router.sc=clone(self.router.rc)
+        self.apply()
+        self.check_foreign()
+        key=next(k for k in self.router.managed() if k.endswith('-v04'))
+        self.assertEqual(self.router.sc[0][key]['description'],'MyProxyIP 04')
+        self.assertIn('8.8.8.8',self.router.managed()[key])
+        self.router.writes.clear()
+        for snap in (self.router.rc,self.router.sc):
+            snap[0][key]['description']='MyProxy 04'
+        lab.rejected(self.preview)
+        self.assertFalse(self.router.writes)
+    def test_existing_ip_name_and_route_survive_upgrade(self):
+        self.apply(auto=True)
+        st=N.settings()
+        parts=st['keenetic'][self.ref]['sync']['parts']
+        new=next(k for k in parts if k.endswith('-v03'))
+        old=new[:-3]+'i03'
+        parts[old]=parts.pop(new)
+        for groups,routes,_ in (self.router.rc,self.router.sc):
+            groups[old]=groups.pop(new)
+            groups[old]['description']='MyProxy 03'
+            next(r for r in routes if r['group']==new)['group']=old
+        N.save(st)
+        self.router.writes.clear()
+        plan=self.preview()
+        self.assertFalse(plan['changed'])
+        self.assertEqual(plan['parts'][1]['name'],'MyProxy 03')
+        self.apply(auto=True,plan=plan)
+        self.assertFalse(self.router.writes)
+        previous=clone(self.router.rc[1])
+        d=N.settings()['domainRouting']
+        d['lists'][0]['domains'].append('8.8.4.4')
+        self.change(d)
+        self.apply(auto=True)
+        self.assertIn('8.8.4.4',self.router.managed()[old])
+        self.assertEqual(self.router.rc[0][old]['description'],'MyProxy 03')
+        self.assertEqual(self.router.rc[1],previous)
         self.check_foreign()
     def test_split_stable_replacement_and_shrink(self):
         d=N.settings()['domainRouting']
@@ -283,6 +325,64 @@ class Sync(unittest.TestCase):
             saved=lab.request('domains',config=d,allowDirect=True)
             self.assertEqual(signals,[(False,saved['rev'])])
         self.assertEqual(N.settings()['domainRouting'],d)
+    def test_save_waits_for_keenetic_then_preserves_its_commit(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        self.apply(auto=True)
+        first=N.settings()['domainRouting']
+        first['lists'][0]['domains'].append('first.example')
+        self.change(first)
+        rev=N.settings()['rev']
+        second=clone(first)
+        second['lists'][0]['domains'].append('second.example')
+        writing,waiting,finish=Event(),Event(),Event()
+        def worker(job):
+            if job.get('ticket'):
+                writing.set()
+                assert finish.wait(5)
+            return self.router.worker(job)
+        real=C.busy
+        class Observe:
+            def acquire(self,*args,**kw):
+                if 'timeout' in kw:waiting.set()
+                return real.acquire(*args,**kw)
+            release=real.release
+            locked=real.locked
+        with patch.object(C,'busy',Observe()),patch.object(C,'ks_worker',side_effect=worker), \
+             patch.object(N,'domain_config'),patch.object(N,'domain_binary'), \
+             patch.object(C,'apply_edit',return_value=None) as edit,ThreadPoolExecutor(max_workers=2) as pool:
+            sync=pool.submit(C.ks_tick,{})
+            try:
+                self.assertTrue(writing.wait(3))
+                self.assertTrue(self.sync()['pending'])
+                save=pool.submit(C.run,dict(op='domains',rev=rev,config=second,allowDirect=True))
+                self.assertTrue(waiting.wait(3))
+                self.assertFalse(save.done())
+                self.assertTrue(C._domain_waiter.locked())
+                lab.rejected(lab.request,'domains',config=second,allowDirect=True)
+                edit.assert_not_called()
+            finally:finish.set()
+            sync.result(timeout=5)
+            self.assertEqual(save.result(timeout=5)['rev'],rev+1)
+            edit.assert_called_once()
+        self.assertEqual(N.settings()['domainRouting'],second)
+        self.assertFalse(self.sync()['pending'])
+        self.assertFalse(C.busy.locked() or C._domain_waiter.locked())
+        C.ks_tick({})
+        self.assertFalse(self.preview()['changed'])
+        self.check_foreign()
+    def test_save_timeout_and_stale_revision_do_not_write(self):
+        st=N.settings()
+        save=dict(op='domains',rev=st['rev'],config=st['domainRouting'],allowDirect=True)
+        with patch.object(C,'apply_edit') as edit:
+            with C.busy,C._ks_writer,patch.object(C,'DOMAIN_WAIT',0):
+                with self.assertRaisesRegex(C.Reject,'Keenetic'):C.run(save)
+                self.assertFalse(C._domain_waiter.locked())
+                self.assertTrue(C.busy.locked())
+            with self.assertRaises(C.RouteConflict):C.run(dict(save,rev=st['rev']-1))
+            self.assertEqual(N.settings(),st)
+            edit.assert_not_called()
+            self.assertFalse(C.busy.locked() or C._domain_waiter.locked())
     def test_one_edit_refreshes_all_affected_routers(self):
         from concurrent.futures import ThreadPoolExecutor
         second=self.second
@@ -484,6 +584,7 @@ class Sync(unittest.TestCase):
             params['archive']=lab.request('export',**params)['archive']
             data=T.read_archive(params)
             record=data['keenetic'][self.ref]
+            self.assertCountEqual(T.overview(data)['Доступ Keenetic'][0]['Списки MyProxy'],['MyProxy 02','MyProxyIP 03'])
             self.assertEqual(record['sync'],self.sync())
             self.assertEqual(record['token'],self.token)
             self.assertEqual(self.token in params['archive'],'format' in params)
@@ -582,5 +683,371 @@ class Sync(unittest.TestCase):
         d['confirmed']='client'
         d['rules'][0]['target']='paused'
         self.assertEqual([s['name'] for s in C.ks_sources({'domainRouting':d},self.ref)],['Custom'])
+
+class Dns(unittest.TestCase):
+    setUp=Sync.setUp
+    change=Sync.change
+    sync=Sync.sync
+    preview=Sync.preview
+    apply=Sync.apply
+    check_foreign=Sync.check_foreign
+    save=Sync.save
+    def tearDown(self):
+        for lookup in (C._ks_results,C._ks_requests,C._ks_retry):lookup.pop(self.ref,None)
+    def status(self):
+        return lab.request('keenetic_progress',**self.first)['status']
+    def step(self):
+        C.ks_dns_step(N.settings(),self.ref)
+    def fake(self,missing=()):
+        router=self.router
+        started=[]
+        def call(cmds,*,ping=False):
+            if ping:
+                if cmds is None:return dict(message=['100% packet loss'],continued=False)
+                self.assertEqual(cmds,dict(host=cmds['host'],count=1,packetsize=84))
+                started.append(cmds['host'])
+                return dict(message=['diagnostic started'],continued=True)
+            if 'object-group' in cmds[0].get('show',{}):
+                result=[]
+                for cmd in cmds:
+                    k=cmd['show']['object-group']['fqdn']['group']
+                    entries=[{'fqdn':s.upper()+'.','ipv4':[] if s in missing else [{'address':'192.0.2.21'}]}
+                             for s in router.managed()[k] if s in started]
+                    data={'policy':[{'group':[{'group-name':k,'enabled':True,'entry':entries}]}]}
+                    result.append({'show':{'object-group':{'fqdn':data}}})
+                return result
+            return router.call(cmds)
+        def worker(job):
+            if 'warm' in job:return I.ks_warm(call,job)
+            return router.worker(job)
+        stub=patch.object(C,'ks_worker',side_effect=worker)
+        stub.start()
+        self.addCleanup(stub.stop)
+        return started
+    def test_first_287_then_only_new_and_reintroduced(self):
+        started=self.fake()
+        d=N.settings()['domainRouting']
+        names=[f'test{i}.example' for i in range(287)]
+        d['rules']=d['rules'][:1]
+        d['lists'][0]['domains']=names
+        self.change(d)
+        self.apply(auto=True)
+        self.router.writes.clear()
+        initial=N.CONF.read_bytes()
+        self.assertEqual(self.status()['dns']['total'],287)
+        self.assertEqual(len(self.router.managed()),1)
+        self.assertFalse(started)
+        self.step()
+        self.assertEqual(self.status()['dns']['processed'],I.KS_DNS_BATCH)
+        path=C.ks_dns_path(self.ref)
+        self.assertEqual(path.stat().st_mode&0o777,0o600)
+        self.assertNotIn(self.token,path.read_text())
+        self.assertNotIn('.example',path.read_text())
+        # A fresh controller reads the checkpoint from disk on the next slice.
+        for _ in range(100):self.step()
+        self.assertEqual(self.status()['dns']['confirmed'],287)
+        self.assertCountEqual(started,names)
+        self.assertEqual(N.CONF.read_bytes(),initial)
+        self.assertFalse(self.router.writes)
+        C.ks_tick({})
+        self.step()
+        self.assertEqual(len(started),287)
+        self.change(dict(d,lists=[dict(d['lists'][0],domains=names[1:]+['later.example','8.8.8.8'])]))
+        C.ks_tick({})
+        self.assertEqual(self.status()['dns']['total'],1)
+        self.step()
+        self.assertEqual(started[287:],['later.example'])
+        self.change(d)
+        C.ks_tick({})
+        self.step()
+        self.assertEqual(started[288:],[names[0]])
+        self.check_foreign()
+    def test_queued_apply_does_not_wait_or_lock_routing(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        plan=self.preview()
+        args=dict(**self.first,auto=False,exclusive=True,ticket=plan['ticket'])
+        q=lab.request('keenetic_start',**args)
+        self.assertTrue(q['status']['applying'])
+        self.assertFalse(self.router.writes)
+        lab.rejected(lab.request,'keenetic_start',**args)
+        lab.rejected(lab.request,'keenetic_start',**args,warm=['untrusted.example'])
+        ok=threading.Event()
+        entered=threading.Event()
+        def slow(job):
+            if 'warm' in job:
+                entered.set()
+                ok.wait(5)
+                return dict(confirmed=[True]*len(job['warm']))
+            return self.router.worker(job)
+        running={}
+        with ThreadPoolExecutor(max_workers=2) as pool,patch.object(C,'ks_worker',side_effect=slow):
+            C.ks_tick({},pool,running,jobs=True)
+            list(running.values())[0][2].result(timeout=5)
+            self.assertFalse(self.status().get('applying'))
+            self.assertEqual(self.status()['appliedRev'],N.settings()['rev'])
+            C.ks_tick({},pool,running,jobs=True)
+            try:
+                self.assertTrue(entered.wait(3))
+                self.assertFalse(C.busy.locked())
+                with C.busy:self.assertEqual(self.status()['dns']['processed'],0)
+                self.apply(clear=True)
+            finally:ok.set()
+        self.assertFalse(C.ks_dns_path(self.ref).exists())
+        self.assertNotIn('dns',self.status())
+        self.assertEqual(self.router.rc,self.router.original)
+    def test_add_while_dns_in_flight_keeps_progress_and_prioritizes_change(self):
+        self.apply(auto=True)
+        started=[]
+        def worker(job):
+            if 'warm' not in job:return self.router.worker(job)
+            if not started:
+                d=N.settings()['domainRouting']
+                d['lists'][0]['domains'].append('priority.example')
+                self.change(d)
+            started.extend(job['warm'])
+            return dict(confirmed=[True]*len(job['warm']))
+        with patch.object(C,'ks_worker',side_effect=worker):
+            self.step()
+            C.ks_tick({})
+            status=self.status()['dns']
+            self.assertEqual((status['processed'],status['total']),(I.KS_DNS_BATCH,7))
+            for _ in range(4):self.step()
+        self.assertEqual(started[I.KS_DNS_BATCH],'priority.example')
+        self.assertEqual(len(started),len(set(started)))
+        self.assertEqual(self.status()['dns']['confirmed'],7)
+    def test_two_routers_independent_progress_and_retry_deadline(self):
+        from concurrent.futures import ThreadPoolExecutor
+        second=self.second
+        addr=second['address']
+        other=second['ref']
+        router=Router(addr,N._named_peers()[addr][1],self.files[0][T.FILES[3]].strip())
+        lab.request('keenetic_store',**second,url='https://second.example.org',credential=self.token)
+        received=[]
+        def worker(job):
+            if 'warm' not in job:
+                return (self.router if job['ref']==self.ref else router).worker(job)
+            if job['ref']==self.ref:raise I.Stop('offline')
+            received.extend(job['warm'])
+            return dict(confirmed=[True]*len(job['warm']))
+        schedule,running,deadlines={},{},[]
+        with patch.object(C,'ks_worker',side_effect=worker),ThreadPoolExecutor(max_workers=2) as pool:
+            self.apply()
+            plan=lab.request('keenetic_preview',**second,clear=False)['plan']
+            lab.request('keenetic_apply',**second,auto=False,exclusive=True,clear=False,ticket=plan['ticket'])
+            with patch.object(C.time,'time',return_value=1000):
+                for i in range(5):
+                    C.ks_tick(schedule,pool,running,jobs=True,deadlines=deadlines)
+                    if i==0:self.assertEqual({r for r,_,_ in running.values()},{self.ref,other})
+                    else:self.assertNotIn(base.URL,running)
+                    for _,_,f in running.values():f.result(timeout=5)
+                self.assertEqual(set(deadlines),{1015})
+                self.assertTrue(self.status()['dns']['waiting'])
+                self.assertEqual(self.status()['dns']['processed'],0)
+                status=lab.request('keenetic_progress',**second)['status']['dns']
+                self.assertEqual(status['confirmed'],status['total'])
+                self.assertIn('other.example',received)
+                self.assertEqual(len(received),len(set(received)))
+            with patch.object(C.time,'time',return_value=1015):
+                C.ks_tick(schedule,pool,running,jobs=True)
+                self.assertEqual(set(running),{base.URL})
+    def test_cannot_run_arbitrary_diagnostics(self):
+        self.apply()
+        job=C.ks_job(N.settings(),self.ref,self.addr,False)
+        def call(commands,*,ping=False):
+            self.assertFalse(ping)
+            return self.router.call(commands)
+        for names in (['unmanaged.example'],['1.1.1.1'],['9.9.9.0/24'],['user.example']*2,
+                      ['shared.example','manual.example','user.example','router.example.org']):
+            with self.assertRaises(I.Stop):I.ks_warm(call,dict(job,warm=names))
+    def test_stale_confirmation_never_writes(self):
+        plan=self.preview()
+        lab.request('keenetic_start',**self.first,auto=True,exclusive=True,ticket=plan['ticket'])
+        self.change(N.settings()['domainRouting'])
+        C.ks_submit(self.ref)
+        self.assertIn('applyError',self.status())
+        self.assertFalse(self.router.writes)
+        self.assertNotIn('dns',self.status())
+    def test_negative_answer_retries_once_and_preserves_routes(self):
+        started=self.fake({'shared.example'})
+        self.apply()
+        self.router.writes.clear()
+        for _ in range(5):self.step()
+        status=self.status()['dns']
+        self.assertEqual((status['total'],status['processed'],status['confirmed'],status['missing']),(6,6,5,1))
+        self.assertEqual(started.count('shared.example'),2)
+        self.assertEqual(len(started),7)
+        self.assertFalse(self.router.writes)
+        self.apply()
+        self.step()
+        self.assertEqual(len(started),7)
+        self.assertNotIn('shared.example',json.dumps(self.status()))
+    def test_network_retries_are_bounded_restart_and_pause(self):
+        self.apply(auto=True)
+        self.router.writes.clear()
+        with patch.object(C,'ks_worker',side_effect=I.Stop(self.token)) as worker:
+            for _ in range(6):self.step()
+            self.assertEqual(worker.call_count,4)
+            self.assertTrue(self.status()['dns']['stopped'])
+            self.assertNotIn(self.token,json.dumps(self.status()))
+        self.apply(auto=True)
+        self.assertFalse(self.status()['dns']['stopped'])
+        lab.request('keenetic_pause',**self.first)
+        self.assertTrue(self.status()['dns']['stopped'])
+        self.assertFalse(self.router.writes)
+    def test_paused_routing_resumes_outstanding_manual_dns_only(self):
+        from concurrent.futures import ThreadPoolExecutor
+        started=self.fake()
+        self.apply(auto=False)
+        self.step()
+        self.router.writes.clear()
+        d=N.settings()['domainRouting']
+        running={}
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for pause_client,pause_routes in [(True,False),(False,True),(False,False)]:
+                st=N.settings()
+                st['paused']=[self.ref] if pause_client else []
+                st['domainRouting']=dict(d,enabled=not pause_routes)
+                N.save(st)
+                paused=pause_routes or pause_client
+                self.assertEqual(self.status()['dns']['paused'],paused)
+                C.ks_tick({},pool,running,jobs=True)
+                self.assertEqual(bool(running),not paused)
+                if paused:self.assertEqual(len(started),I.KS_DNS_BATCH)
+        self.assertEqual(len(started),6)
+        self.assertEqual(self.status()['dns']['confirmed'],6)
+        self.assertFalse(self.router.writes)
+    def test_restore_and_manual_drift_stop_diagnostics(self):
+        started=self.fake()
+        self.apply(auto=True)
+        self.router.writes.clear()
+        st=N.settings()
+        st['keenetic'][self.ref]['sync']['hold']=True
+        N.save(st)
+        self.step()
+        self.assertNotIn('dns',self.status())
+        self.assertFalse(started)
+        self.apply(auto=True)
+        key=next(iter(self.router.managed()))
+        self.router.rc[0][key]['description']='changed by owner'
+        self.step()
+        self.assertFalse(started)
+        self.assertTrue(self.status()['dns']['waiting'])
+        self.assertFalse(self.router.writes)
+    def test_removed_pending_and_priority(self):
+        started=self.fake()
+        self.apply(auto=True)
+        st=N.settings()
+        d=st['domainRouting']
+        d['lists'][0]['domains'].remove('user.example')
+        d['lists'][0]['domains'].append('priority.example')
+        self.change(d)
+        C.ks_tick({})
+        self.step()
+        self.assertEqual(started[0],'priority.example')
+        for _ in range(3):self.step()
+        self.assertNotIn('user.example',started)
+        self.assertFalse(any(I.ks_is_ip(x) for x in started))
+        self.assertEqual(len(started),6)
+        self.assertEqual(len(set(started)),6)
+    def test_existing_install_and_missing_ip_only(self):
+        started=self.fake()
+        self.apply(auto=True)
+        C.ks_dns_path(self.ref).unlink()
+        self.router.writes.clear()
+        C.ks_tick({})
+        self.assertEqual(self.status()['dns']['total'],6)
+        self.assertFalse(self.router.writes)
+        d=N.settings()['domainRouting']
+        self.change(dict(d,rules=d['rules'][:1],lists=[dict(d['lists'][0],domains=['8.8.8.8','9.9.9.0/24'])]))
+        C.ks_tick({})
+        self.step()
+        self.assertFalse(started)
+        self.assertNotIn('dns',self.status())
+        self.assertFalse(self.status()['canRefreshDns'])
+        lab.rejected(lab.request,'keenetic_dns',**self.first)
+    def test_force_300_previously_synced_manual_domains_twice(self):
+        started=self.fake()
+        lab.rejected(lab.request,'keenetic_dns',**self.first)
+        d=N.settings()['domainRouting']
+        names=[f'old{n}.example' for n in range(300)]
+        d['rules']=d['rules'][:1]
+        d['lists'][0]['domains']=names[:]
+        self.change(d)
+        self.apply(auto=False)
+        C.ks_dns_path(self.ref).unlink()  # No checkpoint on an older release.
+        self.router.writes.clear()
+        self.assertTrue(self.status()['canRefreshDns'])
+        self.assertNotIn('dns',self.status())
+        d['lists'][0]['domains'].append('not-synced.example')
+        self.change(d)
+        initial=N.CONF.read_bytes()
+        for attempt in (1,2):
+            lab.rejected(lab.request,'keenetic_dns',**self.first,warm=['arbitrary.example'])
+            state=lab.request('keenetic_dns',**self.first)['status']
+            self.assertFalse(state['auto'])
+            self.assertEqual(state['dns']['processed'],0)
+            self.assertEqual(state['dns']['checking'],attempt==1)
+            lab.rejected(lab.request,'keenetic_dns',**self.first)
+            self.step()
+            self.assertEqual(self.status()['dns']['total'],300)
+            self.assertFalse(self.status()['dns']['checking'])
+            for _ in range(101):self.step()
+            self.assertCountEqual(started,names*attempt)
+            self.assertEqual(self.status()['dns']['confirmed'],300)
+            self.assertEqual(N.CONF.read_bytes(),initial)
+            self.assertFalse(self.router.writes)
+            self.assertEqual(len(self.router.managed()),1)
+        self.apply(auto=False)
+        self.step()
+        self.assertEqual(started[600:],['not-synced.example'])
+        self.check_foreign()
+    def test_force_rechecks_membership_after_failed_legacy_read(self):
+        self.apply()
+        C.ks_dns_path(self.ref).unlink()
+        self.router.writes.clear()
+        lab.request('keenetic_dns',**self.first)
+        with patch.object(C,'ks_worker',side_effect=I.Stop('offline')):
+            for _ in range(4):self.step()
+        self.assertTrue(self.status()['dns']['stopped'])
+        started=self.fake()
+        lab.request('keenetic_dns',**self.first)
+        self.step()
+        self.assertFalse(started)
+        self.assertFalse(self.status()['dns']['checking'])
+        self.step()
+        self.assertEqual(len(started),I.KS_DNS_BATCH)
+        self.assertFalse(self.router.writes)
+    def test_force_does_not_reactivate_pause_hold_or_pending_configuration(self):
+        self.apply(auto=True)
+        st=N.settings()
+        record=st['keenetic'][self.ref]
+        for field,value in [('hold',True),('pending','f'*64)]:
+            old=record['sync'][field]
+            record['sync'][field]=value
+            N.save(st)
+            self.assertFalse(self.status()['canRefreshDns'])
+            lab.rejected(lab.request,'keenetic_dns',**self.first)
+            record['sync'][field]=old
+        st['paused']=[self.ref]
+        N.save(st)
+        self.assertFalse(self.status()['canRefreshDns'])
+        lab.rejected(lab.request,'keenetic_dns',**self.first)
+    def test_force_on_existing_auto_router_does_not_repeat_at_next_check(self):
+        started=self.fake()
+        self.apply(auto=True)
+        C.ks_dns_path(self.ref).unlink()
+        self.router.writes.clear()
+        C.ks_tick({})
+        for _ in range(4):self.step()
+        initial=started[:]
+        self.assertEqual(len(initial),6)
+        self.assertTrue(lab.request('keenetic_dns',**self.first)['status']['auto'])
+        for _ in range(4):self.step()
+        C.ks_tick({})
+        self.step()
+        self.assertCountEqual(started,initial*2)
+        self.assertFalse(self.router.writes)
+        self.check_foreign()
 
 if __name__=='__main__':unittest.main()

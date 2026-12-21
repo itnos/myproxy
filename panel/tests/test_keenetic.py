@@ -249,6 +249,12 @@ class Transport(unittest.TestCase):
             data=json.dumps(REPLY).encode()
             def log_message(self,*args):pass
             def do_GET(self):
+                if self.path=='/rci/tools/ping':
+                    events.append((self.path,self.headers.get('X-NDMA-TKN')==token,'GET'))
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"message":["100% packet loss"],"continued":false}')
+                    return
                 events.append((self.path,self.headers.get('X-NDMA-TKN') is None))
                 self.send_response(self.preflight)
                 self.send_header('X-NDM-Challenge','test')
@@ -282,6 +288,16 @@ class Transport(unittest.TestCase):
                         self.assertEqual(I.keenetic_probe(URL,token),COUNTS)
                         self.assertEqual(events,[('/rci/show/system',True),('/rci/',True,'router.example.org:8443',
                             [{'show':{'rc':{'object-group':{'fqdn':{}}}}},{'show':{'rc':{'dns-proxy':{'route':{}}}}}])])
+                        events.clear()
+                        data=dict(host='site.example',count=1,packetsize=84)
+                        def diagnostic(call,*_):
+                            self.assertTrue(call(data,ping=True)['continued'])
+                            self.assertFalse(call(None,ping=True)['continued'])
+                        Router.data=b'{"message":["sending"],"continued":true}'
+                        I.keenetic_session(URL,token,diagnostic)
+                        self.assertEqual(events,[('/rci/show/system',True),
+                            ('/rci/tools/ping',True,'router.example.org:8443',data),
+                            ('/rci/tools/ping',True,'GET')])
                         for code in (302,403,200):
                             Router.preflight=code
                             events.clear()

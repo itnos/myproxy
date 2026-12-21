@@ -113,20 +113,23 @@
 	const summary=t=>fields.append(txt(t,'mp-readout'))
 	const main=(text,f)=>fields.append(bt(text,f,'mp-mainbtn'))
 	const logout=async()=>{
+		unsaved=null
 		try{await fetch('/api/logout',{method:'POST',mode:'same-origin',referrerPolicy:'strict-origin',redirect:'error',headers:{'Content-Type':'application/json','X-MP':'1'},body:'{}'})}finally{location.replace('/')}
 	}
 	class MissingReply extends Error {}
+	class RouteConflict extends Error {}
 	async function api(data,path='/api/manage',signal){
 		const r=await fetch(path,{signal,method:'POST',mode:'same-origin',referrerPolicy:'strict-origin',redirect:'error',headers:{'Content-Type':'application/json','X-MP':'1'},body:JSON.stringify({...data,rev:db?.rev})})
 			.catch(e=>{
 				if(signal?.aborted)throw e
 				throw new MissingReply('Связь с панелью прервалась.')
 			})
-		if(r.status===401){location.replace('/#login');throw Error('Войдите снова.')}
+		if(r.status===401){unsaved=null;location.replace('/#login');throw Error('Войдите снова.')}
 		if(r.status===429)throw Error('Слишком много запросов. Повторите чуть позже.')
 		const ResponseError=r.ok||r.status>=500?MissingReply:Error
 		if(!r.headers.get('Content-Type')?.includes('application/json'))throw new ResponseError('Служба недоступна. Проверьте состояние ещё раз.')
 		const result=await r.json().catch(()=>{throw new ResponseError('Ответ панели получен не полностью.')})
+		if(r.status===400&&result?.conflict==='routing')throw new RouteConflict(result.error)
 		if(!r.ok)throw new ResponseError(result?.error||'Операция не завершена.')
 		if(!signal)signedIn=Date.now()
 		return result
@@ -204,7 +207,45 @@
 			focus?.focus({preventScroll:true})
 		},'Применяю и проверяю…')
 	}
-	function screen(title,step,settings=false){
+	// Keep only navigation metadata in this history entry. Never persist form
+	// values, lists, connection details or actions to replay on reload.
+	let view=null,unsaved=null,scrollTimer
+	function bookmark(next){
+		clearTimeout(scrollTimer)
+		view=next
+		try{history.replaceState(view,'')}catch{}
+	}
+	function rememberScroll(){
+		if(view)bookmark({...view,y:window.scrollY})
+	}
+	window.addEventListener('scroll',()=>{
+		if(!view)return
+		clearTimeout(scrollTimer)
+		scrollTimer=setTimeout(rememberScroll,160)
+	},{passive:true})
+	window.addEventListener('pagehide',rememberScroll)
+	window.addEventListener('beforeunload',event=>{
+		if(!unsaved?.())return
+		event.preventDefault()
+		event.returnValue=true
+	})
+	function restoreView(saved){
+		if(!saved?.page)return
+		const client=db.clients.find(c=>c.ref===saved.ref)
+		switch(saved.page){
+			case 'settings':transfer();break
+			case 'addresses':addresses();break
+			case 'prefix':prefixSettings();break
+			case 'client':if(!client)return;clientCard(client);break
+			case 'xray':xrayList(client?.ref);break
+			case 'routing':domainEditor({resume:saved,fromDashboard:saved.fromDashboard===true});break
+			default:return
+		}
+		if(Number.isFinite(saved.y)&&view?.section===saved.section)window.scrollTo(0,saved.y)
+	}
+	function screen(title,step,settings=false,place=null){
+		unsaved=null
+		bookmark(place)
 		if(editor.open)closeEditor()
 		stopStatus()
 		say('back',settings?'← К настройкам':'← На главную')
@@ -465,6 +506,15 @@
 			const client=bt(c.name,()=>clientCard(c),'mp-peer-link')
 			client.title='Открыть карточку клиента'
 			const captionType=make('small','mp-mini',clientType(c))
+			if(c.keenetic){
+				captionType.append(' + Keenetic')
+				const sync=c.keeneticSync
+				if(sync?.auto&&!sync.hold&&!sync.pending&&!c.paused){
+					captionType.title='Автосинхронизация включена'
+					captionType.setAttribute('aria-label',captionType.textContent+' · '+captionType.title)
+					captionType.append(icon('sync-icon'))
+				}
+			}
 			name.append(client,captionType)
 			name.scope='row'
 			const entry=clientCell('mp-peer-entry','Вход',c.entry||'—')
@@ -651,6 +701,8 @@
 		window.scrollTo(0,0)
 	}
 	function dashboard(msg){
+		unsaved=null
+		if(view)bookmark(null)
 		el('back').onclick=null
 		if(!db.exitProfiles&&Object.keys(db.rules).length)throw Error('Обновите службу управления и перезагрузите страницу.')
 		db.exitProfiles??={}
@@ -671,7 +723,7 @@
 		renderClients()
 	}
 	function prefixSettings(){
-		screen('Проверить имя','Автоматический выбор',true)
+		screen('Проверить имя','Автоматический выбор',true,{page:'prefix'})
 		detail('Проверка показывает автоматический выход для нового имени в Amnezia. У существующего клиента ручное назначение имеет приоритет.')
 		fields.append(el('prefixes').content.cloneNode(true))
 		say('gateway',db.endpoint?.ip||location.hostname)
@@ -1793,7 +1845,7 @@
 	}
 	function addresses(){
 		const a=db.endpoint
-		screen('Домен и порт','Настройки',true)
+		screen('Домен и порт','Настройки',true,{page:'addresses'})
 		if(!a){detail('Не удалось определить адрес входа. Обновите данные и проверьте Amnezia.');return}
 		summary('Сейчас · '+a.host+':'+a.port+' для VPN')
 		if(!a.ready)detail('Дополнительный порт недоступен. Проверьте, не занят ли он, или верните основной порт.')
@@ -2068,30 +2120,185 @@
 		option('Роутер Keenetic',hint(),()=>show())
 		const entry=fields.lastElementChild
 		entry.setAttribute('aria-haspopup','dialog')
+		const mainMeter=make('span','mp-dns-meter')
+		entry.append(mainMeter)
+		let detailMeter=null,updateMenu=null,pollTimer,epoch=0
+		function drawDns(stale=false){
+			const state=c.keeneticSync||{},d=state.dns
+			let label=''
+			if(state.applying)label='Применяем списки и маршруты…'
+			else if(state.dnsError)label=state.dnsError
+			else if(d){
+				const done=d.processed===d.total
+				const caption=done?'DNS проверен':d.paused?'DNS на паузе':d.stopped?'DNS остановлен':d.waiting?'DNS · повторим подключение':'Обновление DNS'
+				label=d.checking&&!d.waiting&&!d.paused&&!d.stopped?'Сверяем домены с Keenetic…':caption+' · '+d.processed+' из '+d.total
+				if(d.missing)label+=' · без адреса\u00a0'+d.missing
+			}else if(state.applyError)label='Синхронизация не завершена'
+			if(detailMeter?.isConnected)updateMenu(state,stale)
+			if(stale)label='Нет связи с панелью · повторяем…'
+			for(const area of [mainMeter,detailMeter]){
+				if(!area?.isConnected)continue
+				area.hidden=!label
+				area.replaceChildren()
+				if(!label)continue
+				area.append(make('span','mp-dns-label',label))
+				if(!state.applying&&!state.applyError&&d&&d.processed<d.total){
+					const bar=make('progress')
+					bar.max=d.total;bar.value=d.processed
+					bar.setAttribute('aria-label','Обновление DNS')
+					area.append(bar)
+				}
+			}
+		}
+		function followDns(delay=500,paint=true){
+			clearTimeout(pollTimer)
+			const id=++epoch
+			if(paint)drawDns()
+			if(!entry.isConnected||!c.keenetic)return
+			pollTimer=setTimeout(async()=>{
+				if(id!==epoch||!entry.isConnected)return
+				if(loading||document.hidden){followDns(2000,false);return}
+				const controller=new AbortController()
+				const timeout=setTimeout(()=>controller.abort(),8000)
+				let missed=false
+				try{
+					const {status}=await api({op:'keenetic_progress',...identity(c)},undefined,controller.signal)
+					if(id!==epoch||!entry.isConnected||loading)return
+					const finished=c.keeneticSync?.applying&&!status.applying
+					if(finished&&status.appliedRev===db.rev+1)db.rev=status.appliedRev
+					c.keeneticSync=status
+				}catch{missed=true}
+				finally{
+					clearTimeout(timeout)
+					if(id===epoch&&entry.isConnected){
+						const s=c.keeneticSync
+						followDns(s?.applying?1000:s?.dns&&s.dns.processed<s.dns.total&&!s.dns.stopped&&!s.dns.paused?2500:10000,!loading&&!missed)
+						if(missed&&!loading)drawDns(true)
+					}
+				}
+			},delay)
+		}
+		followDns()
 		const update=url=>{
 			if(url)c.keenetic=url
 			else delete c.keenetic
 			entry.querySelector('small').textContent=hint()
+			followDns()
 		}
 		const open=()=>openEditor('Роутер Keenetic',c.name+' · '+c.address)
-		function syncControls(body){
-			const state=c.keeneticSync||{}
-			const when=t=>new Date(t*1000).toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})
-			const label=state.pending?'Изменения не подтверждены. Сверьте списки.':
-				state.hold?'После восстановления или смены ключа нужна проверка':
-				state.auto?'Автосинхронизация списков включена':state.count?'Синхронизация вручную':'Посмотреть списки и VPN перед отправкой'
-			const last=state.checked||state.updated
-			option('Синхронизация',label+(last?' · '+when(last):''),()=>preview(false),false,body)
-			if(state.error)body.append(txt(state.error,'mp-info mp-block'))
-			const tools=make('div','mp-keenetic-actions')
-			if(state.auto)tools.append(bt('Отключить автосинхронизацию',()=>task(async()=>{
+		function syncDialog(closeLabel){
+			const dialog=make('dialog','mp-sync-detail')
+			const heading=make('div','mp-editor-head')
+			const title=make('h2'),close=bt('',()=>dialog.close(),'mp-editor-icon')
+			close.append(icon('close'))
+			close.setAttribute('aria-label',closeLabel)
+			title.id='mpl-sync-detail-title'
+			dialog.setAttribute('aria-labelledby',title.id)
+			heading.append(title,close)
+			dialog.append(heading)
+			dialog.addEventListener('close',()=>dialog.remove())
+			dialog.onclick=e=>{
+				if(e.target!==dialog)return
+				const r=dialog.getBoundingClientRect()
+				if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)dialog.close()
+			}
+			root.append(dialog)
+			return {dialog,title}
+		}
+		function syncHelp(label,...paragraphs){
+			const help=bt('',()=>{
+				const {dialog,title}=syncDialog('Закрыть подсказку')
+				dialog.classList.add('mp-sync-help')
+				title.textContent=label
+				for(const text of paragraphs)dialog.append(make('p','',text))
+				dialog.showModal()
+			},'mp-ip-question')
+			help.type='button'
+			help.setAttribute('aria-label','Подсказка · '+label)
+			help.setAttribute('aria-haspopup','dialog')
+			help.append(make('span','','?'))
+			return help
+		}
+		const removeLists='Удалить с Keenetic списки и маршруты MyProxy'
+		const removeToken='Удалить токен из MyProxy'
+		function routerMenu(body,details,status){
+			const mode=make('small')
+			detailMeter=make('div','mp-dns-meter')
+			detailMeter.setAttribute('role','status')
+			details.append(mode,detailMeter)
+			const menu=make('div','mp-router-menu')
+			menu.setAttribute('role','group')
+			menu.setAttribute('aria-label','Действия с Keenetic')
+			const error=txt('','mp-info mp-block')
+			body.append(menu,error)
+			function action(title,glyph,fn,...help){
+				const line=make('div','mp-router-row')
+				const button=bt('',fn,'mp-router-action')
+				button.append(icon(glyph),make('span','',title))
+				line.append(button,syncHelp(title,...help))
+				menu.append(line)
+				return button
+			}
+			const sync=action('Синхронизация','settings-icon',()=>preview(false),
+				'Покажет, какие списки нужны этому клиенту, какой VPN они будут использовать и что изменится на Keenetic.',
+				'Здесь можно настроить автосинхронизацию и эксклюзивный маршрут. Запись на роутер начнётся после подтверждения.')
+			const dns=action('Обновить DNS','refresh-icon',()=>task(async()=>{
+				const result=await api({op:'keenetic_dns',...identity(c)})
+				c.keeneticSync=result.status
+				followDns()
+			},'').finally(()=>drawDns()),
+				'Keenetic снова определит IP доменов из списков MyProxy этого клиента. Списки и маршруты останутся без изменений. Роутер может использовать адрес из кэша.',
+				'Обработка идёт в фоне, карточку можно закрыть. Если после повторной проверки IP не появился, домен попадёт в счётчик «без адреса».',
+				'Кнопка доступна после синхронизации доменных списков, в том числе вручную. Пока идёт проверка, повторный запуск недоступен.')
+			const check=action('Проверить подключение','shield',()=>task(async()=>{
+				status.textContent='Проверяем подключение…'
+				status.hidden=false
+				try{
+					const result=await api({op:'keenetic_test',...identity(c)})
+					c.keeneticSync=result.status
+					status.textContent='✓ Подключение проверено · '+clock(result.checkedAt)
+					followDns()
+				}catch(e){
+					status.hidden=true
+					throw e
+				}
+			},'').finally(()=>drawDns()),
+				'Сервер MyProxy проверит HTTPS, авторизацию по сохранённому токену и доступ к спискам и маршрутам Keenetic. Данные на роутере не изменятся.')
+			const replace=action('Заменить токен','lock',edit,
+				'Откроется форма для нового токена Keenetic. MyProxy заменит сохранённый токен только после успешной проверки подключения.',
+				'Как создать токен, указано в форме. Старая запись на самом роутере останется действительной, пока вы её не отзовёте.')
+			const pause=action('Отключить автосинхронизацию','pause-icon',()=>task(async()=>{
 				const result=await api({op:'keenetic_pause',...identity(c)})
 				db.rev=result.rev
 				c.keeneticSync=result.status
-				show(null,'Автосинхронизация выключена. Списки и маршруты остались на Keenetic. Дальнейшие изменения можно отправлять вручную.')
-			},'Отключаю автосинхронизацию…')))
-			if(state.count||state.pending)tools.append(bt('Убрать списки MyProxy',()=>preview(true),'mp-action mp-block'))
-			if(tools.childElementCount)body.append(tools)
+				show()
+			},'Отключаю автосинхронизацию…'),
+				'MyProxy перестанет отправлять изменения на Keenetic автоматически. Текущая обработка DNS остановится. Списки, маршруты и токен сохранятся.',
+				'Для ручной отправки или повторного включения откройте «Синхронизация».')
+			const clear=action(removeLists,'bin',()=>preview(true),
+				'На роутере будут удалены только списки MyProxy этого клиента и связанные с ними маршруты DNS. Перед удалением вы увидите их перечень.',
+				'Ручные записи Keenetic, исходные списки и правила в MyProxy, токен и сам клиент сохранятся. Автосинхронизация выключится. Трафик может пойти через провайдера.')
+			const unlink=action(removeToken,'unlink-icon',forget,
+				'В MyProxy удалятся адрес роутера, сохранённый токен и привязка списков к этому клиенту. Клиент и его правила сохранятся.',
+				'На Keenetic останутся списки, маршруты и действующий токен. Если хотите удалить и списки с роутера, сделайте это до удаления токена из MyProxy.')
+			for(const b of [sync,replace,clear,unlink])b.setAttribute('aria-haspopup','dialog')
+			for(const b of [clear,unlink])b.classList.add('mp-router-danger')
+			clear.parentElement.classList.add('mp-router-divider')
+			const when=t=>new Date(t*1000).toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})
+			updateMenu=(state,stale)=>{
+				const d=state.dns,last=state.checked||state.updated
+				const label=state.pending?'Сверьте списки после прерванной записи':
+					state.hold?'Нужно подтвердить привязку роутера':
+					state.auto?'Автосинхронизация включена':state.count?'Синхронизация вручную':'Синхронизация не настроена'
+				mode.textContent=label+(last?' ·\u00a0'+when(last).replace(/\s/g,'\u00a0'):'')
+				error.textContent=state.applyError||state.error||''
+				error.hidden=!error.textContent
+				for(const button of [sync,dns,check,replace,pause,clear,unlink])button.disabled=!!state.applying
+				pause.parentElement.hidden=!state.auto
+				clear.disabled=!!state.applying||!state.count&&!state.pending
+				dns.disabled=stale||!state.canRefreshDns||!!(d&&d.processed<d.total&&!d.stopped&&!state.dnsError)
+			}
+			followDns()
 		}
 		function preview(clear){
 			return task(async()=>{
@@ -2103,7 +2310,7 @@
 		function syncForm(base,clear){
 			const state=c.keeneticSync
 			let plan=base
-			const body=openEditor(clear?'Убрать списки MyProxy?':'Синхронизация',c.name+' · Keenetic')
+			const body=openEditor(clear?'Удалить списки и маршруты с Keenetic?':'Синхронизация',c.name+' · Keenetic')
 			const tunnel=make('dl','mp-sync-tunnel')
 			for(const [label,value] of [['VPN на Keenetic',base.title],['IP клиента в VPN',base.ip],['Вход MyProxy',base.gateway]]){
 				tunnel.append(make('dt','',label),make('dd','',value))
@@ -2126,25 +2333,6 @@
 			}
 			const entries=n=>n+' '+(n%10===1&&n%100!==11?'запись':n%10>=2&&n%10<=4&&(n%100<12||n%100>14)?'записи':'записей')
 			const actions={create:'Создать',update:'Обновить',remove:'Удалить',keep:'Без изменений'}
-			function syncDialog(closeLabel){
-				const dialog=make('dialog','mp-sync-detail')
-				const heading=make('div','mp-editor-head')
-				const title=make('h2'),close=bt('',()=>dialog.close(),'mp-editor-icon')
-				close.append(icon('close'))
-				close.setAttribute('aria-label',closeLabel)
-				title.id='mpl-sync-detail-title'
-				dialog.setAttribute('aria-labelledby',title.id)
-				heading.append(title,close)
-				dialog.append(heading)
-				dialog.addEventListener('close',()=>dialog.remove())
-				dialog.onclick=e=>{
-					if(e.target!==dialog)return
-					const r=dialog.getBoundingClientRect()
-					if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)dialog.close()
-				}
-				root.append(dialog)
-				return {dialog,title}
-			}
 			function details(source){
 				const {dialog,title}=syncDialog('Закрыть список')
 				const subtitle=make('div','mp-info'),list=make('div','mp-sync-list'),footer=make('div','mp-sync-footer')
@@ -2227,7 +2415,7 @@
 				return
 			}
 			if(clear||base.waiting&&base.parts.length){
-				body.append(txt(clear?'Списки MyProxy и их маршруты будут удалены. Автосинхронизация отключится. Трафик может пойти напрямую.':
+				body.append(txt(clear?'С Keenetic будут удалены только показанные списки MyProxy и их маршруты. Ручные записи на роутере, списки и правила в MyProxy сохранятся. Автосинхронизация выключится. Трафик может пойти напрямую.':
 					'Подходящих правил больше нет. Списки MyProxy и их маршруты будут удалены.','mp-info mp-block'))
 			}else if(base.waiting)body.append(txt('Можно включить автосинхронизацию заранее. Списки появятся на Keenetic, когда вы добавите правило для этого клиента.'))
 			if(base.access.length)body.append(txt(base.access.length===1?
@@ -2238,18 +2426,7 @@
 			function setting(label,enabled,...paragraphs){
 				const line=make('div')
 				const box=toggle(label,'',enabled,line)
-				const help=bt('',()=>{
-					const {dialog,title}=syncDialog('Закрыть подсказку')
-					dialog.classList.add('mp-sync-help')
-					title.textContent=label
-					for(const text of paragraphs)dialog.append(make('p','',text))
-					dialog.showModal()
-				},'mp-ip-question')
-				help.type='button'
-				help.setAttribute('aria-label','Подсказка · '+label)
-				help.setAttribute('aria-haspopup','dialog')
-				help.append(make('span','','?'))
-				line.append(help)
+				line.append(syncHelp(label,...paragraphs))
 				options.append(line)
 				return box
 			}
@@ -2258,6 +2435,7 @@
 				'Без галочки при сбое VPN трафик может пойти напрямую через провайдера.')
 			const auto=!clear&&setting('Автосинхронизация',state.auto,
 				'Как только вы сохраните списки или правила, MyProxy обновит свои списки и маршруты на Keenetic.',
+				'При первой синхронизации MyProxy попросит Keenetic определить IP всех доменов. Дальше проверяются только новые имена. Карточку можно закрыть. Если после повторной проверки IP в списке Keenetic не появился, домен попадёт в счётчик «без адреса».',
 				'Добавили домен или IP в список клиента — адрес появится на роутере. Убрали из всех списков клиента — он исчезнет и из списков MyProxy на Keenetic. Ручные записи сохранятся.',
 				'Без галочки отправляйте изменения вручную кнопкой «Применить на Keenetic».')
 			const warning=txt('Keenetic сохранит всю текущую конфигурацию.','mp-info')
@@ -2265,23 +2443,25 @@
 			const submit=bt('',()=>task(async()=>{
 				let saved
 				try{
-					saved=await api({op:'keenetic_apply',...identity(c),clear,ticket:plan.ticket,auto:!!auto.checked,exclusive:plan.exclusive})
+					saved=await api({...(clear?{op:'keenetic_apply',clear:true}:{op:'keenetic_start'}),...identity(c),ticket:plan.ticket,auto:!!auto.checked,exclusive:plan.exclusive})
 				}catch(error){
 					show()
 					throw error
 				}
-				db.rev=saved.rev
+				if(saved.rev!==undefined)db.rev=saved.rev
 				c.keeneticSync=saved.status
-				show(null,clear?'Списки MyProxy и их маршруты удалены.':plan.changed?'Списки и маршруты сверены с Keenetic.':'Настройки сохранены.')
-			},'Сверяю списки и маршруты с Keenetic…'),'mp-mainbtn'+(clear?' mp-danger-fill':''))
+				show(null,clear?'Списки и маршруты удалены с Keenetic.':'')
+			},clear?'Удаляю списки и маршруты…':'Запускаю синхронизацию…'),'mp-mainbtn'+(clear?' mp-danger-fill':''))
 			function refresh(){
 				if(!clear){
 					plan=exclusive.checked===base.exclusive?base:{...base,...base.alternate}
 					summary()
 				}
 				warning.hidden=!plan.changed&&!auto.checked
-				submit.disabled=!clear&&!plan.changed&&!state.hold&&auto.checked===state.auto&&exclusive.checked===state.exclusive
-				submit.textContent=clear?'Удалить списки':plan.changed?'Применить на Keenetic':submit.disabled&&!plan.waiting?'Уже совпадает':'Сохранить'
+				const unchanged=!clear&&!plan.changed&&!state.hold&&auto.checked===state.auto&&exclusive.checked===state.exclusive
+				const resume=unchanged&&(state.dns?.stopped||state.dnsError)
+				submit.disabled=unchanged&&!resume&&!state.applyError
+				submit.textContent=clear?'Удалить с Keenetic':plan.changed?'Применить на Keenetic':resume?'Продолжить обновление DNS':submit.disabled&&!plan.waiting?'Уже совпадает':'Сохранить'
 			}
 			if(!clear){auto.onchange=refresh;exclusive.onchange=refresh}
 			refresh()
@@ -2290,25 +2470,13 @@
 		function show(result,message){
 			if(!c.keenetic)return edit()
 			const body=open(),details=make('div','mp-keenetic-info')
-			details.append(make('strong','',c.keenetic),make('small','','Токен сохранён на сервере MyProxy'))
-			body.append(details)
 			const status=txt('','mp-keenetic-status')
 			status.setAttribute('role','status')
-			if(message)status.textContent=message
-			else if(result){
-				c.keeneticSync=result.status
-				status.append(make('strong','','✓ Подключение проверено · '+clock(result.checkedAt)))
-			}else status.hidden=true
-			const actions=make('div','mp-keenetic-actions')
-			actions.append(bt('Заменить токен',edit),bt('Удалить из MyProxy',forget,'mp-action mp-block'))
-			body.append(status)
-			syncControls(body)
-			body.append(actions,keeneticHelp())
-			const test=bt('Проверить подключение',()=>task(async()=>{
-				status.hidden=true
-				show(await api({op:'keenetic_test',...identity(c)}))
-			},'Проверяю HTTPS, токен и доступ к спискам…'),'mp-mainbtn')
-			editorActions.append(test)
+			if(result)c.keeneticSync=result.status
+			status.textContent=message||(result?'✓ Подключение проверено · '+clock(result.checkedAt):'Токен сохранён в MyProxy')
+			details.append(make('strong','',c.keenetic),status)
+			body.append(details)
+			routerMenu(body,details,status)
 		}
 		function edit(){
 			const body=open()
@@ -2337,11 +2505,11 @@
 		}
 		function forget(){
 			const body=open()
-			body.append(make('h3','','Удалить доступ из MyProxy?'),txt(c.keenetic,'mp-readout'),
-				txt('Для повторной проверки потребуется ввести токен заново. Чтобы отозвать сам токен, удалите его и на роутере в разделе «Токены доступа». Правила и клиент сохранятся.'))
+			body.append(make('h3','',removeToken+'?'),txt(c.keenetic,'mp-readout'),
+				txt('MyProxy удалит адрес роутера и сохранённый токен этого клиента. Клиент и правила сохранятся. Сам токен останется действительным на Keenetic. Отозвать его можно на роутере в разделе «Токены доступа».'))
 			if(c.keeneticSync?.count||c.keeneticSync?.pending)
-				body.append(txt('Списки и маршруты останутся на роутере. MyProxy потеряет привязку к ним. Для удаления сначала выберите «Убрать списки MyProxy».','mp-info mp-block'))
-			editorButtons(bt('Удалить из MyProxy',()=>task(async()=>{
+				body.append(txt('Списки и маршруты останутся на роутере. MyProxy потеряет привязку к ним. Если их нужно удалить, сначала выберите «Удалить с Keenetic списки и маршруты MyProxy».','mp-info mp-block'))
+			editorButtons(bt('Удалить токен',()=>task(async()=>{
 				const result=await api({op:'keenetic_forget',...identity(c),confirm:c.name})
 				db.rev=result.rev
 				delete c.keeneticSync
@@ -2351,7 +2519,7 @@
 		}
 	}
 	function clientCard(c){
-		screen(c.name,'Клиент')
+		screen(c.name,'Клиент',false,{page:'client',ref:c.ref})
 		summary('IP в VPN · '+c.address+'\nВход · '+(c.entry||'—')+'\nВыход · '+(c.paused?'На паузе':clientExit(c)))
 		if(grouped(c))fields.lastElementChild.textContent+='\nПриоритет · '+gatewayLabel(routeFor(c))
 		if(db.domainRouting?.enabled&&c.dnsExit!==undefined){
@@ -2527,7 +2695,7 @@
 		body.append(txt('Ручной выбор действует там, где используется основной выход клиента. Отдельные правила сайтов и блокировки сохраняются.','mp-editor-note'))
 		editorButtons(bt('Открыть маршрутизацию',()=>domainEditor({fromDashboard:true}),'mp-mainbtn'))
 	}
-	function domainEditor({saved='',showDns=false,fromDashboard=false}={}){
+	function domainEditor({saved='',showDns=false,fromDashboard=false,resume}={}){
 		const d=JSON.parse(JSON.stringify(db.domainRouting||{enabled:false,default:'client',confirmed:'client',unknown:'client',lists:[],rules:[]}))
 		let initial=JSON.stringify(d)
 		const checkEch=policy=>policy?.ech!==false
@@ -2553,8 +2721,10 @@
 		let savedConsent=directEnabled()
 		let approved=savedConsent
 		let manualDns=autoDns(d.dns)?{servers:[],delay:60}:d.dns
-		const expanded=new Set(showDns?['dns']:[])
-		let position=0
+		const expanded=new Set(showDns?['dns']:Array.isArray(resume?.expanded)?resume.expanded:[])
+		let position=resume?.position||0
+		const routeView=(section,extra)=>({page:'routing',section,fromDashboard,expanded:[...expanded],position,...extra})
+		const dirty=()=>initial!==JSON.stringify(d)
 		function rememberHome(){
 			const panels=fields.querySelectorAll('details[data-route]')
 			if(!panels.length)return
@@ -2564,14 +2734,15 @@
 				else expanded.delete(panel.dataset.route)
 			}
 		}
-		function back(title){
+		function back(title,section,extra){
 			rememberHome()
-			screen(title,'Маршрутизация по доменам и IP',true)
+			screen(title,'Маршрутизация по доменам и IP',true,routeView(section,extra))
+			unsaved=dirty
 			say('back','← К спискам и правилам')
 			el('back').onclick=()=>home()
 		}
 		function editList(g){
-			back(g?'Изменить список':'Новый список')
+			back(g?'Изменить список':'Новый список','list',{id:g?.id})
 			const name=input('Название списка',g?.name||'','text',50)
 			name.placeholder='Microsoft'
 			const raw=control('Домены, IPv4 или подсети',make('textarea','mp-domains'))
@@ -2582,6 +2753,9 @@
 			fields.append(count)
 			const tokens=()=>[...new Set(raw.value.trim().toLowerCase().split(/[\s,;]+/).filter(Boolean).map(v=>isIP(v)?v.replace(/\/32$/,''):v.replace(/\.$/,'')))]
 			const sub=toggle('Включать поддомены','Для microsoft.com подойдут и login.microsoft.com, и a.b.microsoft.com.',g?.subdomains??true)
+			const changed=()=>name.value!==(g?.name||'')||raw.value!==(g?.domains.join('\n')||'')||sub.checked!==(g?.subdomains??true)
+			unsaved=()=>dirty()||changed()
+			el('back').onclick=()=>{if(!changed()||confirm('Выйти без сохранения изменений списка?'))home()}
 			const ipHint=txt('Правило охватит все сайты на этом IP или в подсети. Для одного адреса укажите, например, 1.1.1.1 без маски.','mp-readout')
 			fields.append(ipHint)
 			raw.oninput=()=>{
@@ -2730,12 +2904,44 @@
 			const keys=Object.keys(a)
 			return keys.length===Object.keys(b).length&&keys.every(k=>samePolicy(a[k],b[k]))
 		}
-		async function savePolicy(config,allowDirect){
+		// Only refresh a stale revision if the policy and the choices shown to
+		// the user still match. Traffic counters and router check times can vary.
+		function routeInputs(state){
+			return [state.domainRouting,state.default,state.rules,state.exitProfiles,state.clientExits,
+				state.dnsOrder,state.endpoint?.ip,
+				Object.entries(state.nodes).map(([id,n])=>[id,n.name,n.ip,n.uid,n.disabled]),
+				state.clients.map(c=>[c.ref,c.name,c.address,c.paused,c.exitId,c.manual])]
+		}
+		function reviewConflict(){
+			const body=openEditor('Маршрутизация изменилась')
+			body.append(txt('На сервере уже другие настройки. Ваши правки остались в форме. Если загрузить данные с сервера, несохранённые правки будут потеряны.'))
+			const group=make('div','mp-editor-buttons')
+			group.append(bt('Оставить правки',closeEditor,'mp-editor-cancel'),bt('Загрузить с сервера',()=>task(async()=>{
+				const here=view
+				db=await api({op:'state'})
+				restoreView(here)
+			}),'mp-mainbtn'))
+			editorActions.append(group)
+		}
+		async function savePolicy(config,allowDirect,canRefresh=true){
 			const rev=db.rev
 			try{
 				const result=await api({op:'domains',config,allowDirect},'/api/transfer')
 				if(result?.saved)return result
 			}catch(e){
+				if(e instanceof RouteConflict){
+					// This reply is issued only before the write. Never retry a
+					// request with a lost response or an uncertain commit.
+					if(canRefresh){
+						const fresh=await api({op:'state'})
+						if(fresh.rev>rev&&samePolicy(routeInputs(db),routeInputs(fresh))){
+							db=fresh
+							return savePolicy(config,allowDirect,false)
+						}
+					}
+					reviewConflict()
+					return null
+				}
 				if(!(e instanceof MissingReply))throw e
 			}
 			// Запись могла завершиться до обрыва. Повторяем только чтение.
@@ -2782,6 +2988,10 @@
 				}
 				try{
 					const result=await savePolicy(config,direct)
+					if(!result){
+						if(status)status.textContent='Изменения не сохранены.'
+						return
+					}
 					// Используем именно ту ревизию, в которой сохранили правила.
 					const latest=result.config&&Number.isInteger(result.rev)?result:await api({op:'state'})
 					db.rev=latest.rev
@@ -2800,8 +3010,9 @@
 			},d.enabled?'Проверяю и применяю правила…':'Сохраняю правила…')
 			return success
 		}
-		function editRule(r){
-			back(r?'Изменить правило':'Новое правило')
+		const ruleView=rows=>({id:rows[0]?.list,refs:rows.map(v=>v.client)})
+		function editRule(r,editing=r?[r]:[]){
+			back(editing.length>1?'Изменить правила':r?'Изменить правило':'Новое правило','rule',ruleView(editing))
 			const enabled=toggle('Включить правило','',!r||ruleOn(r))
 			enabled.parentElement.classList.add('mp-routing-switch')
 			enabled.setAttribute('role','switch')
@@ -2844,12 +3055,12 @@
 			const rows=make('div','mp-recipient-list')
 			const none=txt('Клиентов не найдено')
 			const people=[...routeClients]
-			if(r?.client&&!people.some(c=>c.ref===r.client))people.push({ref:r.client,name:clientLabel(r.client)})
+			for(const {client} of editing)if(client&&!people.some(c=>c.ref===client))people.push({ref:client,name:clientLabel(client)})
 			for(const c of people){
 				const line=make('div','mp-recipient')
 				const label=make('label','mp-recipient-choice')
 				const box=make('input')
-				box.type='checkbox';box.value=c.ref;box.checked=r?.client===c.ref
+				box.type='checkbox';box.value=c.ref;box.checked=editing.some(v=>v.client===c.ref)
 				const who=make('span','',c.name)
 				if(c.address)who.append(make('small','',c.address))
 				const node=c.serverId&&!c.paused&&serverById(c.serverId)
@@ -2883,7 +3094,7 @@
 
 			// Несколько отмеченных клиентов получают независимые правила.
 			// Повторное сохранение из того же окна обновляет их на прежних местах.
-			let editing=r?[r]:[],peers=[]
+			let peers=[]
 			const overlap=make('details','mp-rule-overlap')
 			const orderSelect=make('select')
 			overlap.append(make('summary','','Если подходят несколько списков'),
@@ -2991,6 +3202,7 @@
 				const message=removed.length?'Снять прежнее назначение для «'+removed.map(v=>clientLabel(v.client)).join('», «')+'»?':''
 				if(!await saveRules(rules,{status,consent:warning.checked,remove:message}))return
 				editing=d.rules.filter(v=>v.list===list.value&&byClient.has(v.client))
+				bookmark(routeView('rule',ruleView(editing)))
 				say('title',editing.length>1?'Изменить правила':'Изменить правило')
 				priorities()
 				choicesForList()
@@ -3009,13 +3221,14 @@
 			priorities()
 			choicesForList()
 			baseline=signature()
+			unsaved=()=>dirty()||baseline!==signature()
 			el('back').onclick=()=>{
 				if(baseline===signature()||confirm('Выйти без сохранения изменений правила?'))home(editing[0])
 			}
 		}
 
 		function checkRule(){
-			back('Проверка маршрута')
+			back('Проверка маршрута','check')
 			detail('«Рассчитать» покажет маршрут и изменения в черновике. «Проверить маршрут» отправит запрос с сервера по сохранённым правилам.')
 			const who=select('Клиент',clients)
 			const via=select('Подключение',[['amnezia','Amnezia'],['xray','Xray']])
@@ -3407,7 +3620,8 @@
 			// The previous editor is still on screen after saving. Capture its open
 			// sections and scroll position before drawing the server's fresh state.
 			rememberHome()
-			screen('Маршрутизация по доменам и IP','MyProxy',!fromDashboard)
+			screen('Маршрутизация по доменам и IP','MyProxy',!fromDashboard,routeView('home'))
+			unsaved=dirty
 			const leave=el('back').onclick
 			el('back').onclick=()=>{if(initial===JSON.stringify(d)||confirm('Выйти без сохранения изменений?'))leave()}
 			const enable=toggle('Включить маршрутизацию','',d.enabled)
@@ -3421,6 +3635,11 @@
 				const wrap=make('details','mp-route-section')
 				wrap.dataset.route=key
 				wrap.open=expanded.has(key)
+				wrap.ontoggle=()=>{
+					if(!wrap.isConnected)return
+					rememberHome()
+					bookmark(routeView('home'))
+				}
 				const head=make('summary')
 				head.setAttribute('aria-label',title)
 				const titleBox=make('span','mp-route-heading')
@@ -3514,6 +3733,8 @@
 				if(directEnabled()&&!approved)throw Error('Подтвердите прямой выход или выберите другой маршрут.')
 				state.hidden=true
 				const result=await savePolicy(d,directEnabled()&&approved)
+				if(!result){refresh();return}
+				initial=JSON.stringify(d)
 				const message=appliedMessage(result)
 				// После сверки уже есть актуальная версия, включая нормализованные списки.
 				async function reloadEditor(verified){
@@ -3576,6 +3797,17 @@
 			if(showDns){dns.wrap.scrollIntoView({block:'nearest'});showDns=false}
 			else selected?.scrollIntoView({block:'nearest'})
 		}
+		if(resume?.section==='list'&&(!resume.id||group(resume.id)))return editList(group(resume.id))
+		if(resume?.section==='rule'&&d.lists.length){
+			if(!resume.id)return editRule()
+			// A saved batch can be split or edited individually in another tab.
+			// Reopen it together only while all selected rules still agree.
+			const refs=new Set(Array.isArray(resume.refs)?resume.refs:[])
+			const rows=d.rules.filter(r=>r.list===resume.id&&refs.has(r.client))
+			if(rows.length&&rows.length===refs.size&&(rows.length===1||!refs.has(''))&&
+				rows.every(r=>r.target===rows[0].target&&ruleOn(r)===ruleOn(rows[0])))return editRule(rows[0],rows)
+		}
+		if(resume?.section==='check'&&clients.length)return checkRule()
 		home()
 	}
 
@@ -3593,7 +3825,7 @@
 	}
 	function xrayList(selected){
 		const client=db.clients.find(c=>c.ref===selected)
-		screen('Подписки Xray',client?client.name:'Настройки',true)
+		screen('Подписки Xray',client?client.name:'Настройки',true,{page:'xray',ref:client?.ref})
 		if(client){
 			say('back','← К клиенту')
 			el('back').onclick=()=>clientCard(client)
@@ -3840,7 +4072,7 @@
 	}
 
 	function transfer(){
-		screen('Настройки',location.hostname)
+		screen('Настройки',location.hostname,false,{page:'settings'})
 		themeSettings()
 		const n=Object.keys(db.nodes).length
 		fields.append(make('h2','','На этом сервере'))
@@ -4311,7 +4543,7 @@
 	el('update').onclick=()=>task(checkUpdate,'Проверяю выпуск на GitHub и его подпись…')
 	el('add').onclick=()=>onboard()
 	function checkIdle(){
-		if(!loading&&Date.now()-signedIn>=1200000)location.replace('/#login')
+		if(!loading&&Date.now()-signedIn>=1200000){unsaved=null;location.replace('/#login')}
 	}
 	setInterval(checkIdle,15000)
 	setInterval(pollServers,10000)
@@ -4324,10 +4556,12 @@
 	window.addEventListener('pagehide',stopStatus)
 	window.addEventListener('pageshow',e=>{if(e.persisted)location.reload()})
 	task(async()=>{
+		const saved=history.state
 		await load()
 		// Do not block the dashboard on GitHub. Installation is a separate,
 		// explicit action that requires the version and the signed package ID.
 		if(updating(db.update))return trackUpdate(db.update)
+		restoreView(saved)
 		latestRelease().catch(()=>{})
 	})
 })();

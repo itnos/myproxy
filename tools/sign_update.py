@@ -18,8 +18,6 @@ def panel_files(terser=None):
                                         input=own.encode()).decode()
         if not compact.strip():raise SystemExit('Не удалось собрать интерфейс.')
         files['static/admin.js']=compact+'\n'+marker+library
-        for name,body in files.items():
-            if len(body.encode())>262144:raise SystemExit(name+' превышает 256 КиБ для старых панелей.')
     return files
 
 def sign(keypath,destination,notes,terser=None):
@@ -29,7 +27,6 @@ def sign(keypath,destination,notes,terser=None):
     meta=json.loads(files['repository.json'])
     data=json.dumps(dict(format=1,version=meta['ref'],repo=meta['repo'],notes=notes,files=files),
                     ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()
-    if terser and len(data)+64>1048576:raise SystemExit('Пакет превышает 1 МиБ для старых панелей.')
     signing_key=Ed25519PrivateKey.from_private_bytes(keypath.read_bytes())
     if signing_key.public_key().public_bytes(Encoding.Raw,PublicFormat.Raw).hex()!=U.KEY:
         raise SystemExit('Signing key does not match the public release key.')
@@ -42,6 +39,6 @@ if __name__=='__main__':
     p.add_argument('--key',required=True,type=Path)
     p.add_argument('--out',required=True,type=Path)
     p.add_argument('--notes',required=True)
-    p.add_argument('--terser',type=Path,help='Путь к Terser 5.39.0 для совместимости с панелями до 1.6.17')
+    p.add_argument('--terser',type=Path,help='Путь к Terser 5.39.0 для необязательного сжатия кода интерфейса')
     args=p.parse_args()
     sign(args.key,args.out,args.notes,args.terser)

@@ -274,6 +274,7 @@ body.private{background:light-dark(#f5f7fb,#101724)}
 #mp-route-lab .mp-peers .mp-recent :is(time,time small){color:var(--green)}
 #mp-route-lab .mp-peers tbody tr:hover{background:var(--tint)}
 #mp-route-lab .mp-client-name .mp-mini{display:block;font-size:11px;margin-inline-start:12px}
+#mp-route-lab .mp-client-name .mp-ic{width:.74em;height:.74em;width:1cap;height:1cap;margin-inline-start:3px;vertical-align:baseline;stroke-width:2.4;color:var(--ac)}
 #mp-route-lab .mp-peers :is(.mp-peer-link,.mp-pick-exit,.mp-destination){width:max-content;max-width:230px;white-space:normal;overflow-wrap:anywhere}
 #mp-route-lab .mp-pick-exit{display:block;min-height:44px;padding:3px 0;text-align:left;color:var(--ink);line-height:1.4}
 #mp-route-lab .mp-pick-exit strong{display:flex;align-items:center;gap:3px;font-weight:560}
@@ -726,10 +727,37 @@ html:has(#mpl-editor[open]){overflow:hidden}
 #mp-route-lab .mp-keenetic-help li+li{margin-top:9px}
 #mp-route-lab .mp-keenetic-help li::marker{color:var(--ac);font-weight:600}
 #mp-route-lab .mp-keenetic-help strong{color:var(--ink)}
-#mp-route-lab .mp-keenetic-actions{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px}
-#mp-route-lab .mp-keenetic-info,#mp-route-lab .mp-keenetic-status{border-radius:9px;padding:11px 13px;background:var(--mat);font-size:13px}
-#mp-route-lab .mp-keenetic-status{background:color-mix(in srgb,var(--green) 9%,var(--sheet));color:var(--green)}
-#mp-route-lab .mp-keenetic-status .mp-info{color:var(--ink);margin-top:3px}
+#mp-route-lab .mp-keenetic-info{border-radius:10px;padding:11px 13px;background:var(--mat);font-size:13px;min-width:0}
+#mp-route-lab .mp-keenetic-status{color:var(--soft);font-size:12px;margin-top:4px}
+#mp-route-lab .mp-keenetic-info small{text-wrap:balance}
+#mp-route-lab .mp-router-menu{display:grid;grid-template-columns:minmax(0,1fr);gap:7px}
+#mp-route-lab .mp-router-row{display:grid;grid-template-columns:minmax(0,1fr) 44px;align-items:center;column-gap:5px}
+#mp-route-lab .mp-router-menu .mp-router-action{
+  --mark:var(--ac);min-height:44px;justify-content:flex-start;gap:10px;padding:9px 12px;
+  text-align:left;font-size:14px;font-weight:580;line-height:1.32;border-radius:10px;color:var(--ink);
+  border:1px solid color-mix(in srgb,var(--mark) 30%,var(--edge));background:color-mix(in srgb,var(--mark) 9%,var(--sheet))
+}
+#mp-route-lab .mp-router-action span{min-width:0;overflow-wrap:normal;text-wrap:pretty}
+#mp-route-lab .mp-router-action .mp-ic{color:var(--mark);width:18px;height:18px}
+#mp-route-lab .mp-router-menu .mp-ip-question{margin:0;min-width:44px;min-height:44px;justify-self:center}
+#mp-route-lab .mp-router-menu .mp-ip-question span{width:21px;height:21px;font-size:14px}
+#mp-route-lab .mp-router-divider{border-top:1px solid var(--edge);padding-top:12px;margin-top:5px}
+#mp-route-lab .mp-router-menu .mp-router-danger{--mark:var(--bad);color:var(--bad);background:color-mix(in srgb,var(--bad) 5%,var(--sheet))}
+#mp-route-lab .mp-router-menu .mp-router-action:enabled:is(:hover,:focus-visible){background:color-mix(in srgb,var(--mark) 16%,var(--sheet));border-color:var(--mark)}
+#mp-route-lab .mp-router-menu .mp-router-action:enabled:active{background:color-mix(in srgb,var(--mark) 24%,var(--sheet))}
+@media(max-width:380px){
+  #mp-route-lab .mp-router-menu .mp-router-action{font-size:13px;padding:9px;gap:8px}
+}
+#mp-route-lab .mp-dns-meter:not([hidden]){display:grid;gap:6px;grid-column:1;min-width:0;width:100%;font-size:13px;line-height:1.35;font-weight:550;color:var(--ink);font-variant-numeric:tabular-nums}
+#mp-route-lab .mp-dns-meter progress{display:block;width:100%;height:6px;appearance:none;border:0;border-radius:5px;overflow:hidden;background:var(--edge);color:var(--ac);accent-color:var(--ac)}
+#mp-route-lab .mp-dns-meter progress::-webkit-progress-bar{background:var(--edge)}
+#mp-route-lab .mp-dns-meter progress::-webkit-progress-value{background:var(--ac);border-radius:5px}
+#mp-route-lab .mp-dns-meter progress::-moz-progress-bar{background:var(--ac);border-radius:5px}
+#mp-route-lab .mp-keenetic-info .mp-dns-meter:not([hidden]){min-height:46px;align-content:center;margin-top:9px;padding-top:8px;border-top:1px solid var(--edge);color:var(--ink)}
+#mp-route-lab .mp-dns-label{text-wrap:balance}
+@media(max-width:380px){
+  #mp-route-lab .mp-keenetic-info .mp-dns-meter:not([hidden]){min-height:54px;font-size:12px;line-height:16px}
+}
 #mp-route-lab .mp-sync-tunnel{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px;margin:0;font-size:13px}
 #mp-route-lab .mp-sync-tunnel dt{color:var(--soft)}
 #mp-route-lab .mp-sync-tunnel dd{margin:0;text-align:right;font-weight:550;font-variant-numeric:tabular-nums}
