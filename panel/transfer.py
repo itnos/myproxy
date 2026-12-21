@@ -89,8 +89,16 @@ def overview(data):
                                       for ref,k in st.get('clientExits',{}).items()]
     if data.get('keenetic'):
         names={N._ref(v['clientId']):v['userData'].get('clientName') for v in json.loads(data['amnezia'][FILES[1]])}
-        result['Доступ Keenetic']=[{'Клиент':names.get(ref) or ref,'Роутер':item['url'],'Токен':'keenetic → '+ref+' → token'}
-                                   for ref,item in data['keenetic'].items()]
+        result['Доступ Keenetic']=[]
+        for ref,item in data['keenetic'].items():
+            row={'Клиент':names.get(ref) or ref,'Роутер':item['url'],'Токен':'keenetic → '+ref+' → token'}
+            if 'sync' in item:
+                sync=item['sync']
+                row['Автосинхронизация списков']=sync['auto']
+                row['Эксклюзивный маршрут']=sync.get('exclusive',True)
+                row['Интерфейс VPN']=sync['interface']
+                row['Списки MyProxy']=[I.ks_label(k) for k in sync['parts']]
+            result['Доступ Keenetic'].append(row)
     if 'theme' in data:result['Тема панели']=THEME_NAMES[data['theme']]
     if data.get('outbounds'):
         result['Импортированные выходы']={st['nodes'][k]['name']:'outbounds → '+k for k in data['outbounds']}
@@ -262,14 +270,22 @@ def validate_keenetic_copy(data):
     peers=profile_parts(data['amnezia'])[1]
     check(type(records) is dict and records.keys()<=peers.keys(),'Проверьте клиентов Keenetic в копии.')
     for ref,item in records.items():
-        check(type(item) is dict and set(item)=={'url','token'},'Повреждена запись Keenetic.')
+        check(type(item) is dict and set(item)-{'sync'}=={'url','token'},'Повреждена запись Keenetic.')
         keenetic_context(ref,item['url'])
         I.keenetic_token(item['token'])
+        if 'sync' in item:I.ks_validate(item['sync'])
+
+def restore_router(fresh,ref,access,sync):
+    store_keenetic(fresh,ref,access['url'],access['token'])
+    # A restored server or a rotated peer must be matched to the live tunnel
+    # before the first write, even when automatic updates used to be enabled.
+    if sync is not None:
+        fresh['keenetic'][ref]['sync']=dict(copy.deepcopy(I.ks_validate(sync)),hold=True)
 
 def restore_keenetic(data,fresh,selected):
     # Re-encrypt only the selected owners. Never contact a router during restore.
     for ref,item in data.get('keenetic',{}).items():
-        if ref in selected:store_keenetic(fresh,ref,**item)
+        if ref in selected:restore_router(fresh,ref,item,item.get('sync'))
 
 def valid_xray(rows):
     msg='Проверьте список подписок Xray, имена и исходные ссылки.'
@@ -389,7 +405,10 @@ def serial(st):
         saved=profile_parts(data['amnezia'])[1]
         routes['clientExits']={ref:k for ref,k in pins.items() if ref in saved}
         for ref in routers:
-            if ref in saved:data.setdefault('keenetic',{})[ref]=open_keenetic(st,ref)
+            if ref not in saved:continue
+            item=open_keenetic(st,ref)
+            if 'sync' in routers[ref]:item['sync']=copy.deepcopy(I.ks_validate(routers[ref]['sync']))
+            data.setdefault('keenetic',{})[ref]=item
     if routes.pop('xray',None):data['xray']=open_xray(st)
     for key,node in routes['nodes'].items():
         if node.get('imported'):
@@ -1181,6 +1200,11 @@ def settings(q,st,c):
     merged,prepared,keep,review=merge_selection(selected,st,fresh,options,links,c,bindings,routers)
     if selected.get('keenetic'):
         review['keenetic']=[routers[ref] for ref in selected['keenetic']]
+    if selected.get('domains') and merged.get('domainRouting')!=st.get('domainRouting'):
+        for record in merged.get('keenetic',{}).values():
+            if record.get('sync',{}).get('auto'):
+                record['sync']['hold']=True
+                review['keeneticHold']=True
     if selected.get('theme'):
         check('theme' in data,'В этой копии нет темы панели.')
         review['theme']=data['theme']
@@ -1445,7 +1469,8 @@ def edit_profile(st,current,items,head,ref,new_name,replacement=None):
         if ref in st.get('keenetic',{}):
             fresh['keenetic']=dict(st['keenetic'])
             del fresh['keenetic'][ref]
-            if replacement:store_keenetic(fresh,N._ref(replacement['key']),**open_keenetic(st,ref))
+            if replacement:
+                restore_router(fresh,N._ref(replacement['key']),open_keenetic(st,ref),st['keenetic'][ref].get('sync'))
             if not fresh['keenetic']:fresh.pop('keenetic')
         if ref in st.get('clientExits',{}):
             fresh=N.with_exit(fresh,ref,None)

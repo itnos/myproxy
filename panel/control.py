@@ -132,6 +132,228 @@ def probe_keenetic(access):
     require(set(data)=={'lists','routes'} and all(type(n) is int and n>=0 for n in data.values()),error)
     return data
 
+# Serialize writes with panel edits, but leave the panel and routing watchdog
+# available during the periodic HTTPS check. No RCI commands come from the UI.
+_ks_status={}
+_ks_changed=threading.Event()
+_ks_writer=threading.Lock()
+def ks_status(record,ref):
+    sync=record.get('sync',{})
+    status=dict(auto=sync.get('auto',False),exclusive=sync.get('exclusive',True),hold=sync.get('hold',False),updated=sync.get('updated',0),
+                count=len(sync.get('parts',{})),pending=bool(sync.get('pending')))
+    last=_ks_status.get(ref)
+    if status['auto'] and not status['hold'] and last and last[0]==record['box']:status.update(last[1])
+    return status
+
+def ks_sources(st,ref):
+    if not N.domain_enabled(st):return []
+    d=N.domain_settings(st['domainRouting'])
+    groups={x['id']:x for x in d['lists']}
+    chosen={}
+    for rule in N.domain_order(d):
+        key=rule['list']
+        if rule['client'] not in ('',ref) or key in chosen:continue
+        group=groups[key]
+        chosen[key]=dict(name=group['name'],domains=group['domains'],personal=bool(rule['client']),
+                         subdomains=group['subdomains'])
+    return list(chosen.values())
+
+def ks_job(st,ref,address,clear):
+    record=st['keenetic'][ref]
+    pair=N._named_peers().get(address)
+    require(pair and N._ref(pair[1])==ref,'Не найден исходный клиент Amnezia.')
+    server=cmd('docker','exec',N.CT,'awg','show',N.AWGIF,'public-key',masked=True,timeout=5).strip()
+    require(len(server)==len(pair[1])==44,'Не удалось проверить ключи туннеля.')
+    require(clear or ref not in st.get('paused',[]),'Клиент приостановлен. Его маршруты на роутере сохранены.')
+    hosts={I.preferences(st)['domain'],I.site_name()}
+    gateway=P.gateway()
+    ips={gateway}
+    endpoint=st.get('clientEntries',{}).get(ref,'').partition(':')[0]
+    if endpoint:
+        try:ips.add(str(ip.IPv4Address(endpoint)))
+        except ValueError:hosts.add(I.domain_name(endpoint))
+    return dict(**T.open_keenetic(st,ref),ref=ref,address=address,gateway=gateway,peer=pair[1],server=server,rev=st['rev'],
+                sync=record.get('sync'),scope=I.ks_hash([ref,record['box']])[:16],clear=clear,
+                rulesEnabled=N.domain_enabled(st),sources=[] if clear else ks_sources(st,ref),
+                hosts=sorted(h for h in hosts if h),ips=sorted(ips))
+
+def ks_worker(job):
+    user=pwd.getpwnam('myproxy')
+    try:
+        p=sp.run(['/usr/bin/python3','-B',str(BASE/'ingress.py'),'--keenetic-sync'],
+                 cwd=str(BASE),user=user.pw_uid,group=user.pw_gid,extra_groups=(),
+                 input=json.dumps(job),stdout=sp.PIPE,stderr=sp.DEVNULL,text=True,timeout=95,
+                 env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8'})
+    except sp.TimeoutExpired:
+        raise Reject('Истекло время ожидания Keenetic. Снова проверьте состояние в карточке.') from None
+    require(p.returncode==0 and len(p.stdout)<=400000,'Не удалось получить план Keenetic.')
+    data=json.loads(p.stdout)
+    require(isinstance(data,dict),I.KS_BAD)
+    if 'error' in data:raise Reject(data['error'][:200])
+    return data
+
+def ks_execute(q,current,background=False):
+    ref=q['ref']
+    clear=q.get('clear',False)
+    require(type(clear) is bool,I.KS_BAD)
+    if q['op']=='keenetic_apply':
+        require(type(q.get('auto')) is type(q.get('exclusive')) is bool and (not clear or not q['auto']) and
+                (background or isinstance(q.get('ticket'),str) and re.fullmatch('[0-9a-f]{64}',q['ticket'])),I.KS_BAD)
+    with lock:
+        st=current()
+        require(ref in st.get('keenetic',{}),'Сначала сохраните токен Keenetic.')
+        before=st['keenetic'][ref]
+        previous=before.get('sync')
+        if previous:I.ks_validate(previous)
+        require(not clear or previous,'Нет сохранённых списков MyProxy.')
+        if background:
+            require(previous and previous['auto'] and not previous['hold'] and not previous['pending'],I.KS_BAD)
+    job=ks_job(st,ref,q['address'],clear)
+    if q['op']=='keenetic_compare':
+        result=ks_worker(dict(job,compare=True))
+        with lock:
+            require(current()['keenetic'][ref]==before,I.KS_CHANGED)
+        return dict(ok=True,matches=result['matches'],total=result['total'])
+    job['exclusive']=q.get('exclusive',(previous or {}).get('exclusive',True))
+    preview=ks_worker(dict(job,alternatives=q['op']=='keenetic_preview'))
+    # A user can edit rules or pause automatic updates during a slow read.
+    # Only reserve the writer when a change is actually needed. Revalidate
+    # the revision, client and ownership state under the lock below.
+    reserve=background and preview['report']['changed'] and preview['report']['canApply']
+    if not reserve:return ks_commit(q,current,job,before,preview,background)
+    with _ks_writer:
+        if not busy.acquire(False):return False
+        try:return ks_commit(q,current,job,before,preview,background)
+        finally:busy.release()
+
+def ks_commit(q,current,job,before,preview,background):
+    ref=q['ref']
+    clear=q['clear']
+    previous=before.get('sync')
+    report=preview['report']
+    journal=I.ks_validate(preview['journal'])
+    with lock:
+        st=current()
+        record=st['keenetic'][ref]
+        require(record==before,I.KS_CHANGED)
+        if q['op']=='keenetic_preview':
+            return dict(ok=True,plan=report,status=ks_status(record,ref),rev=st['rev'])
+        require(background or q['ticket']==report['ticket'],I.KS_CHANGED)
+        require(report['canApply'],'Маршрутизация в MyProxy выключена. Списки на роутере сохранены.')
+        if background and not report['changed']:
+            _ks_status[ref]=(record['box'],dict(checked=int(time.time())))
+            return
+        if report['changed']:
+            # Durable allowlist of only the old, intermediate and intended
+            # versions. A dropped response cannot turn an unknown list into ours.
+            record['sync']=journal
+            N.save(st)
+    result=ks_worker(dict(job,ticket=report['ticket'],auto=q['auto']))
+    finished=I.ks_validate(result['state'])
+    require(not finished['pending'] and finished['scope']==journal['scope'] and
+            finished['interface']==journal['interface'] and finished['auto']==q['auto'] and
+            not finished['hold'] and finished['exclusive']==q['exclusive'] and finished['parts'].keys()<=journal['parts'].keys() and
+            bool(finished['parts'])!=bool(clear or report['waiting']),I.KS_BAD)
+    with lock:
+        st=current()
+        record=st['keenetic'][ref]
+        require(record.get('sync')==(journal if report['changed'] else previous),I.KS_CHANGED)
+        if clear or (report['waiting'] and not q['auto']):record.pop('sync',None)
+        else:record['sync']=finished
+        _ks_status.pop(ref,None)
+        if not background:st['rev']+=1
+        N.save(st)
+        return dict(ok=True,rev=st['rev'],status=ks_status(record,ref),plan=report)
+
+def ks_due(st,schedule,now):
+    """Changed clients are due immediately. The periodic check catches drift."""
+    live=set()
+    for ref,record in st.get('keenetic',{}).items():
+        sync=record.get('sync',{})
+        if not sync.get('auto') or sync['hold'] or sync['pending'] or ref in st.get('paused',[]):continue
+        live.add(ref)
+        # Only saved, relevant rule changes reset this timer.
+        signature=I.ks_hash([ks_sources(st,ref),N.domain_enabled(st),st.get('endpoint'),
+                             st.get('clientEntries',{}).get(ref),record['box'],sync.get('exclusive',True)])
+        if ref not in schedule or schedule[ref][0]!=signature:
+            schedule[ref]=(signature,now)
+    for ref in set(schedule)-live:schedule.pop(ref)
+    for ref,(_,due) in sorted(schedule.items(),key=lambda row:row[1][1]):
+        if due<=now:return ref
+
+def ks_background(st,ref):
+    record=st['keenetic'][ref]
+    retry=300
+    try:
+        peers=[(addr,name) for addr,(name,key) in N.read_peers().items() if key==ref]
+        require(len(peers)==1,'Не найден однозначный клиент Amnezia.')
+        addr,name=peers[0]
+        def current():
+            fresh=N.settings()
+            require(not U.running() and not T.journal().exists() and fresh['rev']==st['rev'] and
+                    fresh.get('clientEntries',{}).get(ref)==st.get('clientEntries',{}).get(ref) and
+                    N.read_peers().get(addr)==(name,ref),I.KS_CHANGED)
+            return fresh
+        q=dict(op='keenetic_apply',address=addr,ref=ref,auto=True,
+               exclusive=record['sync'].get('exclusive',True),clear=False)
+        if ks_execute(q,current,True) is False:retry=1
+    except Exception as exc:
+        with lock:
+            if N.settings()['rev']!=st['rev']:return time.monotonic()
+        msg=str(exc) if isinstance(exc,(Reject,I.Stop)) else 'Проверка Keenetic не завершена.'
+        _ks_status[ref]=(record['box'],dict(error=msg[:200],checked=int(time.time())))
+        retry=60
+    return time.monotonic()+retry
+
+def ks_tick(schedule,pool=None,running=None):
+    if busy.locked():return
+    with lock:
+        if U.running() or T.journal().exists():return
+        st=N.settings()
+    now=time.monotonic()
+    ks_due(st,schedule,now)
+    # Keep only the latest version per client. A response for an older
+    # version cannot postpone a new change by five minutes.
+    for url,(ref,signature,future) in list((running or {}).items()):
+        if not future.done():continue
+        del running[url]
+        if ref in schedule and schedule[ref][0]==signature:
+            schedule[ref]=(signature,future.result() if not future.exception() else now+60)
+    for ref,(signature,due) in sorted(schedule.items(),key=lambda item:item[1][1]):
+        if due>now:continue
+        if pool is None:
+            schedule[ref]=(signature,ks_background(st,ref))
+            continue
+        url=st['keenetic'][ref]['url']
+        if url in running:continue
+        future=pool.submit(ks_background,st,ref)
+        running[url]=(ref,signature,future)
+        schedule[ref]=(signature,float('inf'))
+        future.add_done_callback(lambda done:_ks_changed.set())
+    return True
+
+def watch_keenetic():
+    from concurrent.futures import ThreadPoolExecutor
+    schedule={}
+    running={}
+    last=None
+    with ThreadPoolExecutor(max_workers=4,thread_name_prefix='keenetic') as pool:
+        while True:
+            _ks_changed.clear()
+            try:
+                # The event wakes this loop immediately on a successful save.
+                # The file stamp also covers restarts, restores and other edits.
+                stat=N.CONF.stat()
+                stamp=(stat.st_ino,stat.st_mtime_ns)
+                due=any(due<=time.monotonic() for _,due in schedule.values())
+                if last!=stamp or due or any(f.done() for _,_,f in running.values()):
+                    if ks_tick(schedule,pool,running):last=stamp
+            except Exception:
+                _ks_changed.wait(15)
+                continue
+            _ks_changed.wait(2)
+
+
 def manage_keenetic(q):
     require(I.keenetic_fields(q) and T.valid_ref(q['ref']) and isinstance(q['address'],str),
             'Проверьте данные клиента Keenetic.')
@@ -142,14 +364,28 @@ def manage_keenetic(q):
                 N.read_peers().get(q['address'])==(q['previous'],ref),
                 'Клиент или настройки изменились. Откройте карточку заново.')
         return st
+    if op in ('keenetic_preview','keenetic_apply','keenetic_compare'):return ks_execute(q,current)
     with lock:
         st=current()
         if op=='keenetic_store':
             access=dict(url=I.keenetic_url(q['url']),token=I.keenetic_token(q.pop('credential')))
+            prior=st.get('keenetic',{}).get(ref,{})
+            require(not prior.get('sync') or prior['url']==access['url'],
+                    'Для смены адреса сначала отключите привязку старого роутера.')
         else:
             require(ref in st.get('keenetic',{}),'Для этого клиента токен Keenetic не сохранён.')
+            if op=='keenetic_pause':
+                record=st['keenetic'][ref]
+                require(record.get('sync'),'Синхронизация ещё не настроена.')
+                record['sync']['auto']=False
+                if not record['sync']['parts'] and not record['sync']['pending']:record.pop('sync')
+                _ks_status.pop(ref,None)
+                st['rev']+=1
+                N.save(st)
+                return dict(ok=True,rev=st['rev'],status=ks_status(record,ref))
             if op=='keenetic_forget':
                 require(q['confirm']==q['previous'],'Подтвердите удаление доступа Keenetic.')
+                _ks_status.pop(ref,None)
                 del st['keenetic'][ref]
                 if not st['keenetic']:st.pop('keenetic')
                 st['rev']+=1
@@ -163,9 +399,12 @@ def manage_keenetic(q):
         st=current()
         if op=='keenetic_store':
             T.store_keenetic(st,ref,**access)
+            if prior.get('sync'):st['keenetic'][ref]['sync']=prior['sync']
+            _ks_status.pop(ref,None)
             st['rev']+=1
             N.save(st)
-        return dict(ok=True,url=access['url'],rev=st['rev'],checkedAt=int(time.time()),**counts)
+        return dict(ok=True,url=access['url'],rev=st['rev'],checkedAt=int(time.time()),
+                    status=ks_status(st['keenetic'][ref],ref),**counts)
 
 def ingress6():
     try:
@@ -588,6 +827,7 @@ def public(st):
         for client in clients:
             if client['ref'] in routers:
                 client['keenetic']=routers[client['ref']]['url']
+                client['keeneticSync']=ks_status(routers[client['ref']],client['ref'])
         if dns_watching:
             for c in clients:
                 primary=None if c.get('paused') else N.dns_primary(st,c['name'],N.gateway(st,c.get('serverId')),c['ref'])
@@ -1227,6 +1467,7 @@ def run(q):
         return result
     if op in I.KEENETIC_OPS or op in ('outbound_preview','outbound_add','outbound_refresh','xray_save','xray_remove','xray_link','xray_original','xray_pause','xray_resume','xray_test','xray_rotate','add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','update_check','update_install','addresses','domains','domain_preview','route_probe','settings_restore','restore'):
         if not busy.acquire(False): raise Reject('Уже выполняется другая операция. Повторите чуть позже.')
+        notify_routers=False
         try:
             require(not U.running(),'Идёт обновление панели. Дождитесь завершения.')
             if op in I.KEENETIC_OPS:return manage_keenetic(q)
@@ -1237,7 +1478,10 @@ def run(q):
             if op.startswith('ssh_'):return manage_ssh(q)
             if op in ('settings_restore','restore'):return restore_routes(q)
             if op=='route_probe':return route_probe(q)
-            if op in ('domains','domain_preview'):return domains(q)
+            if op in ('domains','domain_preview'):
+                result=domains(q)
+                notify_routers=op=='domains' and result.get('saved') is True
+                return result
             if op=='addresses':return I.save_endpoint(q,sys.modules[__name__])
             if op=='update_check':return U.check()
             if op=='update_install':
@@ -1247,7 +1491,9 @@ def run(q):
                     return U.start(q)
             if op=='fingerprint': return user_ssh(pinned(q,N.settings()))
             return add(q)
-        finally: busy.release()
+        finally:
+            busy.release()
+            if notify_routers:_ks_changed.set()
     with lock:
         require(not T.journal().exists(),'Дождитесь восстановления настроек.')
         st=N.settings()
@@ -1543,6 +1789,7 @@ if __name__=='__main__':
         threading.Thread(target=monitor,daemon=True).start()
         threading.Thread(target=N.watch_exits,daemon=True,name='exit-health').start()
         threading.Thread(target=N.watch_dns,daemon=True,name='dns-health').start()
+        threading.Thread(target=watch_keenetic,daemon=True,name='keenetic-sync').start()
         threading.Thread(target=refresh_subscriptions,daemon=True,name='subscriptions').start()
         threading.Thread(target=WebWatchdog().watch,daemon=True,name='web-watchdog').start()
         try:server.serve_forever()

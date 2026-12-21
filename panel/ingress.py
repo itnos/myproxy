@@ -481,7 +481,9 @@ def renew_site(c):
     finally:c.busy.release()
 
 
-KEENETIC_OPS={'keenetic_store':{'url','credential'},'keenetic_test':set(),'keenetic_forget':{'confirm'}}
+KEENETIC_OPS={'keenetic_store':{'url','credential'},'keenetic_test':set(),'keenetic_forget':{'confirm'},
+              'keenetic_preview':{'clear'},'keenetic_apply':{'clear','ticket','auto','exclusive'},
+              'keenetic_pause':set(),'keenetic_compare':set()}
 
 def keenetic_fields(q):
     return set(q)=={'op','rev','ref','previous','address'}|KEENETIC_OPS[q['op']]
@@ -525,7 +527,20 @@ def keenetic_counts(reply):
     return dict(lists=sizes[0],routes=sizes[1])
 
 def keenetic_probe(url,token):
-    """Runs under the unprivileged service user. Only fixed read-only RCI calls."""
+    def check(request,address,hostname):
+        return keenetic_counts(request([{'show':{'rc':{'object-group':{'fqdn':{}}}}},
+                                        {'show':{'rc':{'dns-proxy':{'route':{}}}}}]))
+    return keenetic_session(url,token,check)
+
+def keenetic_worker(job):
+    def run(request,address,hostname):
+        job['hosts']=sorted(set(job['hosts']+[hostname]))
+        job['ips']=sorted(set(job['ips']+[address]))
+        return ks_sync(request,job)
+    return keenetic_session(job['url'],job['token'],run)
+
+def keenetic_session(url,token,operation):
+    """Runs under the unprivileged service user. Only server-generated RCI calls."""
     import http.client, ssl
     from contextlib import closing
     from urllib.parse import urlsplit
@@ -555,27 +570,389 @@ def keenetic_probe(url,token):
                 expect(r.status==401 and any(r.getheader(k) for k in
                        ('X-NDM-Challenge','X-NDMA-Challenge','WWW-Authenticate')),
                        'По этому адресу нет запроса авторизации Keenetic. Проверьте домен и порт.')
-        query=[{'show':{'rc':{'object-group':{'fqdn':{}}}}},
-               {'show':{'rc':{'dns-proxy':{'route':{}}}}}]
-        with closing(connect()) as c:
-            c.request('POST','/rci/',body=json.dumps(query).encode(),headers={
-                **headers,'Content-Type':'application/json','X-NDMA-TKN':token,
-                'Origin':target.geturl(),'Referer':target.geturl()+'/'})
-            with c.getresponse() as r:
-                expect(r.status!=401,'Роутер отклонил токен. Проверьте его или создайте новый.')
-                expect(r.status!=403,'Роутер запретил чтение. Проверьте права токена и удалённый доступ.')
-                expect(r.status==200 and r.getheader('Content-Encoding','identity').lower()=='identity',
-                       'Не удалось прочитать настройки Keenetic. Проверьте адрес и права токена.')
-                limit=4*1024*1024
-                data=r.read(limit+1)
-                expect(len(data)<=limit and r.length in (None,0),'Получен слишком большой или неполный ответ Keenetic.')
-                return keenetic_counts(json.loads(data))
+        def request(query):
+            with closing(connect()) as c:
+                c.request('POST','/rci/',body=json.dumps(query).encode(),headers={
+                    **headers,'Content-Type':'application/json','X-NDMA-TKN':token,
+                    'Origin':target.geturl(),'Referer':target.geturl()+'/'})
+                with c.getresponse() as r:
+                    expect(r.status!=401,'Роутер отклонил токен. Проверьте его или создайте новый.')
+                    expect(r.status!=403,'Роутер запретил чтение. Проверьте права токена и удалённый доступ.')
+                    expect(r.status==200 and r.getheader('Content-Encoding','identity').lower()=='identity',
+                           'Не удалось прочитать настройки Keenetic. Проверьте адрес и права токена.')
+                    limit=4*1024*1024
+                    data=r.read(limit+1)
+                    expect(len(data)<=limit and r.length in (None,0),'Получен слишком большой или неполный ответ Keenetic.')
+                    return json.loads(data)
+        return operation(request,address,target.hostname)
     except ssl.SSLError:
         raise Stop('Не удалось проверить HTTPS. Проверьте сертификат и доменное имя роутера.') from None
     except (OSError,http.client.HTTPException):
         raise Stop('Нет связи с роутером. Проверьте домен, порт и удалённый доступ по HTTPS.') from None
     except (ValueError,RecursionError):
         raise Stop('Вместо данных Keenetic получен неверный ответ. Проверьте адрес.') from None
+
+# Sync is deliberately separate from a connection check. Only the worker has
+# network access. The browser never supplies router commands, addresses or IDs.
+KS_LIMIT=300
+KS_BAD='Проверьте данные синхронизации Keenetic.'
+KS_CHANGED='Списки или маршруты изменились. Нужна повторная проверка.'
+KS_MANUAL='Список или маршрут MyProxy изменён вручную. Сверьте его в Keenetic. Перезапись остановлена.'
+
+def ks_hash(value):
+    return hashlib.sha256(json.dumps(value,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+
+def ks_validate(state):
+    """Validate the ownership manifest both on import and before each sync."""
+    expect(type(state) is dict and set(state)-{'exclusive'}=={'scope','interface','parts','auto','hold','updated','pending'},KS_BAD)
+    legacy='exclusive' not in state
+    def valid(pattern,value):return type(value) is str and re.fullmatch(pattern,value)
+    scope=state['scope']
+    expect(valid('[0-9a-f]{16}',scope) and valid('Wireguard[0-9]{1,3}',state['interface']) and
+           type(state['auto']) is type(state['hold']) is type(state.get('exclusive',True)) is bool and type(state['updated']) is int and
+           0<=state['updated']<10**11 and type(state['parts']) is dict and len(state['parts'])<=64 and
+           (not state['pending'] or valid('[a-f0-9]{64}',state['pending'])) and type(state['pending']) is str,KS_BAD)
+    names=set()
+    for k,v in state['parts'].items():
+        expect(valid('mp-'+scope+'-[di][0-9]{2,6}',k) and type(v) is dict and
+               set(v)==({'hashes','index'} if legacy else {'hashes','index','exclusive'}) and
+               type(v.get('exclusive',True)) is bool and
+               (state['pending'] or v.get('exclusive',True)==state.get('exclusive',True)),KS_BAD)
+        no=int(k[21:])
+        expect(no>0 and k[21:]==f'{no:02d}' and no not in names,KS_BAD)
+        names.add(no)
+        expect(type(v['hashes']) is list and 1<=len(v['hashes'])<=3 and
+               all(valid('[a-f0-9]{64}',h) for h in v['hashes']) and
+               (valid('[a-f0-9]{32}',v['index']) or (state['pending'] and v['index']=='')) and
+               (state['pending'] or len(v['hashes'])==1),KS_BAD)
+    if legacy:
+        return dict(state,exclusive=True,parts={k:dict(v,exclusive=True) for k,v in state['parts'].items()})
+    return state
+
+def ks_label(key):return 'MyProxy '+key[21:]
+
+def ks_read(call):
+    """Read running and startup views, including references in other policies."""
+    paths=[(view,section,tag) for view in ('rc','sc') for section,tag in
+           (('object-group','fqdn'),('dns-proxy','route'),('ip','policy'))]
+    reply=call([{'show':{view:{section:{tag:{}}}}} for view,section,tag in paths])
+    msg='Keenetic не вернул полные списки и маршруты. Запись остановлена.'
+    expect(type(reply) is list and len(reply)==len(paths),msg)
+    values=[]
+    for row,path in zip(reply,paths):
+        for key in ('show',*path):
+            expect(isinstance(row,dict) and not row.get('error') and row.get('status')!='error' and key in row,msg)
+            row=row[key]
+        if path[-1]=='route':
+            expect(isinstance(row,list) and all(isinstance(x,dict) and isinstance(x.get('group'),str) for x in row),msg)
+        else:
+            if row==[]:row={}
+            expect(isinstance(row,dict) and all(isinstance(v,dict) for v in row.values()),msg)
+        values.append(row)
+    return tuple(values[:3]),tuple(values[3:])
+
+def ks_interface(call,job):
+    data=call([{'show':{'interface':{}}}])[0]['show']['interface']
+    rows=data.values() if isinstance(data,dict) else data
+    matches=[]
+    for item in rows:
+        if not isinstance(item,dict) or not re.fullmatch('Wireguard[0-9]{1,3}',str(item.get('id'))):continue
+        wg=item.get('wireguard') or {}
+        peers=wg.get('peer') or []
+        if isinstance(peers,dict):peers=[peers] if 'public-key' in peers else list(peers.values())
+        if (item.get('address')==job['address'] and wg.get('public-key')==job['peer'] and
+            len(peers)==1 and peers[0].get('public-key')==job['server']):
+            matches.append(item)
+    expect(len(matches)==1,'Не удалось однозначно найти VPN по адресу и ключам клиента и сервера. Проверьте профиль Keenetic.')
+    row=matches[0]
+    expect(row.get('connected') in ('yes',True) and row.get('link')=='up','Туннель на Keenetic сейчас не подключён.')
+    return row['id'],str(row.get('description') or row['id'])[:100]
+
+def ks_addresses(group):
+    rows=group.get('include',[])
+    expect(isinstance(rows,list) and all(isinstance(v,dict) and set(v)=={'address'} and
+           isinstance(v['address'],str) for v in rows),'Неизвестный формат списка Keenetic. Проверьте его вручную.')
+    return [v['address'] for v in rows]
+
+def ks_parts(snapshot,owned,interface):
+    """Do not infer ownership from a name. Check content, route and other uses."""
+    groups,routes,policies=snapshot
+    other=[r for r in routes if r['group'] not in owned]
+    foreign=ks_hash([{k:v for k,v in groups.items() if k not in owned},other,policies])
+    policy_text=json.dumps(policies)
+    parts={}
+    for k in owned:
+        rows=[row for row in routes if row['group']==k]
+        expect(k not in policy_text and len(rows)<=1,KS_MANUAL)
+        if k not in groups:
+            expect(not rows,KS_MANUAL)
+            continue
+        group=groups[k]
+        expect(set(group)=={'description','include'} and group['description']==ks_label(k),KS_MANUAL)
+        values=ks_addresses(group)
+        expect(0<len(values)<=KS_LIMIT and len(set(values))==len(values),KS_MANUAL)
+        index=''
+        if rows:
+            row=rows[0]
+            index=row.get('index')
+            expect(isinstance(index,str) and re.fullmatch('[a-f0-9]{32}',index) and
+                   sum(r.get('index')==index for r in routes)==1 and
+                   set(row)<={'group','interface','auto','reject','comment','index','disable','gateway'} and
+                   row.get('interface')==interface and row.get('auto') is True and
+                   row.get('reject',False) is owned[k]['exclusive'] and
+                   not any(row.get(f) for f in ('disable','comment','gateway')),KS_MANUAL)
+        parts[k]=dict(hashes=[ks_hash(sorted(values))],index=index,exclusive=owned[k]['exclusive'])
+    return foreign,parts
+
+def ks_owned(pair,sync):
+    parts=sync['parts']
+    found=[]
+    for view in pair:
+        foreign,seen=ks_parts(view,parts,sync['interface'])
+        if sync['pending']:
+            # Recovery requires a fresh manual preview. A different baseline
+            # is safe only once all intervening edits have been saved and
+            # each remaining managed part still passes the interrupted plan.
+            expect(sync['pending']==foreign or pair[0]==pair[1],KS_CHANGED)
+            for key,row in seen.items():
+                original=parts[key]
+                expect(row['hashes'][0] in original['hashes'] and
+                       (not original['index'] or not row['index'] or row['index']==original['index']),KS_MANUAL)
+        else:
+            expect(seen==parts,KS_MANUAL)
+        found.append(seen)
+    if not sync['pending']:
+        expect(pair[0]==pair[1],'На Keenetic есть несохранённые правки списков или маршрутов. Сначала завершите их в панели роутера.')
+    return found[0]
+
+def ks_split(wanted,old):
+    # Keep stable slots and order. Do not temporarily exceed the editor limit.
+    n=(len(wanted)+KS_LIMIT-1)//KS_LIMIT
+    retained={k:[v for v in rows if v in wanted] for k,rows in old.items()}
+    keys=sorted(old,key=lambda k:(-len(retained[k]),k))[:n]
+    occupied={v for k in keys for v in retained[k]}
+    rest=sorted(wanted-occupied)
+    keep={}
+    for k in keys:
+        rows=retained[k]
+        take=min(KS_LIMIT-len(rows),len(rest))
+        if len(old[k])+take>KS_LIMIT:
+            # A full part requires a verified replacement before retiring it.
+            rest.extend(rows)
+            continue
+        keep[k]=rows+rest[:take]
+        rest=rest[take:]
+    return keep,[rest[i:i+KS_LIMIT] for i in range(0,len(rest),KS_LIMIT)]
+
+def ks_is_ip(value):
+    return re.fullmatch(r'[0-9./]+',value) is not None
+
+def ks_access_warnings(wanted,hosts,ips):
+    # Inform only. No entry is dropped, even if it covers a management address.
+    hits={v for v in wanted['d'] if any(h==v or h.endswith('.'+v) for h in hosts)}
+    for value in wanted['i']:
+        net=ip.ip_network(value)
+        if any(ip.ip_address(a) in net for a in ips):hits.add(value)
+    return sorted(hits)
+
+def ks_conflicts(job,snapshot):
+    """Optional, read-only report. Never called to build or apply a plan."""
+    import bisect
+    own=(job['sync'] or {}).get('parts',{})
+    domains=set()
+    networks=set()
+    for source in job['sources']:
+        for value in source['domains']:
+            if ks_is_ip(value):networks.add(ip.ip_network(value))
+            else:domains.add(value)
+    # Compare parent/subdomain coverage and CIDR overlap without expanding ranges.
+    def suffixes(name):
+        labels=name.split('.')
+        return ('.'.join(labels[i:]) for i in range(len(labels)-1))
+    parents={s for name in domains for s in suffixes(name)}
+    nets=sorted(ip.collapse_addresses(networks))
+    starts=[int(n.network_address) for n in nets]
+    def match(raw):
+        try:net=ip.ip_network(raw,strict=False)
+        except ValueError:
+            try:name=raw.lower().rstrip('.').removeprefix('*.').encode('idna').decode('ascii')
+            except UnicodeError:return False
+            return name in parents or any(s in domains for s in suffixes(name))
+        if net.version!=4:return False
+        i=bisect.bisect_right(starts,int(net.broadcast_address))
+        return i>0 and nets[i-1].overlaps(net)
+    rows=[]
+    remaining=90000
+    total=0
+    for key,group in snapshot[0].items():
+        if key in own:continue
+        addresses=group.get('include',[])
+        expect(type(addresses) is list,KS_BAD)
+        hits=set()
+        for entry in addresses:
+            expect(isinstance(entry,dict) and isinstance(entry.get('address'),str),KS_BAD)
+            value=entry['address']
+            if match(value):hits.add(value)
+        if not hits:continue
+        total+=1
+        label=str(group.get('description') or key)[:120]
+        remaining-=len(json.dumps(label))+64
+        if remaining<=0:continue
+        row=dict(name=label,count=len(hits),values=[])
+        for value in sorted(hits):
+            remaining-=len(json.dumps(value))+2
+            if remaining<0:break
+            row['values'].append(value)
+        rows.append(row)
+    return dict(matches=rows,total=total)
+
+def ks_plan(job,pair,interface,title):
+    groups,routes,policies=pair[0]
+    sync=ks_validate(job['sync'] or dict(scope=job['scope'],interface=interface,parts={},auto=False,
+                                        hold=False,exclusive=True,updated=0,pending=''))
+    expect(sync['interface']==interface,'Привязанный VPN-интерфейс изменился. Проверьте подключение и имя интерфейса.')
+    current=ks_owned(pair,sync)
+    exclusive=job.get('exclusive',sync['exclusive'])
+    expect(type(exclusive) is bool,KS_BAD)
+    # The desired set comes entirely from this client's active rules. An
+    # identical entry in another router group must survive removal of that group.
+    wanted={'d':set(),'i':set()}
+    sources=[]
+    for src in job['sources']:
+        has_names=False
+        for value in src['domains']:
+            kind='i' if ks_is_ip(value) else 'd'
+            wanted[kind].add(value)
+            if kind=='d':has_names=True
+        sources.append(dict(name=src['name'],personal=src['personal'],count=len(src['domains']),
+                            wider=has_names and not src['subdomains']))
+    warnings=ks_access_warnings(wanted,job['hosts'],job['ips'])
+
+    reserved=set()
+    for view in pair:
+        for k,g in view[0].items():
+            m=re.fullmatch(r'myproxy +([0-9]{1,64})',str(g.get('description') or k).strip().casefold())
+            if m:reserved.add(int(m[1]))
+    reserved.update(int(k[21:]) for k in sync['parts'])
+    old={k:ks_addresses(groups[k]) for k in current}
+    desired={}
+    no=1
+    for kind in ('d','i'):
+        # A change of route mode uses a fresh, verified group before the
+        # previous route is retired. There is no delete-then-recreate window.
+        reusable={k:v for k,v in old.items() if k[20]==kind and current[k]['exclusive']==exclusive}
+        keep,new=ks_split(wanted[kind],reusable)
+        desired.update(keep)
+        for values in new:
+            while True:
+                key=f"mp-{sync['scope']}-{kind}{no:02d}"
+                if no not in reserved and all(key not in view[0] for view in pair) and key not in json.dumps(policies) and not any(r['group']==key for r in routes):
+                    break
+                no+=1
+            desired[key]=values
+            reserved.add(no)
+    adding,linking,trimming,unlinking,removing=[],[],[],[],[]
+    pending={}
+    parts=[]
+    for k in sorted(set(old)|set(desired),key=lambda k:int(k[21:])):
+        before,after=set(old.get(k,[])),set(desired.get(k,[]))
+        index=current.get(k,{}).get('index','')
+        extra=sorted(after-before)
+        drop=sorted(before-after)
+        if extra:
+            group={'include':[{'address':v} for v in extra]}
+            if not before:group['description']=ks_label(k)
+            adding.append({'object-group':{'fqdn':{k:group}}})
+        if after and not index:
+            route=dict(group=k,interface=interface,auto=True)
+            if exclusive:route['reject']=True
+            linking.append({'dns-proxy':{'route':route}})
+        if not after:
+            if index:unlinking.append({'dns-proxy':{'route':[{'index':index,'no':True}]}})
+            removing.append({'object-group':{'fqdn':[{'name':k,'no':True}]}})
+        elif drop:
+            trimming.append({'object-group':{'fqdn':{k:{'include':[{'address':v,'no':True} for v in drop]}}}})
+        hashes=list(dict.fromkeys(ks_hash(sorted(x)) for x in (before,before|after,after) if x))
+        pending[k]=dict(hashes=hashes,index=index,exclusive=current[k]['exclusive'] if before else exclusive)
+        action='remove' if not after else 'create' if not before else 'update' if extra or drop or not index else 'keep'
+        parts.append(dict(name=ks_label(k),count=len(after),action=action,added=len(extra),removed=len(drop),kind=k[20]))
+    # Include the saved view in recovery if an earlier request lost its reply.
+    for k,v in ks_parts(pair[1],sync['parts'],interface)[1].items():
+        item=pending.setdefault(k,v)
+        item['hashes']=list(dict.fromkeys(v['hashes']+item['hashes']))
+    foreign=ks_parts(pair[0],pending,interface)[0]
+    expect(ks_parts(pair[1],pending,interface)[0]==foreign,KS_CHANGED)
+    journal=ks_validate(dict(sync,pending=foreign,parts=pending,exclusive=exclusive))
+    ticket=ks_hash([job['ref'],job['rev'],job['url'],job['address'],job['peer'],job['server'],job['sources'],
+                    job['clear'],job['sync'],interface,exclusive,desired,pair])
+    changed=bool(adding or linking or trimming or unlinking or removing or sync['pending'])
+    # Deleting the last matching rule also cleans up its routes, without
+    # unbinding the router. A suspended routing service is not a deletion.
+    waiting=not desired and not job['clear']
+    allowed=not waiting or not (sync['parts'] or sync['pending']) or job['rulesEnabled']
+    report=dict(interface=interface,title=title,ip=job['address'],gateway=job['gateway'],sources=sources,parts=parts,
+                domains=len(wanted['d']),ips=len(wanted['i']),access=warnings,changed=changed,ticket=ticket,
+                exclusive=exclusive,waiting=waiting,canApply=allowed)
+    return report,journal,old,desired,(adding,linking,trimming,unlinking,removing)
+
+def ks_write(call,commands):
+    def success(obj):
+        if isinstance(obj,list):return all(success(v) for v in obj)
+        if not isinstance(obj,dict):return True
+        return not obj.get('error') and obj.get('status') not in ('error','failure','failed') and obj.get('level') not in ('error','critical') and all(success(v) for v in obj.values())
+    reply=call(commands)
+    expect(isinstance(reply,list) and len(reply)==len(commands) and all(isinstance(x,dict) for x in reply) and success(reply),
+           'Keenetic не подтвердил изменение. Повторите проверку в карточке клиента.')
+
+def ks_sync(call,job):
+    interface,title=ks_interface(call,job)
+    pair=ks_read(call)
+    if job.get('compare'):
+        return ks_conflicts(job,pair[0])
+    report,journal,old,desired,steps=ks_plan(job,pair,interface,title)
+    if not job.get('ticket'):
+        if job.get('alternatives') and not job['clear']:
+            alternate=ks_plan(dict(job,exclusive=not report['exclusive']),pair,interface,title)[0]
+            report['alternate']={k:alternate[k] for k in ('parts','ticket','changed','exclusive')}
+        return dict(report=report,journal=journal)
+    expect(report['canApply'] and job['ticket']==report['ticket'],KS_CHANGED)
+    old_keys=set(old)
+    new_keys=set(desired)
+    keep_both={k:set(old.get(k,()))|set(desired.get(k,())) for k in old_keys|new_keys}
+    before_routes={k for k,v in ks_owned(pair,ks_validate(job['sync'] or journal)).items() if v['index']}
+    removing=old_keys-new_keys
+    expected_members=[keep_both,keep_both,dict(desired,**{k:old[k] for k in removing}),dict(desired,**{k:old[k] for k in removing}),desired]
+    expected_routes=[before_routes,before_routes|new_keys,before_routes|new_keys,new_keys,new_keys]
+    def validate(snapshot,members,selected):
+        foreign,parts=ks_parts(snapshot,journal['parts'],interface)
+        expect(foreign==journal['pending'] and set(parts)==set(members),KS_CHANGED)
+        for k,part in parts.items():
+            idx=journal['parts'][k]['index']
+            expect(part['hashes']==[ks_hash(sorted(members[k]))] and bool(part['index'])==(k in selected) and
+                   (not idx or not part['index'] or idx==part['index']),KS_CHANGED)
+        return parts
+    for operations,members,selected in zip(steps,expected_members,expected_routes):
+        if not operations:continue
+        # Compare immediately before each write, including the original order of
+        # every unrelated route. Never delete by label, group prefix or position.
+        expect(ks_interface(call,job)[0]==interface and ks_read(call)==pair,KS_CHANGED)
+        ks_write(call,operations)
+        pair=ks_read(call)
+        validate(pair[0],members,selected)
+        expect(ks_parts(pair[1],journal['parts'],interface)[0]==journal['pending'],KS_CHANGED)
+    final=validate(pair[0],desired,new_keys)
+    if report['changed'] and pair[0]!=pair[1]:
+        expect(ks_interface(call,job)[0]==interface and ks_read(call)==pair,KS_CHANGED)
+        ks_write(call,[{'system':{'configuration':{'save':{}}}}])
+        for delay in (0.25,0.75,1.5):
+            time.sleep(delay)
+            pair=ks_read(call)
+            if pair[0]==pair[1]:break
+        expect(pair[0]==pair[1] and validate(pair[0],desired,new_keys)==final,
+               'Не подтверждено сохранение Keenetic. Проверьте списки повторно.')
+    state=ks_validate(dict(journal,parts=final,pending='',hold=False,auto=job['auto'],updated=int(time.time())))
+    return dict(state=state)
+
 
 def maintain_port(st):
     import network as N
@@ -586,6 +963,12 @@ def maintain_port(st):
         set_port(N.OUTSIDE)
         raise
 if __name__=='__main__':
+    if sys.argv[1:]==['--keenetic-sync']:
+        try:result=keenetic_worker(json.load(sys.stdin))
+        except Stop as e:result={'error':str(e)}
+        except Exception:result={'error':'Не удалось сверить данные Keenetic. Проверьте настройки и соединение.'}
+        print(json.dumps(result))
+        sys.exit(0)
     if sys.argv[1:]==['--keenetic-test']:
         try:result=keenetic_probe(**json.load(sys.stdin))
         except Stop as e:result={'error':str(e)}

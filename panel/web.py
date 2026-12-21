@@ -376,6 +376,10 @@ def send_control(q):
             s.sendall(json.dumps(q,ensure_ascii=False).encode()+b'\n')
             for field in ('password','credential','keyPass','source'):q.pop(field,None)
             with s.makefile('rb') as stream: answer=json.loads(stream.readline(13*1024*1024 if q['op'] in ('export','restore','preview','clients_preview') else 500000))
+        # Router-wide counts are for the local diagnostic tool only.
+        if q['op'] in ('keenetic_test','keenetic_store'):
+            answer.pop('lists',None)
+            answer.pop('routes',None)
         return jsonify(answer),400 if answer.get('error') else 200
     except Exception:
         return err('Служба маршрутов недоступна. Состояние можно проверить после обновления.',503)
