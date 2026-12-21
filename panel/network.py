@@ -377,6 +377,7 @@ class ClientUsage:
         return self.records[ref]
     def rekey(self,ref,new_ref):
         with self.sample,self.lock:
+            if history is not None and new_ref:history.replace_client(ref,new_ref)
             old=self.records.pop(ref,None)
             if not old:return
             if new_ref:
@@ -409,6 +410,7 @@ class ClientUsage:
         # Serialize periodic and user-requested reads so older counters cannot
         # arrive out of order and be mistaken for a reset.
         with self.sample:
+            paths=history.plain if history is not None else None
             traffic=_peer_stats('transfer',2)
             times=_peer_stats('latest-handshakes',1)
             measured={}
@@ -417,6 +419,8 @@ class ClientUsage:
                 last=times.get(key,(None,))[0]
                 self.amnezia(ref,traffic.get(key),last)
                 measured[ref]=(key in traffic,last)
+            if paths is not None and history is not None:
+                history.native({_ref(k):v for k,v in traffic.items()},paths)
             # Для фонового чтения нужны только результаты последнего замера, без ключей.
             self.latest=(int(time.time()),measured)
             return traffic,times
@@ -493,18 +497,181 @@ class ExitUsage:
         put(p,raw)
 exit_usage=ExitUsage()
 
+# Independent of routes.json and the lifetime counters. Never query live
+# connections or hold the routing lock on behalf of a graph request.
+history=None
+
+def traffic_keys(st):
+    return {**{'exit'+str(n):exit_usage.key(int(n),row) for n,row in st['nodes'].items()},
+            'exit'+str(DIRECT):'direct'}
+
+class TrafficHistory:
+    """Sparse UTC minutes. A sample exists even during a measured idle minute."""
+    def __init__(self,path):
+        self.path=path
+        self.lock=threading.Lock()
+        self.writer=threading.Lock()
+        self.pending={}
+        self.moves=[]
+        self.plain={}
+        self.raw={}
+        self.error=False
+        self.ready=False
+        self.partial=False
+
+    def add(self,ref,key,up,down):
+        if (not up and not down) or not ref:return
+        if min(up,down)<0 or max(up,down)>2**60:return
+        with self.lock:
+            self._add(int(time.time())//60,ref,key,up,down)
+
+    def _add(self,m,ref,key,up,down):
+        # A failed disk or an unbounded number of pairs must not exhaust RAM.
+        if key=='other':self.partial=True
+        k=(m,ref,key)
+        if len(self.pending)>=50000 and k not in self.pending:
+            self.partial=True
+            return
+        pair=self.pending.setdefault(k,[0,0])
+        pair[0]+=down
+        pair[1]+=up
+
+    def replace_client(self,ref,new):
+        if ref!=new:
+            with self.lock:
+                self.moves.append((ref,new))
+                self.raw.pop(ref,None)
+
+    def ordinary(self,paths):
+        # Only AFTER a successful classifier commit. No domain traffic can
+        # be counted here as well as in the connection event stream.
+        with self.lock:
+            if self.plain!=paths:
+                for ref in list(self.raw):
+                    if self.plain.get(ref)!=paths.get(ref):
+                        self.raw.pop(ref)
+                        self.partial=True
+                self.plain=paths
+
+    def native(self,counters,expected=None):
+        # Without a site router, a peer has exactly one allowed gateway.
+        # Never charge a new exit with the lifetime total or a delta across
+        # a policy change, peer reset or loss of the previous measurement.
+        now=int(time.time())
+        with self.lock:
+            # A route may have switched while we were querying WireGuard.
+            if expected is not None and expected is not self.plain:
+                self.partial=True
+                return
+            for ref,key in self.plain.items():
+                if ref not in counters:
+                    self.partial=True
+                    self.raw.pop(ref,None)
+                    continue
+                up,down=counters[ref]
+                prior=self.raw.get(ref)
+                self.raw[ref]=(up,down,now)
+                if not prior:continue
+                a,b,t=prior
+                if up<a or down<b or not 0<=now-t<=45:
+                    self.partial=True
+                elif up!=a or down!=b:
+                    self._add(now//60,ref,key,up-a,down-b)
+
+    def flush(self,partial=False):
+        # A single writer, no disk access from traffic forwarding threads.
+        with self.writer:
+            now=int(time.time())
+            minute=now//60
+            with self.lock:
+                batch,self.pending=self.pending,{}
+                moves,self.moves=self.moves,[]
+                partial,self.partial=partial or self.partial,False
+            try:
+                import sqlite3,contextlib
+                fd=os.open(self.path,os.O_CREAT|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+                try:os.fchmod(fd,0o600)
+                finally:os.close(fd)
+                with contextlib.closing(sqlite3.connect(self.path,timeout=.5)) as db,db:
+                    db.execute('PRAGMA secure_delete=ON')
+                    db.execute('CREATE TABLE IF NOT EXISTS minutes(m INTEGER PRIMARY KEY, at INTEGER, partial INTEGER)')
+                    db.execute('CREATE TABLE IF NOT EXISTS bytes(m INTEGER, client TEXT, node TEXT, down INTEGER, up INTEGER, '
+                               'PRIMARY KEY(m,client,node)) WITHOUT ROWID')
+                    for table in ('minutes','bytes'):
+                        db.execute('DELETE FROM '+table+' WHERE m<? OR m>?',(minute-1439,minute))
+                    db.execute('INSERT INTO minutes VALUES(?,?,?) ON CONFLICT(m) DO UPDATE SET at=excluded.at, '
+                               'partial=max(partial,excluded.partial)',(minute,now,int(partial)))
+                    merge=' ON CONFLICT(m,client,node) DO UPDATE SET down=down+excluded.down, up=up+excluded.up'
+                    db.executemany('INSERT INTO bytes VALUES(?,?,?,?,?)'+merge,
+                                   ((*k,*v) for k,v in batch.items() if minute-1439<=k[0]<=minute))
+                    for old,new in moves:
+                        db.execute('INSERT INTO bytes SELECT m,?,node,down,up FROM bytes WHERE client=?'+merge,(new,old))
+                        db.execute('DELETE FROM bytes WHERE client=?',(old,))
+                self.ready=True
+                self.error=False
+            except Exception:
+                with self.lock:
+                    self.partial=True
+                    self.moves[:0]=moves
+                    for (m,ref,key),(d,u) in batch.items():
+                        if minute-1439<=m<=minute:self._add(m,ref,key,u,d)
+                if not self.error:print('MyProxy: не удалось записать историю трафика',flush=True)
+                self.error=True
+
+    def chart(self,period,client,node):
+        if not self.ready or self.error:return None
+        import sqlite3,contextlib
+        step,count=(1,60) if period=='hour' else (60,24)
+        end=int(time.time())//60+1
+        start=end-step*count
+        bins=[None]*count
+        quality=[0]*count
+        at=0
+        first=end
+        try:
+            with contextlib.closing(sqlite3.connect(self.path.as_uri()+'?mode=ro',uri=True,timeout=.4)) as db:
+                db.execute('BEGIN')
+                for m,ts,bad in db.execute('SELECT m,at,partial FROM minutes WHERE m>=? AND m<?',(start,end)):
+                    i=(m-start)//step
+                    bins[i]=[0,0]
+                    quality[i]+=int(not bad)
+                    at=max(at,ts)
+                    first=min(first,m)
+                sql='SELECT (m-?)/?,sum(down),sum(up) FROM bytes WHERE m>=? AND m<?'
+                args=[start,step,start,end]
+                if client:
+                    sql+=' AND client=?'
+                    args.append(client)
+                if node:
+                    sql+=' AND node=?'
+                    args.append(node)
+                for i,d,u in db.execute(sql+' GROUP BY 1',args):
+                    bins[i]=[d,u]
+        except (ValueError,OSError,sqlite3.Error):return None
+        return dict(at=at,start=start*60,since=first*60,step=step*60,bins=bins,
+                    partial=[i for i,b in enumerate(bins) if b is not None and
+                             quality[i]<start+(i+1)*step-max(first,start+i*step)])
+
 
 def watch_usage():
     while True:
+        partial=False
         try:
             usage.poll()
             usage.flush()
         except Exception:
+            partial=True
             print('MyProxy: client counters unavailable',flush=True)
         try:health.flush_history()
         except Exception:pass
         try:exit_usage.poll()
         except Exception:pass
+        if history is not None:
+            try:
+                missing=any(p is not None and not (m and m.ready)
+                            for p,m in ((_domain_proc,_domain_meter),(_xray_proc,_xray_meter)))
+                history.flush(partial or missing)
+            except Exception:pass
         time.sleep(10)
 
 
@@ -1275,7 +1442,8 @@ def dns_primary(st,name,primary,ref=None):
 
 class SwitchPlan:
     """Неизменяемые ограничения sing-box и отдельно выбор внутри каждого списка."""
-    def __init__(self):
+    def __init__(self,metered=False):
+        self.metered=metered
         self.groups={}
         self.selected={}
         self.tags={}
@@ -1284,6 +1452,11 @@ class SwitchPlan:
         self.http=set()
         self.limited=False
         self.dns={}
+    def owner(self,ref):
+        # A private SOCKS hand-off can pick either of two exits after
+        # sing-box has finished routing. Distinguish owners of the same
+        # rule without changing the candidates, priority or chosen exit.
+        return ref+'-' if self.metered and ref and re.fullmatch('[0-9a-f]{24}',ref) else ''
     def select(self,slot,options,value):
         allowed=sorted(set(options)-{'closed'})
         if not allowed:return 'closed'
@@ -1311,11 +1484,13 @@ class SwitchPlan:
                 # Сомнительное имя всегда передаём проверяющему процессу.
                 # Закрытый шлюз обозначен None и не разрешает обход через панель.
                 stem='ech-unknown-' if unknown else 'ech-'
-                stem+=str(DIRECT)+'-'
+                ident=self.owner(ref)
+                stem+=ident+str(DIRECT)+'-'
                 guards={stem+str(n) for n in (*primary,None)}
                 self.guards.update(guards)
                 options.update(guards)
                 slot=('guard',slot,prefix)
+                if ident:slot+=ident,
             else:
                 options.add('exit'+str(DIRECT))
                 self.exits.add(DIRECT)
@@ -1335,6 +1510,14 @@ class SwitchPlan:
         return json.dumps(model,separators=(',',':'))
 
 def domain_config(st,peers,plan=None):
+    if plan and plan.metered:
+        try:return _domain_config(st,peers,plan)
+        except DomainError:
+            # Expanded labels must never reduce the existing limits.
+            plan.__init__(False)
+    return _domain_config(st,peers,plan)
+
+def _domain_config(st,peers,plan):
     st=snapshot(st)
     d=separate_routes(domain_settings(st['domainRouting']))
     choices=assignments(st,peers)
@@ -1347,7 +1530,9 @@ def domain_config(st,peers,plan=None):
     exits=set();rules=[];guards=set()
     guard=d['enabled'] and d.get('ech',True)
     reject=dict(action='reject',method='drop')
+    expanded=0
     def routes(target,who='',slot=None,**match):
+        nonlocal expanded
         sources={}
         for addr,client in permitted.items():
             if who and peers[addr][1]!=who:continue
@@ -1359,6 +1544,11 @@ def domain_config(st,peers,plan=None):
             if plan and target!='block':
                 n=plan.route(st,slot,target,peers[addr][0],client,n,guard,not match,peers[addr][1])
             sources.setdefault(n,[]).append(addr+'/32')
+        if plan and plan.metered and guard and (target=='direct' or direct_reserve(target)):
+            # Keep room for the panel's local rules as well as selector
+            # metadata. Fall back to shared labels before expanding JSON.
+            expanded+=(len(json.dumps(match,separators=(',',':')))+160)*len(sources)
+            if expanded>1_500_000:raise DomainError('Слишком много меток учёта.')
         for n,addresses in sources.items():
             action=reject
             if isinstance(n,str):
@@ -1396,7 +1586,9 @@ def domain_config(st,peers,plan=None):
         for addr,client in permitted.items():
             pair=tuple(route_node(st,d[k],client,k) for k in ('confirmed','unknown'))
             if pair[0]==pair[1] and not plan:continue
-            tag='http-ip-'+str(pair[0])+'-'+str(pair[1])
+            ident=plan.owner(peers[addr][1]) if plan else ''
+            stem='http-ip-'+ident
+            tag=stem+str(pair[0])+'-'+str(pair[1])
             if plan:
                 # HTTP проверяет числовой Host. Допускаются только пары
                 # из двух настроенных множеств, никогда прямой DNS.
@@ -1406,18 +1598,21 @@ def domain_config(st,peers,plan=None):
                     ids=gateway_ids(classify(name,st,peers[addr][1])) if t=='client' else target_nodes(t)
                     return (*ids,None)
                 confirmed,unknown=values(d['confirmed']),values(d['unknown'])
-                choices={'http-ip-'+str(i)+'-'+str(j) for i in confirmed for j in unknown if i!=j}
+                choices={stem+str(i)+'-'+str(j) for i in confirmed for j in unknown if i!=j}
                 common=set(confirmed).intersection(unknown)-{None}
                 choices.update('exit'+str(n) for n in common)
                 if pair[0]==pair[1]:tag='closed' if pair[0] is None else 'exit'+str(pair[0])
                 # Одной паре списков из 32 серверов хватает места целиком.
                 # Не создаём неограниченное число обработчиков на всех клиентов.
                 if len(plan.http | choices)>1200:
+                    if plan.metered:raise DomainError('Слишком много меток учёта.')
                     plan.limited=True
                     choices={tag}
                 plan.http.update(v for v in choices if v.startswith('http-ip-'))
                 plan.exits.update(common)
-                tag=plan.select(('http',client_exit(name,st,peers[addr][1])),choices,tag)
+                slot=('http',client_exit(name,st,peers[addr][1]))
+                if ident:slot+=ident,
+                tag=plan.select(slot,choices,tag)
             groups.setdefault(tag,[]).append(addr+'/32')
         for tag,addresses in groups.items():
             rules.append(dict(network='tcp',protocol='http',source_ip_cidr=sorted(addresses),
@@ -1428,6 +1623,7 @@ def domain_config(st,peers,plan=None):
     routes(d['unknown'],slot='unknown')
     rules.append(reject)
     if plan:
+        if plan.metered and len(plan.guards)+len(plan.http)>1200:raise DomainError('Слишком много меток учёта.')
         guards.update(plan.guards)
         exits.update(plan.exits)
         outs.insert(0,dict(tag='closed',type='block'))
@@ -1445,6 +1641,8 @@ def domain_config(st,peers,plan=None):
              mtu=1376,stack='gvisor',auto_route=False)
     conf=dict(log=dict(disabled=True),inbounds=[tun],outbounds=outs,route=dict(rules=rules))
     raw=json.dumps(conf,sort_keys=True,separators=(',',':'))
+    if plan and plan.metered and expanded and len(raw)>1_500_000:
+        raise DomainError('Слишком много меток учёта.')
     domain_check(len(raw)<=4_000_000,'Эти списки повторяются в слишком многих правилах. Сократите их или задайте общее правило.')
     return raw,permitted,bool(guards) or DIRECT in exits or bool(permitted and d['confirmed']=='direct')
 
@@ -1848,6 +2046,19 @@ def http_worker():
     sys.path.append('/usr/lib/python3/dist-packages')
     settings=json.load(sys.stdin)
     passwords=settings['routes']
+    # One non-blocking pipe to the parent. Only integers ever leave the
+    # worker. There is no database, network request or await in the meter.
+    stats={(name,node):[i,0,0] for i,(name,node) in enumerate(settings.get('meters',()))}
+    def report():
+        for pair in stats.values():
+            i,up,down=pair
+            if not (up or down):continue
+            try:os.write(1,f'{i} {up} {down}\n'.encode('ascii'))
+            except BlockingIOError:break
+            except OSError:
+                stats.clear()
+                return
+            pair[1]=pair[2]=0
     parent=os.getppid()
     active=0
     # Each connection uses two file descriptors plus room for the listener,
@@ -1901,14 +2112,14 @@ def http_worker():
             if await read((await read(1))[0])!=b'sp.udp-over-tcp.arpa':return
             await read(2)
             writer.write(b'\x05\x00\x00\x01'+b'\0'*6)
-            return None,0,yes,no,guard
+            return None,0,yes,no,name
         if request!=b'\x05\x01\x00\x01':return
         addr=public_v4(str(ip.IPv4Address(await read(4))))
         port=int.from_bytes(await read(2),'big')
         if port in (0,53):return
         writer.write(b'\x05\x00\x00\x01'+b'\0'*6)
-        return addr,port,yes,no,guard
-    async def datagrams(reader,writer,direct,gateway,unknown):
+        return addr,port,yes,no,name
+    async def datagrams(reader,writer,direct,gateway,unknown,name):
         # Local authenticated sing-box UDP-over-TCP v1 framing. A flow
         # cannot change its destination or upgrade a protected path to direct.
         loop=asyncio.get_running_loop()
@@ -1927,6 +2138,7 @@ def http_worker():
         allowed=not web or (not unknown and clear_quic(packet))
         node=direct if allowed else gateway
         if node is None:return
+        counter=stats.get((name,node))
         sock=bound_socket(node,socket.SOCK_DGRAM)
         async def uplink():
             while True:
@@ -1940,15 +2152,18 @@ def http_worker():
                     if data[0]&0xf0==entry[0] and not clear_quic(data):
                         if not web or not clear_quic(data,packet):return
                 await loop.sock_sendall(sock,data)
+                if counter:counter[1]+=len(data)
         async def downlink():
             while True:
                 data=await asyncio.wait_for(loop.sock_recv(sock,65535),90)
                 writer.write(dest+len(data).to_bytes(2,'big')+data)
                 await asyncio.wait_for(writer.drain(),10)
+                if counter:counter[2]+=len(data)
         tasks=[]
         try:
             await loop.sock_connect(sock,peer)
             await loop.sock_sendall(sock,packet)
+            if counter:counter[1]+=len(packet)
             tasks=[asyncio.create_task(uplink()),asyncio.create_task(downlink())]
             await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
         finally:
@@ -1956,12 +2171,13 @@ def http_worker():
             if tasks:await asyncio.gather(*tasks,return_exceptions=True)
             sock.close()
 
-    async def copy(reader,writer):
+    async def copy(reader,writer,counter,direction):
         while True:
             data=await asyncio.wait_for(reader.read(65536),60)
             if not data:break
             writer.write(data)
             await asyncio.wait_for(writer.drain(),30)
+            if counter:counter[direction]+=len(data)
         if writer.can_write_eof():writer.write_eof()
     async def handle(reader,writer):
         nonlocal active
@@ -1974,11 +2190,11 @@ def http_worker():
         try:
             args=await asyncio.wait_for(accept(reader,writer),4)
             if not args:return
-            addr,port,yes,no,guard=args
-            if guard:
-                unknown=guard.startswith('ech-unknown-')
+            addr,port,yes,no,name=args
+            if name.startswith('ech-'):
+                unknown=name.startswith('ech-unknown-')
                 if not addr:
-                    await datagrams(reader,writer,yes,no,unknown)
+                    await datagrams(reader,writer,yes,no,unknown,name)
                     return
                 clear,header=await inspect_stream(reader)
                 node=yes if clear and not (unknown and header[:1]==b'\x16') else no
@@ -1986,8 +2202,10 @@ def http_worker():
                 upstream,remote=await asyncio.wait_for(connect(node,addr,port),10)
                 remote.write(header)
                 await asyncio.wait_for(remote.drain(),10)
-                tasks.append(asyncio.create_task(copy(reader,remote)))
-                await copy(upstream,writer)
+                counter=stats.get((name,node))
+                if counter:counter[1]+=len(header)
+                tasks.append(asyncio.create_task(copy(reader,remote,counter,1)))
+                await copy(upstream,writer,counter,2)
                 return
             try:
                 header=await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'),3)
@@ -2001,9 +2219,11 @@ def http_worker():
             upstream,remote=await asyncio.wait_for(connect(node,addr,port),10)
             remote.write(checked if checked is not None else header)
             await asyncio.wait_for(remote.drain(),10)
+            counter=stats.get((name,node))
+            if counter:counter[1]+=len(checked if checked is not None else header)
             if checked is None:
-                tasks.append(asyncio.create_task(copy(reader,remote)))
-            await copy(upstream,writer)
+                tasks.append(asyncio.create_task(copy(reader,remote,counter,1)))
+            await copy(upstream,writer,counter,2)
         except (OSError,ValueError,EOFError,DomainError,asyncio.TimeoutError,ConnectionError):
             pass
         finally:
@@ -2028,18 +2248,33 @@ def http_worker():
                 bound_socket(node).close()
         server=await asyncio.start_server(handle,'127.0.0.1',0,limit=_HTTP_LIMIT)
         print(server.sockets[0].getsockname()[1],flush=True)
+        if stats:
+            try:os.set_blocking(1,False)
+            except OSError:stats.clear()
         async with server:
             while os.getppid()==parent and parent!=1:
                 await asyncio.sleep(1)
+                if stats:report()
     asyncio.run(serve())
 
-def http_start(ns,raw,*,direct_unknown=False,bindings=None):
+_GUARD_METER=re.compile(r'(?:http-ip|ech|ech-unknown)-([0-9a-f]{24})-(?:None|[0-9]+)-(?:None|[0-9]+)')
+
+def read_guard_usage(stream,targets,store):
+    # Never trust an index or byte count from an unprivileged child.
+    with stream:
+        while line:=stream.readline(80):
+            if not re.fullmatch(rb'[0-9]{1,5} [0-9]{1,18} [0-9]{1,18}\n',line):continue
+            i,up,down=map(int,line.split())
+            if i<len(targets):store.add(*targets[i],up,down)
+
+def http_start(ns,raw,*,direct_unknown=False,bindings=None,meter_keys=None):
     global _http_proc,_xray_http
     import select,secrets
     config=json.loads(raw)
     tunnels=[o for o in config['outbounds'] if o['type']=='socks']
     if not tunnels:return raw
     routes={}
+    meters=[];targets=[]
     for outbound in tunnels:
         tag=outbound['tag']
         nodes=[None if v=='None' else int(v) for v in tag.split('-')[-2:]]
@@ -2047,6 +2282,11 @@ def http_start(ns,raw,*,direct_unknown=False,bindings=None):
              (nodes[1]!=DIRECT or direct_unknown is True),'HTTP policy')
         outbound['password']=secrets.token_hex(32)
         routes[tag]=[outbound['password'],*nodes]
+        tracked=_GUARD_METER.fullmatch(tag)
+        if tracked and meter_keys:
+            for node in set(nodes)-{None}:
+                meters.append((tag,node))
+                targets.append((tracked[1],meter_keys.get('exit'+str(node),'other')))
     # CAP_NET_RAW allows SO_MARK on Linux 5.17+. No admin capabilities,
     # configuration files or credentials on the command line.
     proc=subprocess.Popen([*ns,'setpriv','--reuid=nobody','--regid=nogroup','--clear-groups',
@@ -2057,13 +2297,20 @@ def http_start(ns,raw,*,direct_unknown=False,bindings=None):
     else:_xray_http=proc
     try:
         with proc.stdin as stream:
-            stream.write(json.dumps(dict(routes=routes,directUnknown=direct_unknown,bindings=bindings)).encode())
-        with proc.stdout as out:
-            if not select.select([out],[],[],5)[0]:raise TimeoutError()
-            port=int(out.readline(10))
-            if not 1024<=port<=65535:raise ValueError()
+            stream.write(json.dumps(dict(routes=routes,directUnknown=direct_unknown,bindings=bindings,meters=meters)).encode())
+        if not select.select([proc.stdout],[],[],5)[0]:raise TimeoutError()
+        port=int(proc.stdout.readline(10))
+        if not 1024<=port<=65535:raise ValueError()
     except (ValueError,OSError):
+        proc.stdout.close()
         raise DomainError('Не запустилась проверка IP. Проверьте поддержку SO_MARK для CAP_NET_RAW в ядре Linux.') from None
+    if targets and history is not None:
+        try:
+            threading.Thread(target=read_guard_usage,args=(proc.stdout,targets,history),daemon=True,name='guard-statistics').start()
+        except RuntimeError:
+            history.partial=True
+            proc.stdout.close()
+    else:proc.stdout.close()
     for outbound in tunnels:outbound['server_port']=port
     return json.dumps(config,separators=(',',':'))
 
@@ -2071,6 +2318,7 @@ _http_proc=None
 _domain_proc=None
 _domain_key=None
 _domain_plan=None
+_domain_meter=None
 def domain_wan():return ROOT/'domain-wan'
 def domain_running():
     return (_domain_proc is not None and _domain_proc.poll() is None and
@@ -2080,7 +2328,10 @@ def domain_ready(ns):
     return domain_running() and cmd(*ns,'ip','link','show','dev',DOMAIN_DEVICE,soft=True) is not None
 
 def stop_domains():
-    global _domain_proc,_domain_key,_http_proc,_domain_plan
+    global _domain_proc,_domain_key,_http_proc,_domain_plan,_domain_meter
+    if _domain_meter:
+        _domain_meter.finish()
+        _domain_meter=None
     _domain_plan=None
     for proc in (_domain_proc,_http_proc):
         if proc is None or proc.poll() is not None:continue
@@ -2199,7 +2450,7 @@ def apply_domains(st,pid,ns,peers,panel=None):
         nft(data,ns)
     plan=None
     if restart:
-        plan=SwitchPlan()
+        plan=SwitchPlan(history is not None)
         try:
             stable,_,direct=domain_config(st,peers,plan)
             if panel:
@@ -2250,7 +2501,8 @@ def apply_domains(st,pid,ns,peers,panel=None):
         direct_unknown=separate_routes(st['domainRouting'])['unknown']=='direct'
         try:
             try:
-                domain_start(exe,ns,http_start(ns,compiled if plan else raw,direct_unknown=direct_unknown))
+                domain_start(exe,ns,http_start(ns,compiled if plan else raw,direct_unknown=direct_unknown,
+                                                meter_keys=traffic_keys(st) if history is not None else None))
                 if plan:plan.direct=direct
                 _domain_plan=plan
             except DomainError:
@@ -2266,11 +2518,11 @@ def apply_domains(st,pid,ns,peers,panel=None):
     _domain_key=key
 
 
-# The authenticated Xray listener is on the host loopback, never in Docker.
-# Its socket credentials and config are not exposed through the web process.
+# Each sing-box already has a private authenticated loopback API. The Xray
+# listener is on the host, the site router in the Amnezia network namespace.
 # sing-box 1.14.9, daemon/started_service.proto. Its authenticated local
 # SubscribeConnections stream includes short-lived TCP and UDP connections.
-# Decode only the counters, opaque connection / user identifiers and start time.
+# Keep only counters, owner, actual egress, connection ID and start time.
 def _wire_fields(body):
     offset=0
     def number():
@@ -2296,13 +2548,19 @@ def _wire_fields(body):
         else:raise ValueError()
 
 class XrayMeter:
-    def __init__(self,owners):
+    def __init__(self,owners,keys=None,domain=None):
         import secrets,socket
         self.owners=owners
-        self.secret=secrets.token_hex(32)
-        with socket.socket() as sock:
-            sock.bind(('127.0.0.1',0))
-            self.port=sock.getsockname()[1]
+        self.keys=keys or {}
+        self.domain=domain
+        if domain:
+            self.pid,plan=domain
+            self.port,self.secret=plan.port,plan.secret
+        else:
+            self.secret=secrets.token_hex(32)
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1',0))
+                self.port=sock.getsockname()[1]
         self.seen={}
         self.closed=collections.deque()
         self.ready=False
@@ -2314,6 +2572,10 @@ class XrayMeter:
         model['services']=[dict(type='api',listen='127.0.0.1',listen_port=self.port,
                                 secret=self.secret,dashboard=False)]
         return json.dumps(model,separators=(',',':'))
+    def count(self,row,up,down,started):
+        if not self.domain:usage.xray(row[0],up,down,started)
+        if history is not None and row[4]:
+            history.add(row[0],row[4],up,down)
     def events(self,body,initial=False):
         current=set() if initial else None
         reset=False
@@ -2330,20 +2592,29 @@ class XrayMeter:
                 if not old or old[3]:continue
                 up,down=event.get(4,0),event.get(5,0)
                 if up or down:
-                    usage.xray(old[0],up,down,0)
+                    self.count(old,up,down,0)
                     old[1]+=up;old[2]+=down
                 continue
             if kind not in (0,2) or 3 not in event:continue
-            c={k:v for k,v in _wire_fields(event[3]) if k in (2,10,12,13,16,17)}
-            if c.get(2)!=b'xray':continue
-            ref=self.owners.get(c.get(10,b'').decode('ascii'))
+            c={k:v for k,v in _wire_fields(event[3]) if k in (2,6,10,12,13,16,17,19)}
+            if self.domain:
+                if c.get(2)!=b'clients':continue
+                ref=self.owners.get(c.get(6,b'').split(b':',1)[0].decode('ascii'))
+            else:
+                if c.get(2)!=b'xray':continue
+                ref=self.owners.get(c.get(10,b'').decode('ascii'))
             if not ref or (old and old[0]!=ref):continue
             # Start, close and reconnect snapshots use lifetime totals. Count
             # only the difference from already received updates for this ID.
             a,b=c.get(16,0),c.get(17,0)
-            if not old:old=self.seen[cid]=[ref,0,0,False]
+            if not old:
+                # Field 19 is the terminal outbound, even when a live
+                # selector has switched since this connection was created.
+                tag=c.get(19,b'').decode('ascii')
+                key=None if tag in ('panel','closed') or _GUARD_METER.fullmatch(tag) else self.keys.get(tag,'other')
+                old=self.seen[cid]=[ref,0,0,False,key]
             a=max(a,old[1]);b=max(b,old[2])
-            usage.xray(ref,a-old[1],b-old[2],c.get(12,0)//1000)
+            self.count(old,a-old[1],b-old[2],c.get(12,0)//1000)
             old[1:3]=a,b
             if not old[3] and (kind==2 or c.get(13)):
                 old[3]=True
@@ -2381,6 +2652,16 @@ class XrayMeter:
                     del data
         finally:conn.close()
     def follow(self):
+        if self.domain:
+            # setns affects the calling thread only. This is a dedicated
+            # observer, never a request, routing or worker-pool thread.
+            try:
+                with open('/proc/'+str(self.pid)+'/ns/net','rb') as ns:
+                    if hasattr(os,'setns'):os.setns(ns.fileno(),0x40000000)
+                    else:
+                        import ctypes
+                        if ctypes.CDLL(None).setns(ns.fileno(),0x40000000)!=0:return
+            except Exception:return
         while not self.stop.is_set():
             try:self.stream()
             except Exception:self.ready=False
@@ -2390,11 +2671,38 @@ class XrayMeter:
         self.stop.set()
         try:self.connection.sock.shutdown(socket.SHUT_RDWR)
         except (AttributeError,OSError):pass
+        if self.domain:return  # Never use the host loopback for the Docker API.
         try:
             # A final snapshot accounts for bytes since the last 1s update.
             self.stream(final=True)
         except Exception:pass
         usage.flush()
+
+def observe_amnezia(st,peers,pid,choices):
+    global _domain_meter
+    if history is None:return
+    try:
+        keys=traffic_keys(st)
+        if choices is not None:
+            history.ordinary({peers[addr][1]:keys['exit'+str(n)] for addr,n in choices.items() if n is not None})
+            return
+        if _domain_plan is None:
+            history.ordinary({ref:'other' for _,ref in peers.values()})
+            history.partial=True
+            return
+        history.ordinary({})
+        owners={addr:pair[1] for addr,pair in peers.items()}
+        if _domain_meter:
+            # stop_domains clears the meter on an actual restart. Keeping
+            # its flow IDs here prevents replaying 1000 closed connections.
+            with _domain_meter.gate:
+                _domain_meter.owners=owners
+                _domain_meter.keys=keys
+            return
+        _domain_meter=XrayMeter(owners,keys,(pid,_domain_plan))
+        threading.Thread(target=_domain_meter.follow,daemon=True,name='site-statistics').start()
+    except Exception:
+        history.partial=True
 
 
 _xray_plan=None
@@ -2567,7 +2875,7 @@ def sync_xray(st,peers=None):
         key=R.hashof((raw+json.dumps(owners,sort_keys=True)).encode())
         ready=_xray_proc is not None and xray_ready(st) and cmd('nft','list','table','inet','mp_xray',soft=True)
         if key==_xray_key and ready:return
-        plan=SwitchPlan()
+        plan=SwitchPlan(history is not None)
         try:
             stable,allowed=xray_config(st,links,peers,panel,plan)
             compiled=plan.compile(stable)
@@ -2584,9 +2892,10 @@ def sync_xray(st,peers=None):
         check_xray_port()
         nft(xray_guard(bindings))
         raw=http_start([],raw,direct_unknown=domain_enabled(st) and
-                       separate_routes(st['domainRouting'])['unknown']=='direct',bindings=bindings)
+                       separate_routes(st['domainRouting'])['unknown']=='direct',bindings=bindings,
+                       meter_keys=traffic_keys(st) if history is not None else None)
         try:
-            meter=XrayMeter(owners)
+            meter=XrayMeter(owners,traffic_keys(st))
             tracked=meter.configure(raw)
         except OSError:meter=None
         # Monitoring is optional. If the private listener fails to start,
@@ -2798,8 +3107,10 @@ def apply(st,force=False):
     if unavailable or st.get('_healthy',{}).get('unusable') or _broken_bridges:
         st=snapshot(st,previous=st.get('_healthy',{}).get('previous'),unusable=unavailable)
     else:st=snapshot(st)
+    choices=None
     if not domain_enabled(st):
-        data=classifier(assignments(st,peers),panel)
+        choices=assignments(st,peers)
+        data=classifier(choices,panel)
         nft(data,ns,check=True)
     if domain_enabled(st):
         apply_domains(st,pid,ns,peers,panel)
@@ -2814,6 +3125,7 @@ def apply(st,force=False):
     # входа не должна забывать её выбор и преждевременно закрывать резерв.
     _applied=routing_health(st)
     _broken_bridges=unavailable
+    observe_amnezia(st,peers,pid,choices)
     try:sync_xray(st,peers)
     except XrayUnavailable:raise
     except Exception as exc:

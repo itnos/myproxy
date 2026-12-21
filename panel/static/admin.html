@@ -44,6 +44,48 @@
     <div id="mpl-sync" class="mp-readout mp-block" role="alert" hidden></div>
     <div id="mpl-endpoint-warning" class="mp-readout mp-block" role="alert" hidden></div>
     <div id="mpl-message" role="status" class="mp-readout" hidden></div>
+    <section id="mpl-traffic" aria-label="Трафик MyProxy">
+      <header>
+        <div class="mt-heading"><h2>Трафик</h2><button type="button" id="mpl-mt-question" aria-label="Как учитывается трафик" aria-haspopup="dialog"><span>?</span></button></div>
+        <div class="mt-filters">
+          <select id="mpl-mt-server" aria-label="Сервер"></select>
+          <select id="mpl-mt-client" aria-label="Клиент"></select>
+        </div>
+        <div class="mt-mode" role="group" aria-label="Период">
+          <button type="button" id="mpl-mt-hour" aria-pressed="false">За час</button>
+          <button type="button" id="mpl-mt-day" aria-pressed="true">За сутки</button>
+        </div>
+      </header>
+      <div class="mt-body">
+        <div class="mt-summary" aria-live="polite">
+          <div><span>Всего</span><strong id="mpl-mt-total"></strong></div>
+          <div><span><i class="mt-in"></i>Входящий</span><strong id="mpl-mt-down"></strong></div>
+          <div><span><i class="mt-out"></i>Исходящий</span><strong id="mpl-mt-up"></strong></div>
+        </div>
+        <div class="mt-caption"><span id="mpl-mt-unit">ГБ за час</span><span id="mpl-mt-status" role="status"></span></div>
+        <div class="mt-graph">
+          <div id="mpl-mt-ruler" aria-hidden="true"></div>
+          <div id="mpl-mt-plot">
+            <div id="mpl-mt-columns" aria-hidden="true"></div>
+            <div id="mpl-mt-ticks" aria-hidden="true"></div>
+            <input type="range" id="mpl-mt-pick" disabled min="0" max="23" step="1" value="23" aria-label="Посмотреть интервал">
+          </div>
+          <div id="mpl-mt-popup" hidden>
+            <div class="mt-detail"><strong id="mpl-mt-range"></strong><b id="mpl-mt-sum"></b></div>
+            <div class="mt-detail"><span><i class="mt-in"></i>Входящий</span><b id="mpl-mt-dval"></b><span id="mpl-mt-dpct"></span></div>
+            <div class="mt-detail"><span><i class="mt-out"></i>Исходящий</span><b id="mpl-mt-uval"></b><span id="mpl-mt-upct"></span></div>
+            <div id="mpl-mt-quality" class="mp-mini" hidden>Неполные данные</div>
+          </div>
+        </div>
+      </div>
+      <dialog id="mpl-mt-info" aria-labelledby="mpl-mt-explain">
+        <div class="mt-detail"><h2 id="mpl-mt-explain">Как считается трафик</h2><button type="button" id="mpl-mt-close" aria-label="Закрыть">×</button></div>
+        <p>Входящий трафик клиент получает, исходящий отправляет. Высота столбика показывает их сумму.</p>
+        <p>За час видны последние 60 минут, за сутки — 24 часовых интервала. Последний столбик ещё заполняется. История хранится на входном сервере 24 часа. Штриховка означает, что данных за интервал нет.</p>
+        <p>Если выбраны и клиент, и сервер, виден только трафик этого клиента через выбранный сервер. «Напрямую» означает выход в интернет с входного сервера MyProxy.</p>
+        <p>«Неполные данные» означает, что часть замеров пропущена или выход не удалось определить. Трафик с неизвестным выходом виден при выборе «Все серверы».</p>
+      </dialog>
+    </section>
     <div class="mp-output-grid">
     <section class="mp-plate mp-dashboard" aria-labelledby="mpl-servers-title">
       <div class="mp-dash-head">

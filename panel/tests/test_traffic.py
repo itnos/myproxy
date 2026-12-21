@@ -1,0 +1,229 @@
+"""No router, root daemon or external services. Exercise the graph from counters to API."""
+import io,json,os,sqlite3,sys,tempfile,time,threading
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+os.environ['MP_IP']='192.0.2.1'
+import control as C,network as N,web as W
+
+a,b='a'*24,'b'*24
+st=dict(nodes={'1':dict(uid='one'),'2':dict(uid='two')},rev=4)
+keys=N.traffic_keys(st)
+one,two=keys['exit1'],keys['exit2']
+
+def message(*items):
+    def number(v):
+        return bytes([128|v&127])+number(v>>7) if v>=128 else bytes([v])
+    def field(k,v):
+        return number(k*8)+number(v) if isinstance(v,int) else number(k*8+2)+number(len(v))+v
+    return b''.join(field(k,v) for k,v in items)
+
+def frame(cid,tag,up,down,*,kind=0,source=b'10.8.1.2:9999',user=b'',closed=0):
+    data=message((2,b'xray' if user else b'clients'),(6,source),(7,b'198.51.100.1'),
+                 (8,b'private.example.org'),(10,user),(12,123000),(13,closed),
+                 (16,up),(17,down),(19,tag),(21,tag),(21,b'path0'))
+    return message((1,message((1,kind),(2,cid),(3,data))))
+
+def delta(cid,up,down):
+    return message((1,message((1,1),(2,cid),(4,up),(5,down))))
+
+def read(client='',server='',period='day'):
+    return C.run(dict(op='traffic',client=client,server=server,period=period,rev=4))['chart']
+
+def result(*args):
+    rows=read(*args)['bins']
+    return [sum(r[i] for r in rows if r) for i in (0,1)]
+
+def events(path):
+    h=N.history=N.TrafficHistory(path)
+    plan=N.SwitchPlan()
+    plan.port=5555;plan.secret='test'
+    # All events here are local fixtures. No listening socket is needed.
+    with patch('socket.socket') as socket:
+        socket.return_value.__enter__.return_value.getsockname.return_value=('127.0.0.1',5556)
+        x=N.XrayMeter({'profile':b},keys)
+    t=N.XrayMeter({'10.8.1.2':a},keys,(1,plan))
+    t.events(frame(b'flow1',b'exit1',5,30))
+    t.events(delta(b'flow1',10,20))
+    t.events(frame(b'flow2',b'exit2',100,350)+frame(b'flow3',b'exit221',70,40))
+    t.events(frame(b'flow4',b'exit2',600,60,source=b'10.8.1.77:777'))
+    t.events(frame(b'blocked',b'closed',4000,6000)+frame(b'panel',b'panel',999,999))
+    t.events(frame(b'flow1',b'exit1',30,70,kind=2))
+    t.events(frame(b'flow1',b'exit1',30,70,closed=1)+message((2,1)),initial=True)
+    t.events(delta(b'flow1',30,70))
+    x.events(frame(b'id',b'exit2',30,100,user=b'profile'))
+    x.events(delta(b'id',3,7))
+    h.flush()
+    assert not h.error and path.stat().st_mode&0o777==0o600
+    assert result(a,'1')==[70,30] and result(a,'2')==[350,100]
+    assert result(b,'1')==[0,0] and result(b,'2')==[107,33]
+    assert result('','2')==[457,133] and result(a,'direct')==[40,70]
+    assert result()==[567,233]
+    with patch.multiple(N,_domain_plan=plan,_domain_meter=t):
+        N.observe_amnezia(st,{'10.8.1.2':('A',a),'10.8.1.3':('B',b)},1,None)
+        assert t is N._domain_meter
+        t.events(frame(b'flow1',b'exit1',30,70,closed=1),initial=True)
+        h.flush()
+        assert result()==[567,233]
+    assert N.usage.row(a)['x']==[0,0,0] and N.usage.row(b)['x']==[33,107,123]
+    assert all(s not in path.read_bytes() for s in [b'private.example',b'10.8.1.2',b'198.51',b'profile',b'flow1'])
+    with patch.object(N,'settings',return_value=dict(st,nodes={'1':dict(uid='replacement')})):
+        assert result(a,'1')==[0,0]
+    h.replace_client(a,'c'*24)
+    h.flush()
+    assert result('c'*24,'2')==[350,100] and result(a,'2')==[0,0]
+    assert result()==[567,233]
+    print('PASS TUN and Xray, reconnect, fallback, simultaneous filters, rekey, isolation, no browsing history')
+
+def clock(path):
+    h=N.history=N.TrafficHistory(path)
+    base=1800000000
+    with patch.object(time,'time',return_value=base) as now:
+        assert read() is None
+        h.flush()
+        assert read()['bins']==[None]*23+[[0,0]]
+        assert read()['since']==base and read()['partial']==[]
+        assert read('','','hour')['bins']==[None]*59+[[0,0]]
+        for i in range(1440):
+            now.return_value=base+i*60
+            h.add(a,one,1,i+1)
+            h.flush()
+        hourly=read(a,'1')
+        assert hourly['start']==base and hourly['partial']==[] and hourly['step']==3600
+        assert hourly['bins']==[[sum(range(1+i*60,61+i*60)),60] for i in range(24)]
+        assert read(a,'1','hour')['bins']==[[i+1,1] for i in range(1380,1440)]
+        now.return_value+=60
+        N.history=N.TrafficHistory(path)
+        N.history.flush()
+        assert result()==[sum(range(2,1441)),1439]
+        with sqlite3.connect(path) as db:
+            assert db.execute('SELECT min(m) FROM bytes').fetchone()[0]==base//60+1
+            assert db.execute('SELECT count(*) FROM minutes').fetchone()[0]==1440
+        now.return_value+=86400
+        N.history.flush()
+        assert result()==[0,0] and read()['bins'][:-1]==[None]*23
+        assert path.stat().st_size<2*1024*1024
+    print('PASS rolling 60 minutes, 24 hourly sums, measured zero, gaps, restart, deletion after 24 hours')
+
+def counter(path):
+    h=N.history=N.TrafficHistory(path)
+    h.ordinary({a:one})
+    for pair in [(500,1000),(540,1100),(1,2),(21,32)]:h.native({a:pair})
+    prior=h.plain
+    h.ordinary({a:two})
+    h.native({a:(45,54)},prior)
+    assert a not in h.raw
+    h.native({a:(111,222)})
+    h.native({a:(121,242)})
+    h.ordinary({})
+    h.native({a:(901,992)})
+    with patch.object(sqlite3,'connect',side_effect=sqlite3.OperationalError('no space')):
+        h.flush()
+        assert read() is None
+    h.flush()
+    assert result(a,'1')==[130,60] and result(a,'2')==[20,10]
+    assert read()['partial']==[23]
+    with patch.object(N,'apply',side_effect=AssertionError),patch.object(N,'cmd',side_effect=AssertionError):
+        with C.busy:
+            assert result()==[150,70]
+            for bad in [dict(client='*'),dict(client=[]),dict(server='5'),dict(server='direct OR 1'),dict(server={}),
+                        dict(period='week'),dict(rev=3),dict(extra=True)]:
+                try:C.run({**dict(op='traffic',client='',server='',period='hour',rev=4),**bad})
+                except C.Reject:continue
+                raise AssertionError(bad)
+    print('PASS peer resets, switch boundaries, disk failure and recovery, read-only API without writer lock')
+
+def handoff(path):
+    h=N.history=N.TrafficHistory(path)
+    plan=N.SwitchPlan(True)
+    plan.port=5555;plan.secret='test'
+    meter=N.XrayMeter({'10.8.1.2':a},keys,(1,plan))
+    for i,tag in enumerate(('ech-','ech-unknown-','http-ip-')):
+        meter.events(frame(str(i).encode(),(tag+a+'-221-1').encode(),555,888))
+    N.read_guard_usage(io.BytesIO(b'5 0 500\n0 -2 23\n1 40 15\n0 102 51\n'),[(a,one),(b,two)],h)
+    h.flush()
+    assert result(a,'1')==[51,102] and result(b,'2')==[15,40] and result()==[66,142]
+    with patch.multiple(N,_domain_plan=None,_domain_meter=None):
+        N.observe_amnezia(st,{'10.8.1.2':('A',a)},1,None)
+        h.native({a:(8,9)})
+        h.native({a:(18,29)})
+        h.flush()
+        assert result(a,'other')==[20,10] and result(a,'1')==[51,102] and read()['partial']==[23]
+    print('PASS worker hand-off, account only once, unavailable meter never guesses the server')
+
+def http():
+    web=W.app.test_client()
+    q=dict(op='traffic',client=a,server='2',period='hour',rev=4)
+    def post(data,origin=W.ORIGIN):
+        return web.post('/api/manage',json=data,base_url=W.ORIGIN,headers={'X-MP':'1','Origin':origin}).status_code
+    with patch.object(W,'send_control',return_value={}) as api:
+        assert post(q)==401 and not api.called
+        with patch.object(W,'authorized',return_value=True) as auth:
+            assert post(q,'https://other.example')==403 and post(dict(q,extra=True))>=400 and not api.called
+            auth.reset_mock()
+            assert post(q)==200 and api.call_args.args[0]==q
+            auth.assert_called_once_with(touch=False)
+    print('PASS graph is admin-only and background updates do not extend a session')
+
+def policies():
+    peers={'10.8.1.1':('CZ-Alex',a),'10.8.1.2':('CZ-Tablet',b),'10.8.1.3':('IL-Home','c'*24)}
+    common=dict(list='site',target='direct',client='')
+    own=dict(list='site',target='node:2',client=a)
+    d=dict(enabled=True,default='direct',unknown='client',confirmed='direct',
+           lists=[dict(id='site',name='Example',domains=['example.org'],subdomains=True)],rules=[common,own])
+    state=dict(st,domainRouting=d,default='1',routingVersion=2,rules=dict(CZ='1',IL='2'))
+    def decisions(metered):
+        plan=N.SwitchPlan(metered)
+        raw,allowed,direct=N.domain_config(state,peers,plan)
+        per_client={ref:[] for _,ref in peers.values()}
+        for r in json.loads(raw)['route']['rules']:
+            tag=r.pop('outbound',None)
+            value=plan.selected.get(tag,tag)
+            sources=r.pop('source_ip_cidr',None)
+            for addr,(_,ref) in peers.items():
+                if sources and addr+'/32' not in sources:continue
+                matched=value and N._GUARD_METER.fullmatch(value)
+                if matched:assert matched[1]==ref
+                per_client[ref].append((r,value.replace(ref+'-','') if value else value))
+        return per_client,allowed,direct
+    with patch.object(N,'health',N.ExitHealth(lambda:0)):
+        for n in (1,2):N.health.record(n,state['nodes'][str(n)],True)
+        for paused in ([],[b]):
+            state['paused']=paused
+            for target in ('direct','block','client','node:2','chain:1,2'):
+                common['target']=target
+                for off in ((),('1',),('1','2')):
+                    state['nodes']={k:dict(v,disabled=k in off) for k,v in st['nodes'].items()}
+                    assert decisions(True)==decisions(False),(paused,target,off)
+        # Repeated domain matches must not eat into the panel's config
+        # budget. Even in fallback the shared plan must remain identical.
+        common['target']='direct'
+        state.update(nodes=st['nodes'],paused=[])
+        peers={f'10.8.1.{n}':('CZ-Alex',f'{n:024x}') for n in range(1,151)}
+        d['lists'][0]['domains']=[f'long-domain-{n}.example.org' for n in range(500)]
+        plan=N.SwitchPlan(True)
+        expanded=N.domain_config(state,peers,plan)
+        assert not plan.metered and expanded==N.domain_config(state,peers,N.SwitchPlan())
+    print('PASS metering preserves routing order in 30 configurations and falls back on large shared lists')
+
+def concurrent(path):
+    h=N.history=N.TrafficHistory(path)
+    h.flush()
+    def produce():
+        for _ in range(5000):h.add(a,two,3,7)
+    threads=[threading.Thread(target=produce) for _ in range(6)]
+    for t in threads:t.start()
+    while any(t.is_alive() for t in threads):
+        h.flush()
+        assert len(read()['bins'])==24
+    for t in threads:t.join()
+    h.flush()
+    assert result(a,'2')==[210000,90000]
+    print('PASS 30000 concurrent events, exact aggregate after flush')
+
+if __name__=='__main__':
+    with tempfile.TemporaryDirectory() as tmp,patch.object(N,'settings',return_value=st),patch.object(N,'usage',N.ClientUsage()):
+        with patch.object(time,'time',return_value=1800000000):
+            for fn in (events,clock,counter,handoff,concurrent):fn(Path(tmp)/(fn.__name__+'.sqlite3'))
+        http()
+        policies()

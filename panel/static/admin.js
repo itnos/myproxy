@@ -355,6 +355,172 @@
 		while(bytes>=1000&&i<units.length-1){bytes/=1000;i++}
 		return byteFormat.format(bytes)+'\u00a0'+units[i]
 	}
+	// The dashboard only receives aggregates for the requested slice. Keep
+	// this request independent of server polling and of any settings write.
+	const trafficChart=(()=>{
+		const get=id=>el('mt-'+id),client=get('client'),server=get('server')
+		const plot=get('plot'),picker=get('pick'),popup=get('popup'),columns=get('columns')
+		const stamp=new Intl.DateTimeFormat('ru-RU',{hour:'2-digit',minute:'2-digit',hourCycle:'h23'})
+		let period='day',request=null,chart=null,active=-1,lastRead=0
+		const time=i=>stamp.format((chart.start+i*chart.step)*1000)
+		function hide(){
+			if(active>=0)columns.children[active]?.classList.remove('mt-active')
+			active=-1
+			popup.hidden=true
+		}
+		function ticks(){
+			if(!chart)return
+			const count=plot.clientWidth<390?4:6
+			get('ticks').replaceChildren()
+			for(let n=0;n<=count;n++){
+				const mark=make('span','',time(chart.bins.length*n/count))
+				mark.style.left=100*n/count+'%'
+				get('ticks').append(mark)
+			}
+		}
+		function show(i){
+			if(!chart||!columns.children[i])return
+			hide()
+			active=i
+			columns.children[i].classList.add('mt-active')
+			picker.value=i
+			const pair=chart.bins[i],range=time(i)+'–'+time(i+1)
+			const [down,up]=pair||[0,0],sum=down+up,pct=sum?Math.round(100*down/sum):0
+			get('range').textContent=range
+			get('sum').textContent=pair?traffic(sum):'Нет данных'
+			get('dval').textContent=traffic(down)
+			get('uval').textContent=traffic(up)
+			get('dpct').textContent=sum?pct+'%':'—'
+			get('upct').textContent=sum?100-pct+'%':'—'
+			get('dval').parentElement.hidden=get('uval').parentElement.hidden=!pair
+			const startsHere=chart.since>chart.start+i*chart.step&&chart.since<chart.start+(i+1)*chart.step
+			get('quality').hidden=!pair||(!chart.partial.includes(i)&&!startsHere)
+			get('quality').textContent=chart.partial.includes(i)?'Неполные данные':'Сбор с '+stamp.format(chart.since*1000)
+			picker.setAttribute('aria-valuetext',range+(pair?', входящий '+traffic(down)+', исходящий '+traffic(up)+', всего '+traffic(sum):', нет данных'))
+			popup.hidden=false
+			const w=popup.parentElement.clientWidth,x=w-plot.clientWidth+(i+.5)*plot.clientWidth/chart.bins.length
+			const pw=popup.offsetWidth
+			popup.style.left=Math.max(0,Math.min(w-pw,x+pw+13<=w?x+13:x-pw-13))+'px'
+		}
+		function redraw(next){
+			const previous=active
+			hide()
+			chart=next
+			const {bins,step,partial}=chart
+			const measured=bins.filter(Boolean)
+			const down=measured.reduce((t,v)=>t+v[0],0),up=measured.reduce((t,v)=>t+v[1],0)
+			for(const [id,v] of [['total',down+up],['down',down],['up',up]])get(id).textContent=measured.length?traffic(v):'—'
+			const max=Math.max(4,...measured.map(([d,u])=>d+u))
+			const power=10**Math.floor(Math.log10(max/4))
+			const inc=power*[1,1.25,1.5,2,2.5,3,4,5,6,7,8,9,10].find(v=>power*v>=max/4)
+			const scale=inc*4
+			const unit=Math.max(0,Math.min(6,Math.floor(Math.log10(scale)/3)))
+			get('unit').textContent=['Б','кБ','МБ','ГБ','ТБ','ПБ','ЭБ'][unit]+(step===60?' за минуту':' за час')
+			const offset=Math.max(0,Math.floor(((chart.since||chart.start)-chart.start)/step))
+			const missing=partial.length||measured.length+offset<bins.length
+			get('status').textContent=!measured.length?'Собираем данные':missing?'Неполные данные':
+				chart.since>chart.start?'Сбор с '+stamp.format(chart.since*1000):''
+			const ruler=get('ruler')
+			ruler.replaceChildren()
+			for(let n=0;n<=4;n++){
+				const line=make('div')
+				line.style.bottom=25*n+'%'
+				line.append(make('span','',byteFormat.format(inc*n/1000**unit)))
+				ruler.append(line)
+			}
+			columns.classList.toggle('mt-fine',step===60)
+			columns.replaceChildren(...bins.map(pair=>{
+				const slot=make('div','mt-slot')
+				if(!pair){slot.classList.add('mt-missing');return slot}
+				const [d,u]=pair,sum=d+u
+				const bar=make('div','mt-bar')
+				bar.style.height=100*sum/scale+'%'
+				for(const [cls,value] of [['mt-in',d],['mt-out',u]]){
+					const part=make('span',cls)
+					part.style.height=(sum?100*value/sum:0)+'%'
+					bar.append(part)
+				}
+				slot.append(bar)
+				return slot
+			}))
+			ticks()
+			picker.disabled=false
+			picker.max=bins.length-1
+			picker.value=picker.max
+			picker.removeAttribute('aria-valuetext')
+			if(previous>=0)show(previous)
+		}
+		function cancel(){
+			request?.abort()
+			request=null
+			hide()
+		}
+		async function refresh(changed=false){
+			if(!changed&&(request||Date.now()-lastRead<8500))return
+			if(changed){
+				cancel()
+				chart=null
+				for(const id of ['total','down','up'])get(id).textContent='—'
+				for(const id of ['ruler','columns','ticks'])get(id).replaceChildren()
+				get('unit').textContent=period==='day'?'За час':'За минуту'
+				get('status').textContent='Загрузка…'
+				picker.disabled=true
+			}
+			const req=request=new AbortController(),view=db
+			lastRead=Date.now()
+			const timer=setTimeout(()=>req.abort(),7000)
+			try{
+				const data=await api({op:'traffic',period,server:server.value,client:client.value},'/api/manage',req.signal)
+				if(request!==req||view!==db)return
+				const next=data.chart
+				if(!next||!Array.isArray(next.bins)||next.bins.length!==(period==='day'?24:60)||
+					next.step!==(period==='day'?3600:60)||!Number.isFinite(next.start)||!Array.isArray(next.partial)||
+					next.bins.some(b=>b!==null&&(!Array.isArray(b)||b.length!==2||b.some(v=>!Number.isFinite(v)||v<0))))throw Error()
+				redraw(next)
+			}catch{
+				if(request===req)get('status').textContent=chart?'Не обновлено':'Данные недоступны'
+			}finally{
+				clearTimeout(timer)
+				if(request===req)request=null
+			}
+		}
+		function init(){
+			function options(field,list){
+				const old=field.value
+				field.replaceChildren(...list.map(([value,name])=>new Option(name,value)))
+				if(list.some(([id])=>old===id))field.value=old
+			}
+			options(server,[['','Все серверы'],...Object.entries(db.nodes).map(([id,s])=>[id,s.name]),['direct','Напрямую']])
+			const names=new Set(),duplicates=new Set()
+			for(const {name} of db.clients)names.has(name)?duplicates.add(name):names.add(name)
+			options(client,[['','Все клиенты'],...db.clients.map(c=>[c.ref,duplicates.has(c.name)?c.name+' · '+c.address:c.name])])
+			refresh(true)
+		}
+		for(const id of ['day','hour'])get(id).onclick=()=>{
+			if(period===id)return
+			period=id
+			for(const p of ['hour','day'])press(get(p),p===period)
+			refresh(true)
+		}
+		client.onchange=server.onchange=()=>refresh(true)
+		function point(e){
+			if(!chart)return
+			const box=plot.getBoundingClientRect(),size=chart.bins.length
+			const i=Math.max(0,Math.min(size-1,Math.floor((e.clientX-box.left)*size/box.width)))
+			if(i!==active)show(i)
+		}
+		picker.onpointermove=point
+		picker.onpointerdown=e=>{e.preventDefault();picker.focus({preventScroll:true});point(e)}
+		picker.onpointerleave=e=>{if(e.pointerType==='mouse')hide()}
+		picker.onpointercancel=picker.onblur=hide
+		picker.oninput=picker.onfocus=()=>show(+picker.value)
+		picker.onkeydown=e=>{if(e.key==='Escape')hide()}
+		document.addEventListener('pointerdown',e=>{if(e.target!==picker)hide()})
+		get('question').onclick=()=>get('info').showModal()
+		get('close').onclick=()=>get('info').close()
+		if(window.ResizeObserver)new ResizeObserver(()=>{ticks();if(active>=0)show(active)}).observe(plot)
+		return {init,cancel,refresh}
+	})()
 	const handshakeDate=new Intl.DateTimeFormat('ru-RU',{day:'2-digit',month:'2-digit',year:'2-digit'})
 	function lastContact(t){
 		if(t===0)return make('span','mp-mini','Нет обмена')
@@ -573,6 +739,7 @@
 	const serverRows=new Map(),lastTap=new Map()
 	const dashboardOpen=()=>db&&!document.hidden&&!el('admin').hidden&&el('flow').hidden&&!loading&&!editor.open
 	function stopStatus(){
+		trafficChart.cancel()
 		statusRequest?.abort()
 		statusRequest=null
 	}
@@ -590,6 +757,7 @@
 	}
 	async function pollServers(){
 		if(!dashboardOpen()||statusRequest||Date.now()-signedIn>=1200000)return
+		trafficChart.refresh()
 		const view=db,request=new AbortController()
 		const current=()=>statusRequest===request&&view===db&&dashboardOpen()
 		statusRequest=request
@@ -721,6 +889,7 @@
 		notice('endpoint-warning',db.endpoint&&!db.endpoint.ready?'Дополнительный порт VPN недоступен. Откройте настройки домена и порта.':db.endpoint&&!db.endpoint.siteOK?'Проверьте HTTPS в настройках домена. Вход по IP сохранён.':'')
 		renderServers()
 		renderClients()
+		trafficChart.init()
 	}
 	function prefixSettings(){
 		screen('Проверить имя','Автоматический выбор',true,{page:'prefix'})

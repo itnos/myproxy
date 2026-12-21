@@ -157,6 +157,7 @@ def live_switch(base,st,rows,peers):
         N.sync_xray(snap,peers)
         N._applied=N.routing_health(snap)
     with patch.multiple(N,ROOT=base,B=Path(S).parent,panel_address=lambda:None,_applied={},
+                        history=N.TrafficHistory(base/'traffic.sqlite3'),
                         health=N.ExitHealth(lambda:tick[0]),dns_health=N.ExitHealth(lambda:tick[0])), \
          patch.dict(sys.modules,transfer=types.SimpleNamespace(open_xray=lambda s:rows)):
         try:
@@ -180,6 +181,13 @@ def live_switch(base,st,rows,peers):
                     assert conn.getresponse().read()==b'2/2'
                     assert request(1)==('1/1' if t<90 else '2/2')
         finally:N.stop_xray()
+        N.history.flush()
+        def volume(client,node):
+            key=N.traffic_keys(st)['exit'+str(node)]
+            return sum(sum(b) for b in N.history.chart('hour',client*24,key)['bins'] if b)
+        assert volume('a',1)>0 and volume('a',2)>0
+        assert volume('b',1)==0 and volume('b',2)>0
+        print('PASS график Xray, смена выхода первого клиента при непрерывной работе второго')
     print('PASS резерв Xray без переподключения второго клиента',flush=True)
 
 def test(base):
@@ -248,7 +256,9 @@ def test(base):
             N._applied.update(N.routing_health(N.snapshot(st)))
     print('PASS VLESS с одним счётчиком, разными порогами для клиентов и возвратом после сбоя',flush=True)
     st=saved
-    N.health=N.ExitHealth()
+    # Static availability without a background probe loop. The failover
+    # clock in the preceding test is deliberately independent.
+    N.health=N.ExitHealth(lambda:0)
     N._applied.clear()
     # Both credentials stay bound to their own clients. A suspended client
     # gateway has no influence on an explicitly ordered site rule.
@@ -271,6 +281,26 @@ def test(base):
     import panel_https
     panel_https.xray(base,st,rows,peers,start,request)
     direct=dict(st,domainRouting=dict(policy,default='direct',unknown='direct'))
+    # The hand-off makes the final decision on the other side of sing-box.
+    # A shared rule must still keep both owners and both directions separate.
+    with patch.multiple(N,ROOT=base,B=Path(S).parent,panel_address=lambda:None,
+                        history=N.TrafficHistory(base/'guard.sqlite3')), \
+         patch.dict(sys.modules,transfer=types.SimpleNamespace(open_xray=lambda s:rows)):
+        try:
+            N.sync_xray(dict(direct,xray=True),peers)
+            assert request(1)=='3/1' and tls_request(2,'example.org','ech')=='2/2'
+            def get(owner,via):
+                return sum(sum(v) for v in N.history.chart('hour',owner*24,via)['bins'] if v)
+            key=N.traffic_keys(st)['exit2']
+            for _ in range(60):
+                time.sleep(.05)
+                N.history.flush()
+                if get('a','direct') and get('b',key):break
+            assert get('a','direct') and get('b',key)
+            assert get('b','direct')==0 and get('a',key)==0
+            assert get('a','')==get('a','direct') and get('b','')==get('b',key)
+            print('PASS Xray, прямой выход и защищённый путь по клиентам без двойного учёта')
+        finally:N.stop_xray()
     raw,bindings=N.xray_config(direct,rows,peers)
     N.nft(N.xray_guard(bindings))
     try:

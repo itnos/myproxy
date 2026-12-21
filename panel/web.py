@@ -244,7 +244,7 @@ def manage():
     active=authorized(touch=False)
     q=request_object() if active else None
     # A visible dashboard must still time out when the administrator is away.
-    poll=isinstance(q,dict) and (q.get('op') in ('server_status','keenetic_progress') or
+    poll=isinstance(q,dict) and (q.get('op') in ('server_status','keenetic_progress','traffic') or
                                  (q.get('op')=='state' and q.get('background') is True))
     if not active or (not poll and not authorized()):
         res=err('Сеанс завершён. Войдите снова.',401)
@@ -254,6 +254,9 @@ def manage():
             res[0].set_cookie('__Host-mp-show-login','1',max_age=45,secure=True,samesite='Strict',path='/')
         return res
     if isinstance(q,dict) and q.get('op')=='set_theme':return save_theme(q)
+    if isinstance(q,dict) and q.get('op')=='traffic':
+        if set(q)!={'op','rev','client','server','period'}:return err()
+        return send_control(q)
     if isinstance(q,dict) and isinstance(q.get('op'),str) and q['op'] in ingress.KEENETIC_OPS:
         if not ingress.keenetic_fields(q):return err('Проверьте данные Keenetic.',400)
         return send_control(q)
@@ -371,7 +374,7 @@ def send_control(q):
           or q.get('op') in ('enroll','xray_sub')):return err(code=401)
     try:
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
-            s.settimeout({'server_status':6,'xray_sub':8,'enroll':80}.get(q['op'],440))
+            s.settimeout({'server_status':6,'traffic':6,'xray_sub':8,'enroll':80}.get(q['op'],440))
             s.connect(SOCKET)
             s.sendall(json.dumps(q,ensure_ascii=False).encode()+b'\n')
             for field in ('password','credential','keyPass','source'):q.pop(field,None)

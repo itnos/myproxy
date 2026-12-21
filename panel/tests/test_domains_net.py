@@ -273,10 +273,17 @@ def ech_checks():
     try:
         # Omitting the flag must enable protection on existing installations.
         N.apply(state)
+        initial={k:amounts(*k) for k in [(1,'direct'),(1,1),(2,2),(2,'direct')]}
         test(1,'front.example',entry,True)
         synthetic_tls(1,'plain',entry)
         synthetic_tls(1,'ech',cz)
         synthetic_tls(2,'ech',il)
+        for _ in range(60):
+            if all(amounts(*k)[0]>initial[k][0] for k in [(1,'direct'),(1,1),(2,2)]):break
+            time.sleep(.05)
+        assert all(amounts(*k)[0]>initial[k][0] for k in [(1,'direct'),(1,1),(2,2)])
+        assert amounts(2,'direct')==initial[(2,'direct')]
+        print('PASS график для защищённых соединений по реальному решению второй проверки')
         synthetic_tls(2,'ech',il,'different.example')
         encrypted_hello('trojan',cz)
         test(1,'8.8.8.8',cz,True)
@@ -362,7 +369,28 @@ try:
            rules=[rule('service','client'),rule('service','node:2','1'*24),rule('home','direct'),rule('lost','block')])
     st=dict(rules=dict(CZ='1',IL='2'),nodes={'1':{},'2':{}},default=None,routingVersion=2,domainRouting=d,paused=['4'*24])
     cz='CZ 10.221.1.1';il='IL 10.221.2.1';entry='entry 9.9.9.1'
+    # This fixture has no probe loop. Keep simulated online nodes fresh even
+    # under CPU emulation. Failover cases below advance their own clock.
+    N.health=N.ExitHealth(lambda:0)
     for n in (1,2):N.health.record(n,st['nodes'][str(n)],True)
+    N.history=N.TrafficHistory(N.ROOT/'traffic.sqlite3')
+    def amounts(client,server):
+        N.history.flush()
+        key=N.exit_usage.key(server,{}) if type(server)==int else server
+        chart=N.history.chart('hour',str(client)*24,key)
+        return [sum(v[i] for v in chart['bins'] if v) for i in (0,1)]
+    def received(client,server):
+        for _ in range(40):
+            if min(amounts(client,server))>0:return
+            time.sleep(.05)
+        raise AssertionError((client,server,N._domain_meter and N._domain_meter.ready,amounts(client,'')))
+    N.apply(st)
+    test(1,'example.com',il,True)
+    test(2,'example.com',cz,True)
+    test(2,'local.example',entry)
+    received(1,2);received(2,1);received(2,'direct')
+    assert amounts(2,2)==[0,0] and amounts(1,1)==[0,0] and amounts(4,'')==[0,0]
+    print('PASS график по фактическим выходам Amnezia, правила сайта и прямой путь',flush=True)
     import panel_https
     panel_https.amnezia(N.ROOT,st,cs,ns,wan,test)
     # При потере назначения не открываем путь по префиксу. Два других
@@ -485,12 +513,18 @@ try:
     for n in (1,3):poll(n,True)
     N.apply(planned)
     test(1,'example.com',de,True)
+    received(1,3)
     cmd('ip','link','set',N.ifname(2),'up')
     cmd('ip','route','replace','default','dev',N.ifname(2),'table',49002)
     clock[0]=6
     poll(2,True)
+    before=amounts(1,2)
     N.apply(planned)
     test(1,'example.com',il,True)
+    for _ in range(40):
+        if amounts(1,2)[0]>before[0]:break
+        time.sleep(.05)
+    assert amounts(1,2)[0]>before[0] and amounts(1,3)[0]>0
     print('PASS запуск с недоступным выходом, резерв и первый успешный HTTPS без ожидания',flush=True)
     test(1,'local.example',de)
     test(2,'example.com',entry,True)

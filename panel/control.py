@@ -1714,6 +1714,17 @@ def reserve_operation(op):
 def run(q):
     op=q['op']
     if op=='update_status':return dict(version=U.current(),update=U.status())
+    if op=='traffic':
+        client,node,period=q.get('client'),q.get('server'),q.get('period')
+        require(set(q)=={'op','rev','period','client','server'} and period in ('hour','day') and
+                isinstance(client,str) and (not client or T.valid_ref(client)) and
+                isinstance(node,str),'Проверьте фильтры трафика.')
+        st=N.settings()
+        require(q['rev']==st['rev'],'Обновите данные панели.')
+        if node not in ('','direct','other'):
+            require(node in st['nodes'],'Сервер больше не доступен.')
+            node=N.exit_usage.key(int(node),st['nodes'][node])
+        return dict(chart=N.history.chart(period,client,node) if N.history else None)
     require(not T.journal().exists(),'Служба завершает изменение настроек. Обновите данные чуть позже.')
     if op=='keenetic_progress':
         require(I.keenetic_fields(q) and T.valid_ref(q['ref']),I.KS_BAD)
@@ -2057,6 +2068,7 @@ if __name__=='__main__':
         os.chmod(SOCK,0o660)
         import signal
         N.usage=N.ClientUsage(ROOT/'usage.json')
+        N.history=N.TrafficHistory(ROOT/'traffic.sqlite3')
         N.health.load_history()
         def terminate(*args):raise SystemExit(0)
         signal.signal(signal.SIGTERM,terminate)
@@ -2069,5 +2081,6 @@ if __name__=='__main__':
         threading.Thread(target=WebWatchdog().watch,daemon=True,name='web-watchdog').start()
         try:server.serve_forever()
         finally:
+            N.history.flush()
             N.health.flush_history()
             N.usage.flush()
