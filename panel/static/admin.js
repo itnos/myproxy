@@ -355,6 +355,178 @@
 		while(bytes>=1000&&i<units.length-1){bytes/=1000;i++}
 		return byteFormat.format(bytes)+'\u00a0'+units[i]
 	}
+	// All three resource plots share the selected interval and the same scale.
+	function resourceView(get,stamp){
+		const keys=['cpu','ram','disk'],names=['Процессор','Память','Диск']
+		const range=get('position'),axis=get('axis'),panel=get('system')
+		const fmt=new Intl.NumberFormat('ru-RU',{maximumFractionDigits:1})
+		const pct=v=>Number.isFinite(v)?fmt.format(v)+'%':'—'
+		const at=t=>stamp.format(t*1000)
+		const duration=n=>n<60?n+' с':n<3600?Math.floor(n/60)+' мин'+(n%60?' '+n%60+' с':''):Math.floor(n/3600)+' ч '+Math.floor(n/60%60)+' мин'
+		const text=(key,label)=>{get(key).textContent=label}
+		const help={
+			resources:['Ресурсы входного сервера','Вверху показаны свежие замеры всего VPS. На графиках сплошная линия показывает среднее, пунктир — наибольшее значение за интервал. Коснитесь графика или наведите указатель, чтобы сравнить все три показателя за одно время.','За час видны 60 минут, за сутки — 24 часа. История за последние сутки хранится на этом сервере. Пробел означает, что замеров нет.'],
+			cpu:['Процессор','Текущее значение показывает, какую часть времени за последнюю секунду работали все виртуальные ядра вместе. Если полностью занято одно из четырёх ядер, общая нагрузка будет около 25%.','Среднее считается по процессорному времени. Пик — самая загруженная секунда. Рядом с названием указано, как долго загрузка превышала 90% суммарно за выбранный период.'],
+			ram:['Оперативная память','Показана доля занятой памяти. Из общего объёма вычитается память, которую Linux может предоставить приложениям без подкачки. В неё входит часть освобождаемого кэша.','Под процентом виден доступный объём. Чем выше пик на графике, тем меньше был запас памяти.'],
+			disk:['Место на диске','Показано заполнение корневой файловой системы /. Резерв для системных задач исключён из доступного объёма. Другие разделы не учитываются.','Под процентом видно, сколько места ещё доступно. Если осталось меньше 10%, подсветка напомнит проверить свободное место.']
+		}
+		let data=null,index=-1,temporary=false
+		function explain(key){
+			const [title,first,second]=help[key]
+			text('guide-title',title)
+			text('help1',first)
+			text('help2',second)
+			get('guide').showModal()
+		}
+		for(const b of panel.querySelectorAll('button[data-help]'))b.onclick=()=>explain(b.dataset.help)
+		get('dismiss').onclick=()=>get('guide').close()
+		function note(message){
+			text('note',message||(temporary?'История только в памяти':data?.partial.length?'Неполные данные':
+				data?.since>data?.start?'Сбор с '+at(data.since):''))
+		}
+		function live(current,temp=false,message=''){
+			temporary=temp
+			text('now',current?'Сейчас · '+new Date(current.at*1000).toLocaleTimeString('ru-RU'):'Сейчас')
+			text('cpu',pct(current?.cpu))
+			text('cores',current?.cores?current.cores+' vCPU':'')
+			for(const key of ['ram','disk']){
+				const item=current?.[key],mem=key==='ram',id=mem?'avail':'free'
+				text(key,pct(item?.used))
+				text(key+'-size',item?traffic(item.total):'')
+				text(id,item?traffic(item.free)+(mem?' доступно':' свободно'):'')
+				const low=!!item&&!mem&&item.used>90
+				get(key).classList.toggle('ms-low',low)
+				get(id).classList.toggle('ms-low',low)
+			}
+			note(message||(!current?'Нет свежих данных':''))
+		}
+		function select(i){
+			if(!data)return
+			index=i
+			const group=i<0?data.overall:data.bins[i]
+			const span=i<0?(data.step===60?'За час':'За сутки'):at(data.start+i*data.step)+'–'+at(data.start+(i+1)*data.step)
+			text('selection',span+((i>=0&&data.partial.includes(i))?' · частично':''))
+			let spoken=span
+			for(const [k,key] of keys.entries()){
+				const pair=group?.[key],label=get(key+'-stat')
+				const cursor=get(key+'-plot').querySelector('.ms-selection')
+				if(cursor){
+					cursor.setAttribute('visibility',i<0?'hidden':'visible')
+					if(i>=0)cursor.setAttribute('x',32+i*Number(cursor.getAttribute('width')))
+				}
+				label.replaceChildren()
+				if(!pair){
+					label.textContent='Нет замеров'
+					spoken+=', '+names[k]+' нет замеров'
+					continue
+				}
+				const peak=document.createElement('em')
+				peak.textContent=pct(pair[1])
+				label.append(pct(pair[0]),peak)
+				spoken+=', '+names[k]+' в среднем '+pct(pair[0])+', пик '+pct(pair[1])
+			}
+			text('high',group?.high?'>90% · '+duration(group.high):'')
+			if(i>=0)range.value=i
+			range.setAttribute('aria-valuetext',spoken)
+		}
+		function draw(){
+			if(!data||!panel.clientWidth)return
+			const n=data.bins.length
+			for(const key of keys){
+				const chart=get(key+'-plot'),w=chart.clientWidth-32,h=chart.clientHeight-10
+				if(w<=0||h<=0)continue
+				const x=i=>32+i*w/n,y=v=>5+h*(1-v/100)
+				const node=(tag,attrs)=>{
+					const elem=document.createElementNS('http://www.w3.org/2000/svg',tag)
+					for(const [k,v] of Object.entries(attrs))elem.setAttribute(k,v)
+					chart.append(elem)
+					return elem
+				}
+				chart.replaceChildren()
+				for(const v of [0,50,100]){
+					node('line',{x1:32,x2:32+w,y1:y(v),y2:y(v),stroke:'var(--edge)'})
+					node('text',{x:26,y:y(v)+3.5,'text-anchor':'end'}).textContent=v
+				}
+				// A gap must stay a gap. Separate paths also let the first
+				// measured minute stand on its own with no invented baseline.
+				let i=0
+				while(i<n){
+					if(!data.bins[i]?.[key]){i++;continue}
+					const start=i
+					while(i<n&&data.bins[i]?.[key])i++
+					for(const k of [0,1]){
+						const value=j=>y(data.bins[j][key][k])
+						let d='M'+x(start)+' '+value(start)
+						for(let j=start;j<i;j++)d+=' L'+x(j+.5)+' '+value(j)
+						d+=' L'+x(i)+' '+value(i-1)
+						if(!k)node('path',{d:d+' L'+x(i)+' '+y(0)+' L'+x(start)+' '+y(0)+' Z',fill:'var(--in)',opacity:'.11'})
+						node('path',{d,fill:'none',stroke:k?'var(--peak)':'var(--in)','stroke-width':k?1.6:2.1,
+							'stroke-dasharray':k?'4 3':'none','stroke-linecap':'round','stroke-linejoin':'round'})
+					}
+				}
+				node('rect',{class:'ms-selection',x:32,y:4,width:w/n,height:h+2,visibility:'hidden'})
+			}
+			const steps=panel.clientWidth<430?4:6
+			axis.replaceChildren()
+			for(let i=0;i<=steps;i++){
+				const mark=document.createElement('span')
+				mark.textContent=at(data.start+data.step*n*i/steps)
+				axis.append(mark)
+			}
+			select(index)
+		}
+		function update(result){
+			const next=result.chart
+			if(next){
+				if(![60,3600].includes(next.step)||next.bins?.length!==(next.step===60?60:24)||!Array.isArray(next.partial))throw Error()
+				if(data&&index>=0&&data.start!==next.start)index=-1
+				data=next
+				range.max=data.bins.length-1
+				range.disabled=!data.overall
+				if(index<0)range.value=range.max
+				draw()
+			}
+			live(result.current,result.temporary)
+		}
+		function reset(){
+			data=null
+			index=-1
+			range.disabled=true
+			axis.replaceChildren()
+			for(const key of keys){
+				get(key+'-plot').replaceChildren()
+				text(key+'-stat','')
+			}
+			text('selection','')
+			text('high','')
+			live(null,false,'Загрузка…')
+		}
+		function point(e){
+			if(!data)return
+			const box=range.getBoundingClientRect(),n=data.bins.length
+			const i=Math.min(n-1,Math.max(0,Math.floor((e.clientX-box.left)*n/box.width)))
+			if(i!==index)select(i)
+		}
+		// Handle touch on the plot. A native range thumb otherwise offsets
+		// the selected minute on narrow screens. Keep it for keyboard input.
+		const surface=get('history')
+		surface.onpointerdown=e=>{
+			e.preventDefault()
+			surface.classList.add('ms-pointing')
+			range.focus({preventScroll:true})
+			point(e)
+		}
+		surface.onpointermove=point
+		range.oninput=range.onfocus=()=>select(+range.value)
+		range.onblur=surface.onpointercancel=()=>{surface.classList.remove('ms-pointing');select(-1)}
+		surface.onpointerleave=e=>{if(e.pointerType==='mouse')select(-1)}
+		range.onkeydown=e=>{
+			surface.classList.remove('ms-pointing')
+			if(e.key==='Escape')select(-1)
+		}
+		if(window.ResizeObserver)new ResizeObserver(draw).observe(panel)
+		return {update,reset,help:()=>explain('resources'),failed:()=>live(null,temporary,'Не удалось обновить')}
+	}
 	// The dashboard only receives aggregates for the requested slice. Keep
 	// this request independent of server polling and of any settings write.
 	const trafficChart=(()=>{
@@ -362,6 +534,8 @@
 		const plot=get('plot'),picker=get('pick'),popup=get('popup'),columns=get('columns')
 		const stamp=new Intl.DateTimeFormat('ru-RU',{hour:'2-digit',minute:'2-digit',hourCycle:'h23'})
 		let period='day',request=null,chart=null,active=-1,lastRead=0
+		const resources=resourceView(get,stamp)
+		let system=false,liveTimer=null
 		const time=i=>stamp.format((chart.start+i*chart.step)*1000)
 		function hide(){
 			if(active>=0)columns.children[active]?.classList.remove('mt-active')
@@ -451,13 +625,23 @@
 			if(previous>=0)show(previous)
 		}
 		function cancel(){
+			clearTimeout(liveTimer)
+			liveTimer=null
 			request?.abort()
 			request=null
 			hide()
 		}
-		async function refresh(changed=false){
-			if(!changed&&(request||Date.now()-lastRead<8500))return
-			if(changed){
+		async function refresh(changed=false,nowOnly=false){
+			if(!changed&&request)return
+			if(!changed&&!nowOnly&&Date.now()-lastRead<8500){
+				if(!system||liveTimer)return
+				nowOnly=true
+			}
+			if(changed&&system){
+				cancel()
+				chart=null
+				resources.reset()
+			}else if(changed){
 				cancel()
 				chart=null
 				for(const id of ['total','down','up'])get(id).textContent='—'
@@ -467,9 +651,18 @@
 				picker.disabled=true
 			}
 			const req=request=new AbortController(),view=db
-			lastRead=Date.now()
+			clearTimeout(liveTimer)
+			if(!system)lastRead=Date.now()
 			const timer=setTimeout(()=>req.abort(),7000)
 			try{
+				if(system){
+					const result=await api({op:'resources',period:nowOnly?'now':period},'/api/manage',req.signal)
+					if(request===req&&view===db){
+						resources.update(result)
+						if(result.chart)lastRead=Date.now()
+					}
+					return
+				}
 				const data=await api({op:'traffic',period,server:server.value,client:client.value},'/api/manage',req.signal)
 				if(request!==req||view!==db)return
 				const next=data.chart
@@ -478,10 +671,21 @@
 					next.bins.some(b=>b!==null&&(!Array.isArray(b)||b.length!==2||b.some(v=>!Number.isFinite(v)||v<0))))throw Error()
 				redraw(next)
 			}catch{
-				if(request===req)get('status').textContent=chart?'Не обновлено':'Данные недоступны'
+				if(request===req){
+					if(system){
+						if(!nowOnly)lastRead=0
+						resources.failed()
+					}
+					else get('status').textContent=chart?'Не обновлено':'Данные недоступны'
+				}
 			}finally{
 				clearTimeout(timer)
-				if(request===req)request=null
+				if(request===req){
+					request=null
+					if(system)liveTimer=setTimeout(()=>{
+						if(system&&dashboardOpen()&&Date.now()-signedIn<1200000)refresh(false,Date.now()-lastRead<8500)
+					},2000)
+				}
 			}
 		}
 		function init(){
@@ -502,6 +706,16 @@
 			for(const p of ['hour','day'])press(get(p),p===period)
 			refresh(true)
 		}
+		for(const id of ['traffic','resources'])get(id).onclick=()=>{
+			const next=id==='resources'
+			if(next===system)return
+			system=next
+			get('filters').hidden=get('traffic-body').hidden=system
+			get('host').hidden=get('system').hidden=!system
+			press(get('traffic'),!system)
+			press(get('resources'),system)
+			refresh(true)
+		}
 		client.onchange=server.onchange=()=>refresh(true)
 		function point(e){
 			if(!chart)return
@@ -516,7 +730,7 @@
 		picker.oninput=picker.onfocus=()=>show(+picker.value)
 		picker.onkeydown=e=>{if(e.key==='Escape')hide()}
 		document.addEventListener('pointerdown',e=>{if(e.target!==picker)hide()})
-		get('question').onclick=()=>get('info').showModal()
+		get('question').onclick=()=>system?resources.help():get('info').showModal()
 		get('close').onclick=()=>get('info').close()
 		if(window.ResizeObserver)new ResizeObserver(()=>{ticks();if(active>=0)show(active)}).observe(plot)
 		return {init,cancel,refresh}

@@ -1711,9 +1711,213 @@ def reserve_operation(op):
         finally:_domain_waiter.release()
     if not busy.acquire(False):raise Reject('Уже выполняется другая операция. Повторите чуть позже.')
 
+class ResourceHistory:
+    """Ingress host only. The sampler is the sole writer, outside routing locks."""
+    fields=('first','last','busy','ticks','cpu_peak','cpu_n','high',
+            'ram_sum','ram_peak','ram_n','disk_sum','disk_peak','disk_n')
+
+    def __init__(self,path):
+        self.path=path
+        self.lock=threading.Lock()
+        self.stop=threading.Event()
+        self.rows={}
+        self.dirty=set()
+        self.latest=None
+        self.previous=None
+        self.error=False
+
+    @staticmethod
+    def cpu():
+        # user and nice already include guest and guest_nice.
+        with open('/proc/stat',encoding='ascii') as f:fields=f.readline().split()
+        if len(fields)<9 or fields[0]!='cpu':raise ValueError()
+        return tuple(map(int,fields[1:9]))
+
+    @staticmethod
+    def memory():
+        values={}
+        with open('/proc/meminfo',encoding='ascii') as f:
+            for line in f:
+                name,_,rest=line.partition(':')
+                if name in ('MemTotal','MemAvailable'):
+                    value,units=rest.split()
+                    if units!='kB':raise ValueError()
+                    values[name]=int(value)*1024
+                if len(values)==2:break
+        return values['MemAvailable'],values['MemTotal']
+
+    @staticmethod
+    def disk():
+        v=os.statvfs('/')
+        # Exclude reserved blocks from the effective capacity, like df.
+        return v.f_bavail*v.f_frsize,(v.f_blocks-v.f_bfree+v.f_bavail)*v.f_frsize
+
+    @staticmethod
+    def read(fn):
+        try:return fn()
+        except (OSError,KeyError,ValueError):return None
+
+    def sample(self,at,mon,cpu,cores,ram,disk):
+        # Timestamp the interval by its start. A reading at exactly 17:00:00
+        # completes the last second of 16:59, not the first second of 17:00.
+        sec=at-1
+        m=sec//60
+        prior=self.previous
+        self.previous=at,mon,cpu,cores
+        busy=ticks=0
+        if (prior and cpu and prior[2] and at-prior[0]==1 and
+                .5<=mon-prior[1]<=1.5 and prior[3]==cores):
+            delta=[a-b for a,b in zip(cpu,prior[2])]
+            # Skip a reset or inconsistent tick rather than fabricating a
+            # spike. Idle, I/O wait and hypervisor steal are not CPU work.
+            if min(delta)>=0:
+                ticks=sum(delta)
+                busy=sum(delta[i] for i in (0,1,2,5,6))
+        load=100*busy/ticks if ticks else None
+        current=dict(at=at,cpu=load,cores=cores)
+        for key,pair in [('ram',ram),('disk',disk)]:
+            current[key]=None
+            if pair and 0<=pair[0]<=pair[1] and pair[1]:
+                free,total=pair
+                current[key]=dict(free=free,total=total,used=100*(total-free)/total)
+        with self.lock:
+            # Only the second poll completes a measured interval. Don't
+            # charge the second before startup as a missing CPU sample.
+            if not prior:
+                self.latest=current
+                return
+            if (prior[0]-1)//60!=m or at<=prior[0]:
+                for old in list(self.rows):
+                    if not m-1439<=old<=m:
+                        self.rows.pop(old)
+                        self.dirty.discard(old)
+            row=self.rows.setdefault(m,dict.fromkeys(self.fields,0))
+            if row['last']>sec:
+                # A backward wall-clock correction must not duplicate data.
+                if at==row['last']:return
+                row=self.rows[m]=dict.fromkeys(self.fields,0)
+            if not row['last']:row['first']=sec
+            row['last']=at
+            if ticks:
+                row['busy']+=busy
+                row['ticks']+=ticks
+                row['cpu_peak']=max(row['cpu_peak'],load)
+                row['cpu_n']+=1
+                row['high']+=int(load>90)
+            for key in ('ram','disk'):
+                if not current[key]:continue
+                value=current[key]['used']
+                row[key+'_sum']+=value
+                row[key+'_peak']=max(row[key+'_peak'],value)
+                row[key+'_n']+=1
+            self.dirty.add(m)
+            self.latest=current
+
+    def persist(self,at,load=False):
+        # Read once at startup. One short transaction per minute afterwards,
+        # even when nobody has the dashboard open. No disk I/O in requests.
+        m=(at-1)//60
+        try:
+            import sqlite3,contextlib
+            fd=os.open(self.path,os.O_CREAT|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+            try:os.fchmod(fd,0o600)
+            finally:os.close(fd)
+            with contextlib.closing(sqlite3.connect(self.path,timeout=.2)) as db,db:
+                db.execute('CREATE TABLE IF NOT EXISTS samples(m INTEGER PRIMARY KEY,'+
+                           ','.join(self.fields)+')')
+                db.execute('DELETE FROM samples WHERE m<? OR m>?',(m-1439,m))
+                if load:
+                    rows={}
+                    for minute,*values in db.execute('SELECT m,'+','.join(self.fields)+' FROM samples'):
+                        if not all(type(x) in (int,float) and 0<=x<float('inf') for x in values):continue
+                        row=dict(zip(self.fields,values))
+                        if not minute*60<=row['first']<row['last']<=(minute+1)*60:continue
+                        if row['busy']>row['ticks'] or bool(row['ticks'])!=bool(row['cpu_n']):continue
+                        if row['high']>row['cpu_n'] or any(row[k+'_n']>60 or row[k+'_peak']>100
+                                                           for k in ('cpu','ram','disk')):continue
+                        rows[minute]=row
+                    with self.lock:self.rows=rows
+                if self.dirty:
+                    db.executemany('INSERT OR REPLACE INTO samples VALUES(?'+',?'*len(self.fields)+')',
+                                   ([i]+[self.rows[i][f] for f in self.fields] for i in self.dirty if m-1439<=i<=m))
+            self.dirty.clear()
+            self.error=False
+        except Exception:
+            if not self.error:print('MyProxy: история ресурсов доступна только в памяти',flush=True)
+            self.error=True
+
+    def watch(self):
+        at=round(time.time())
+        self.persist(at,load=True)
+        try:
+            while not self.stop.is_set():
+                try:
+                    at=round(time.time())
+                    self.sample(at,time.monotonic(),self.read(self.cpu),os.cpu_count(),
+                                self.read(self.memory),self.read(self.disk))
+                    if at%60==0 or len(self.dirty)>1 and not self.error:self.persist(at)
+                except Exception:
+                    self.previous=None
+                # Re-align after suspension or a clock change, never replay
+                # missed polls in a burst.
+                self.stop.wait(max(.1,min(1.5,at+1-time.time())))
+        finally:self.persist(at)
+
+    @staticmethod
+    def summary(rows):
+        if not rows:return None
+        result={}
+        for key in ('cpu','ram','disk'):
+            n=sum(r[key+'_n'] for r in rows)
+            if not n:
+                result[key]=None
+                continue
+            if key=='cpu':
+                # Aggregate the raw times, not rounded minute percentages.
+                mean=100*sum(r['busy'] for r in rows)/sum(r['ticks'] for r in rows)
+            else:mean=sum(r[key+'_sum'] for r in rows)/n
+            result[key]=[round(mean,2),round(max(r[key+'_peak'] for r in rows),2)]
+        result['high']=sum(r['high'] for r in rows) if result['cpu'] else None
+        return result
+
+    def report(self,period):
+        now=round(time.time())
+        with self.lock:
+            current=self.latest
+            if not current or not 0<=now-current['at']<=4:current=None
+            result=dict(current=current,temporary=self.error)
+            if period=='now':return result
+            # Requests arriving just before the next sample should not
+            # flag an interval that is still being measured as a gap.
+            if current and now-current['at']<=1:now=current['at']
+            step,count=(1,60) if period=='hour' else (60,24)
+            end=(now-1)//60+1
+            start=end-step*count
+            rows={m:r.copy() for m,r in self.rows.items() if start<=m<end}
+        first=min((r['first'] for r in rows.values()),default=now)
+        bins=[]
+        partial=[]
+        for i in range(count):
+            left=start+i*step
+            group=[rows[m] for m in range(left,left+step) if m in rows]
+            bins.append(self.summary(group))
+            expected=min(now,(left+step)*60)-max(first,left*60)
+            if expected>0 and any(sum(r[k+'_n'] for r in group)<expected for k in ('cpu','ram','disk')):
+                partial.append(i)
+        result['chart']=dict(start=start*60,step=step*60,since=first,bins=bins,
+                             overall=self.summary(list(rows.values())),partial=partial)
+        return result
+
+resources=None
+
 def run(q):
     op=q['op']
     if op=='update_status':return dict(version=U.current(),update=U.status())
+    if op=='resources':
+        require(set(q)=={'op','rev','period'} and q['period'] in ('now','hour','day') and
+                type(q['rev']) is int and q['rev']>=0,'Проверьте период статистики.')
+        require(resources is not None,'Статистика временно недоступна.')
+        return resources.report(q['period'])
     if op=='traffic':
         client,node,period=q.get('client'),q.get('server'),q.get('period')
         require(set(q)=={'op','rev','period','client','server'} and period in ('hour','day') and
@@ -2069,10 +2273,13 @@ if __name__=='__main__':
         import signal
         N.usage=N.ClientUsage(ROOT/'usage.json')
         N.history=N.TrafficHistory(ROOT/'traffic.sqlite3')
+        resources=ResourceHistory(ROOT/'resources.sqlite3')
         N.health.load_history()
         def terminate(*args):raise SystemExit(0)
         signal.signal(signal.SIGTERM,terminate)
         threading.Thread(target=N.watch_usage,daemon=True,name='client-statistics').start()
+        sampler=threading.Thread(target=resources.watch,daemon=True,name='resource-statistics')
+        sampler.start()
         threading.Thread(target=monitor,daemon=True).start()
         threading.Thread(target=N.watch_exits,daemon=True,name='exit-health').start()
         threading.Thread(target=N.watch_dns,daemon=True,name='dns-health').start()
@@ -2081,6 +2288,8 @@ if __name__=='__main__':
         threading.Thread(target=WebWatchdog().watch,daemon=True,name='web-watchdog').start()
         try:server.serve_forever()
         finally:
+            resources.stop.set()
+            sampler.join(timeout=1)
             N.history.flush()
             N.health.flush_history()
             N.usage.flush()

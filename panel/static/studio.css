@@ -963,3 +963,80 @@ html:has(#mpl-editor[open]){overflow:hidden}
 }
 #mp-route-lab #mpl-traffic #mpl-mt-status{text-align:right}
 #mp-route-lab #mpl-traffic .mt-slot.mt-missing{background:repeating-linear-gradient(-45deg,transparent 0 5px,color-mix(in srgb,var(--soft) 9%,transparent) 5px 6px)}
+
+/* Единая шкала времени для ресурсов входного сервера */
+#mp-route-lab #mpl-traffic{--peak:light-dark(#ac560d,#ffc077)}
+#mp-route-lab #mpl-traffic #mpl-mt-metrics{display:flex;padding:0 var(--f);gap:clamp(10px,3.7cqw,28px);border-bottom:1px solid var(--edge)}
+#mp-route-lab #mpl-traffic #mpl-mt-metrics button{gap:5px;font-size:13px;color:var(--soft);padding:0 1px;border:0;border-radius:0;min-height:41px;background:none;position:relative}
+#mp-route-lab #mpl-traffic #mpl-mt-metrics [aria-pressed="true"]{color:var(--ac)}
+#mp-route-lab #mpl-traffic #mpl-mt-metrics [aria-pressed="true"]:after{content:"";height:3px;position:absolute;bottom:-1px;left:0;right:0;background:var(--ac);border-radius:3px 3px 0 0}
+#mp-route-lab #mpl-traffic #mpl-mt-metrics #mpl-mt-host{margin-left:auto;align-self:center;font-size:12px;color:var(--soft)}
+#mp-route-lab #mpl-traffic #mpl-mt-system{padding-top:11px}
+#mp-route-lab #mpl-traffic .ms-now,#mp-route-lab #mpl-traffic .ms-legend{color:var(--soft);font-size:12px;display:flex;align-items:center;justify-content:space-between}
+#mp-route-lab #mpl-traffic .ms-now span:first-child{font-weight:600;color:var(--soft)}
+#mp-route-lab #mpl-traffic .ms-current{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:6px 0 14px}
+#mp-route-lab #mpl-traffic .ms-current strong{display:block;font-size:clamp(21px,4.3cqw,27px);line-height:1.25;letter-spacing:-.04em;font-weight:680}
+#mp-route-lab #mpl-traffic .ms-current small{display:block;color:var(--soft);font-size:12px;line-height:1.35;margin-top:3px}
+#mp-route-lab #mpl-traffic .ms-low{color:var(--peak)}
+#mp-route-lab #mpl-traffic .ms-label{display:flex;align-items:center;font-size:13px;font-weight:550;color:var(--ink)}
+#mp-route-lab #mpl-traffic button.ms-help{margin:0;padding:0;border:0;color:var(--soft);background:none;width:28px;min-height:26px}
+#mp-route-lab #mpl-traffic .ms-help span{display:grid;place-items:center;width:15px;height:15px;border:1px solid currentColor;border-radius:50%;font-size:11px;line-height:1}
+#mp-route-lab #mpl-traffic .ms-legend{border-top:1px solid var(--edge);padding:12px 0 1px;gap:6px}
+#mp-route-lab #mpl-traffic .ms-legend div,#mp-route-lab #mpl-traffic .ms-legend span{display:flex;align-items:center;gap:6px}
+#mp-route-lab #mpl-traffic .ms-legend div{gap:17px}
+#mp-route-lab #mpl-traffic .ms-legend strong{font-weight:550;color:var(--ink)}
+#mp-route-lab #mpl-traffic #mpl-mt-history{position:relative;cursor:crosshair;touch-action:pan-y;user-select:none}
+#mp-route-lab #mpl-traffic .ms-chart{padding-top:11px}
+#mp-route-lab #mpl-traffic .ms-figure{height:clamp(61px,11.6cqw,82px);margin:7px 0 3px}
+#mp-route-lab #mpl-traffic .ms-figure svg{display:block;width:100%;height:100%;overflow:visible}
+#mp-route-lab #mpl-traffic .ms-caption{display:flex;align-items:baseline;gap:10px;font-size:13px;line-height:1.4}
+#mp-route-lab #mpl-traffic .ms-caption strong{font-weight:630;letter-spacing:-.015em}
+#mp-route-lab #mpl-traffic .ms-caption span{font-size:12px;color:var(--soft)}
+#mp-route-lab #mpl-traffic .ms-caption b{margin-left:auto;display:flex;align-items:baseline;gap:10px;color:var(--ac);font-weight:625}
+#mp-route-lab #mpl-traffic .ms-caption b em{font-style:normal;color:var(--peak)}
+#mp-route-lab #mpl-traffic #mpl-mt-position{position:absolute;left:32px;top:0;bottom:0;width:calc(100% - 32px);height:100%;opacity:0;margin:0;pointer-events:none}
+#mp-route-lab #mpl-traffic #mpl-mt-history:not(.ms-pointing):has(input:focus-visible){outline:2px solid var(--ac);outline-offset:1px}
+#mp-route-lab #mpl-traffic #mpl-mt-axis{margin:6px 0 0 32px;display:flex;justify-content:space-between;color:var(--soft);font-size:11px;line-height:1.4}
+#mp-route-lab #mpl-traffic #mpl-mt-axis span:not(:first-child,:last-child){width:0;display:flex;justify-content:center}
+#mp-route-lab #mpl-traffic #mpl-mt-axis span:first-child{width:0}
+#mp-route-lab #mpl-traffic #mpl-mt-axis span:last-child{width:0;display:flex;justify-content:flex-end}
+#mp-route-lab #mpl-traffic .ms-mean,#mp-route-lab #mpl-traffic .ms-peak{width:15px;height:3px;border-radius:1px;background:var(--in)}
+#mp-route-lab #mpl-traffic .ms-peak{background:repeating-linear-gradient(to right,var(--peak) 0 5px,transparent 5px 8px)}
+#mp-route-lab #mpl-traffic .ms-now{gap:6px;min-height:18px}
+#mp-route-lab #mpl-traffic .ms-now span:first-child{flex:none}
+#mp-route-lab #mpl-traffic #mpl-mt-note{text-align:right}
+#mp-route-lab #mpl-traffic #mpl-mt-dismiss{font-size:22px;line-height:1;background:var(--mat);color:var(--ac);border:none}
+#mp-route-lab #mpl-traffic .ms-caption{flex-wrap:wrap;row-gap:2px}
+#mp-route-lab #mpl-traffic .ms-label{line-height:1.2}
+#mp-route-lab #mpl-traffic .ms-current small{min-height:17px}
+#mp-route-lab #mpl-traffic .ms-current small.ms-low{color:var(--peak);font-weight:600}
+#mp-route-lab #mpl-traffic .ms-figure svg text{font-family:inherit;fill:var(--soft);font-size:11px}
+#mp-route-lab #mpl-traffic .ms-figure .ms-selection{fill:color-mix(in srgb,var(--ac) 17%,transparent)}
+@container traffic (max-width:630px){
+  #mp-route-lab #mpl-traffic #mpl-mt-metrics{padding:0 11px;gap:16px}
+  #mp-route-lab #mpl-traffic #mpl-mt-metrics button{font-size:13px;gap:3px;padding:0}
+}
+@media(pointer:coarse){
+  #mp-route-lab #mpl-traffic #mpl-mt-metrics button{min-height:44px}
+  #mp-route-lab #mpl-traffic .ms-help:after{content:"";position:absolute;inset:-8px}
+  #mp-route-lab #mpl-traffic .ms-help{position:relative}
+  #mp-route-lab #mpl-traffic #mpl-mt-dismiss{min-width:44px}
+}
+@container traffic (max-width:450px){
+  #mp-route-lab #mpl-traffic .ms-current{gap:5px}
+  #mp-route-lab #mpl-traffic .ms-current small,#mp-route-lab #mpl-traffic .ms-caption span,#mp-route-lab #mpl-traffic .ms-now,#mp-route-lab #mpl-traffic .ms-legend{font-size:11px}
+  #mp-route-lab #mpl-traffic .ms-label{font-size:12px}
+  #mp-route-lab #mpl-traffic button.ms-help{width:21px}
+  #mp-route-lab #mpl-traffic .ms-caption,#mp-route-lab #mpl-traffic .ms-caption b{column-gap:6px;font-size:12px}
+  #mp-route-lab #mpl-traffic .ms-legend div{gap:10px}
+  #mp-route-lab #mpl-traffic .ms-legend span{gap:4px}
+  #mp-route-lab #mpl-traffic #mpl-mt-metrics #mpl-mt-host{font-size:11px}
+}
+@container traffic (max-width:340px){
+  #mp-route-lab #mpl-traffic #mpl-mt-question{width:31px}
+  #mp-route-lab #mpl-traffic .mt-mode button{font-size:12px;padding-inline:6px}
+  #mp-route-lab #mpl-traffic h2{font-size:15px}
+  #mp-route-lab #mpl-traffic #mpl-mt-metrics{padding:0 8px}
+  #mp-route-lab #mpl-traffic .ms-current{grid-template-columns:1.05fr 1fr 1fr}
+  #mp-route-lab #mpl-traffic .ms-label{font-size:11px}
+}

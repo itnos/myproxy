@@ -44,10 +44,10 @@
     <div id="mpl-sync" class="mp-readout mp-block" role="alert" hidden></div>
     <div id="mpl-endpoint-warning" class="mp-readout mp-block" role="alert" hidden></div>
     <div id="mpl-message" role="status" class="mp-readout" hidden></div>
-    <section id="mpl-traffic" aria-label="Трафик MyProxy">
+    <section id="mpl-traffic" aria-label="Статистика MyProxy">
       <header>
-        <div class="mt-heading"><h2>Трафик</h2><button type="button" id="mpl-mt-question" aria-label="Как учитывается трафик" aria-haspopup="dialog"><span>?</span></button></div>
-        <div class="mt-filters">
+        <div class="mt-heading"><h2>Статистика</h2><button type="button" id="mpl-mt-question" aria-label="Как собирается статистика" aria-haspopup="dialog"><span>?</span></button></div>
+        <div class="mt-filters" id="mpl-mt-filters">
           <select id="mpl-mt-server" aria-label="Сервер"></select>
           <select id="mpl-mt-client" aria-label="Клиент"></select>
         </div>
@@ -56,7 +56,49 @@
           <button type="button" id="mpl-mt-day" aria-pressed="true">За сутки</button>
         </div>
       </header>
-      <div class="mt-body">
+      <div id="mpl-mt-metrics" role="group" aria-label="Вид статистики">
+        <button type="button" id="mpl-mt-traffic" aria-pressed="true">Трафик</button>
+        <button type="button" id="mpl-mt-resources" aria-pressed="false">Ресурсы</button>
+        <span id="mpl-mt-host" hidden>Входной сервер</span>
+      </div>
+      <div class="mt-body" id="mpl-mt-system" hidden>
+        <div class="ms-now"><span id="mpl-mt-now">Сейчас</span><span id="mpl-mt-note" role="status"></span></div>
+        <div class="ms-current">
+          <div>
+            <div class="ms-label">Процессор<button class="ms-help" type="button" data-help="cpu" aria-label="Как считается нагрузка процессора" aria-haspopup="dialog"><span>?</span></button></div>
+            <strong id="mpl-mt-cpu">—</strong><small id="mpl-mt-cores"></small>
+          </div>
+          <div>
+            <div class="ms-label">Память<button class="ms-help" type="button" data-help="ram" aria-label="Как считается занятая память" aria-haspopup="dialog"><span>?</span></button></div>
+            <strong id="mpl-mt-ram">—</strong><small id="mpl-mt-avail"></small>
+          </div>
+          <div>
+            <div class="ms-label">Диск /<button class="ms-help" type="button" data-help="disk" aria-label="Как считается место на диске" aria-haspopup="dialog"><span>?</span></button></div>
+            <strong id="mpl-mt-disk">—</strong><small id="mpl-mt-free"></small>
+          </div>
+        </div>
+        <div class="ms-legend">
+          <div><span><i class="ms-mean"></i>Среднее</span><span><i class="ms-peak"></i>Пик</span></div>
+          <strong id="mpl-mt-selection"></strong>
+        </div>
+        <div id="mpl-mt-history">
+          <div class="ms-chart">
+            <div class="ms-caption"><strong>Процессор</strong><span id="mpl-mt-high"></span><b id="mpl-mt-cpu-stat"></b></div>
+            <div class="ms-figure"><svg id="mpl-mt-cpu-plot" aria-hidden="true"></svg></div>
+          </div>
+          <div class="ms-chart">
+            <div class="ms-caption"><strong>Память</strong><span id="mpl-mt-ram-size"></span><b id="mpl-mt-ram-stat"></b></div>
+            <div class="ms-figure"><svg id="mpl-mt-ram-plot" aria-hidden="true"></svg></div>
+          </div>
+          <div class="ms-chart">
+            <div class="ms-caption"><strong>Диск /</strong><span id="mpl-mt-disk-size"></span><b id="mpl-mt-disk-stat"></b></div>
+            <div class="ms-figure"><svg id="mpl-mt-disk-plot" aria-hidden="true"></svg></div>
+          </div>
+          <input type="range" id="mpl-mt-position" aria-label="Значения на всех трёх графиках за выбранный интервал" min="0" max="23" step="1" value="23" disabled>
+        </div>
+        <div id="mpl-mt-axis" aria-hidden="true"></div>
+      </div>
+      <div class="mt-body" id="mpl-mt-traffic-body">
         <div class="mt-summary" aria-live="polite">
           <div><span>Всего</span><strong id="mpl-mt-total"></strong></div>
           <div><span><i class="mt-in"></i>Входящий</span><strong id="mpl-mt-down"></strong></div>
@@ -78,6 +120,10 @@
           </div>
         </div>
       </div>
+      <dialog id="mpl-mt-guide" aria-labelledby="mpl-mt-guide-title">
+        <div class="mt-detail"><h2 id="mpl-mt-guide-title"></h2><button type="button" id="mpl-mt-dismiss" aria-label="Закрыть">×</button></div>
+        <p id="mpl-mt-help1"></p><p id="mpl-mt-help2"></p>
+      </dialog>
       <dialog id="mpl-mt-info" aria-labelledby="mpl-mt-explain">
         <div class="mt-detail"><h2 id="mpl-mt-explain">Как считается трафик</h2><button type="button" id="mpl-mt-close" aria-label="Закрыть">×</button></div>
         <p>Входящий трафик клиент получает, исходящий отправляет. Высота столбика показывает их сумму.</p>

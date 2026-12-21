@@ -163,7 +163,88 @@ def http():
             auth.reset_mock()
             assert post(q)==200 and api.call_args.args[0]==q
             auth.assert_called_once_with(touch=False)
+        api.reset_mock()
+        q=dict(op='resources',period='now',rev=4)
+        assert post(q)==401 and not api.called
+        with patch.object(W,'authorized',return_value=True) as auth:
+            assert post(q,'https://other.example')==403
+            assert post(dict(q,server='1'))>=400 and post(dict(q,period='month'))>=400 and not api.called
+            auth.reset_mock()
+            assert post(q)==200 and api.call_args.args[0]==q
+            auth.assert_called_once_with(touch=False)
     print('PASS graph is admin-only and background updates do not extend a session')
+
+def resource_history(path):
+    h=C.ResourceHistory(path)
+    with patch('builtins.open',return_value=io.StringIO('cpu  10 20 30 40 50 60 70 80 90 100\ncpu0 123\n')):
+        assert h.cpu()==(10,20,30,40,50,60,70,80)
+    with patch('builtins.open',return_value=io.StringIO('MemTotal: 1024 kB\nMemFree: 5 kB\nMemAvailable: 400 kB\n')):
+        assert h.memory()==(400*1024,1024**2)
+    with patch.object(os,'statvfs') as fs:
+        fs.return_value.f_blocks=110
+        fs.return_value.f_bfree=40
+        fs.return_value.f_bavail=30
+        fs.return_value.f_frsize=4096
+        assert h.disk()==(30*4096,100*4096)
+        fs.assert_called_once_with('/')
+    base=1800000000
+    def sample(i,used,idle,cores=4,ram=(25,100),disk=(10,100)):
+        h.sample(base+i,i,(used,0,0,idle,0,0,0,0),cores,ram,disk)
+    def report(i,period='hour'):
+        with patch.object(time,'time',return_value=base+i),patch.object(C,'resources',h):
+            return C.run(dict(op='resources',rev=1,period=period))
+    sample(0,0,0)
+    assert report(0,'now')['current']['cpu'] is None and not report(0)['chart']['overall']
+    for i in range(1,61):
+        sample(i,20*min(50,i)+100*max(0,i-50),80*min(50,i),ram=(25 if i<=30 else 50,100))
+    with C.busy,patch.object(N,'apply',side_effect=AssertionError),patch.object(N,'settings',side_effect=AssertionError):
+        first=report(60)
+        assert first['current']['cpu']==100 and first['current']['ram']['used']==50
+        assert first['chart']['bins'][-1]==dict(cpu=[33.33,100],ram=[62.5,75],disk=[90,90],high=10)
+        assert len(first['chart']['bins'])==60 and first['chart']['partial']==[]
+        assert report(61)['chart']['partial']==[] and 'chart' not in report(61,'now')
+    for change in (dict(rev=True),dict(period='week'),dict(extra=1)):
+        try:
+            with patch.object(C,'resources',h):C.run({**dict(op='resources',period='hour',rev=1),**change})
+            raise AssertionError('invalid query accepted')
+        except C.Reject:pass
+    # Give the second minute more ticks. Averaging the two percentages
+    # would produce 66.67%, but the CPU was busy for 14000/18000 ticks.
+    for i in range(61,121):sample(i,2000+(i-60)*200,4000)
+    day=report(120,'day')['chart']
+    assert len(day['bins'])==24 and day['overall']==day['bins'][-1] and day['partial']==[]
+    assert day['overall']['cpu']==[77.78,100] and day['overall']['high']==70
+    assert report(125,'now')['current'] is None
+    h.persist(base+120)
+    assert not h.error and path.stat().st_mode&0o777==0o600
+    h=C.ResourceHistory(path)
+    h.persist(base+120,load=True)
+    assert report(120,'day')['chart']==day
+    print('PASS 20/100% trace, weighted CPU, peaks, RAM, filesystem reserve, restart and lock-free reads')
+    sample(180,0,0)
+    sample(181,2,98,ram=None)
+    sample(182,1,0,ram=None)
+    assert report(182,'now')['current']['cpu'] is None
+    sample(183,20,200,cores=2,ram=None)
+    assert report(183,'now')['current']['cpu'] is None
+    tail=report(183)['chart']
+    assert tail['bins'][-2] is None and tail['partial']==[58,59]
+    assert tail['bins'][-1]['cpu']==[2,2] and tail['bins'][-1]['ram'] is None
+    h.sample(base+184,184,(21,2,3,201,2,4,5,7),2,None,(0,0))
+    live=report(184,'now')['current']
+    assert live['cpu']==60 and live['ram'] is None and live['disk'] is None
+    # Loss of storage does not stop sampling or block other operations.
+    with patch.object(sqlite3,'connect',side_effect=sqlite3.OperationalError('full')):
+        h.persist(base+184)
+        assert report(184)['temporary'] and h.dirty
+    h.persist(base+184)
+    assert not report(184)['temporary'] and not h.dirty
+    sample(86461,0,0)
+    h.persist(base+86461)
+    assert set(h.rows)=={base//60+3,base//60+1441}
+    with sqlite3.connect(path) as db:
+        assert {i for i, in db.execute('select m from samples')}==set(h.rows)
+    print('PASS gaps, tick resets, changed core count, full disk, retry and 24-hour eviction')
 
 def policies():
     peers={'10.8.1.1':('CZ-Alex',a),'10.8.1.2':('CZ-Tablet',b),'10.8.1.3':('IL-Home','c'*24)}
@@ -226,4 +307,5 @@ if __name__=='__main__':
         with patch.object(time,'time',return_value=1800000000):
             for fn in (events,clock,counter,handoff,concurrent):fn(Path(tmp)/(fn.__name__+'.sqlite3'))
         http()
+        resource_history(Path(tmp)/'resources.sqlite3')
         policies()
