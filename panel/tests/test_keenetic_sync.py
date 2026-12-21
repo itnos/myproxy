@@ -1,6 +1,6 @@
 """Offline Keenetic RCI and client-card tests. No change to a real router."""
 import copy, json, secrets, unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import test_keenetic as base
 C,N,T,P,I,lab=base.C,base.N,base.T,base.P,base.I,base.lab
 clone=copy.deepcopy
@@ -698,12 +698,14 @@ class Dns(unittest.TestCase):
         return lab.request('keenetic_progress',**self.first)['status']
     def step(self):
         C.ks_dns_step(N.settings(),self.ref)
-    def fake(self,missing=()):
+    def fake(self,missing=(),poll=None):
         router=self.router
         started=[]
         def call(cmds,*,ping=False):
             if ping:
-                if cmds is None:return dict(message=['100% packet loss'],continued=False)
+                if cmds is None:
+                    if poll is not None:return poll()
+                    return dict(message=['100% packet loss'],continued=False)
                 self.assertEqual(cmds,dict(host=cmds['host'],count=1,packetsize=84))
                 started.append(cmds['host'])
                 return dict(message=['diagnostic started'],continued=True)
@@ -868,6 +870,59 @@ class Dns(unittest.TestCase):
         self.assertIn('applyError',self.status())
         self.assertFalse(self.router.writes)
         self.assertNotIn('dns',self.status())
+    def test_dns_continued_without_messages_waits_for_final_response(self):
+        # Real Keenetic polls can contain only continued=True between output lines.
+        answers=iter([dict(continued=True),dict(message=['100% packet loss'])]*7)
+        started=self.fake({'shared.example'},poll=lambda:next(answers))
+        self.apply(auto=True)
+        self.router.writes.clear()
+        for _ in range(4):self.step()
+        status=self.status()['dns']
+        self.assertFalse(status['stopped'] or status['waiting'])
+        self.assertEqual((status['processed'],status['confirmed'],status['missing']),(6,5,1))
+        self.assertEqual(started.count('shared.example'),2)
+        self.assertEqual(len(started),7)
+        self.assertIsNone(next(answers,None))
+        self.assertFalse(self.router.writes)
+    def test_dns_incomplete_or_invalid_reply_cannot_confirm_an_address(self):
+        poll=Mock()
+        started=self.fake(poll=poll)
+        self.apply(auto=True)
+        self.router.writes.clear()
+        for reply in (dict(continued=True),dict(continued=False),dict(continued=True,message=None),
+                      dict(continued=True,error='failed')):
+            poll.reset_mock()
+            poll.return_value=reply
+            self.step()
+            self.assertEqual(poll.call_count,8 if reply==dict(continued=True) else 1)
+            self.assertEqual(self.status()['dns']['processed'],0)
+        self.assertTrue(self.status()['dns']['stopped'])
+        self.assertEqual(len(started),4)
+        self.assertFalse(self.router.writes)
+    def test_resume_stopped_dns_keeps_previously_confirmed_names(self):
+        # A stopped queue survives a panel update. Resume through the same
+        # action the client card uses when its router configuration matches.
+        answers=iter([dict(continued=True),dict(message=['100% packet loss'])]*6)
+        started=self.fake(poll=lambda:next(answers))
+        self.apply(auto=True)
+        self.router.writes.clear()
+        self.step()
+        done=started[:]
+        self.assertEqual(len(done),I.KS_DNS_BATCH)
+        with patch.object(C,'ks_worker',side_effect=I.Stop('offline')):
+            for _ in range(4):self.step()
+        self.assertTrue(self.status()['dns']['stopped'])
+        plan=self.preview()
+        self.assertFalse(plan['changed'])
+        lab.request('keenetic_start',**self.first,auto=True,exclusive=True,ticket=plan['ticket'])
+        C.ks_submit(self.ref)
+        status=self.status()['dns']
+        self.assertFalse(status['stopped'] or status['waiting'])
+        self.assertEqual(status['confirmed'],len(done))
+        self.step()
+        self.assertEqual(self.status()['dns']['confirmed'],6)
+        self.assertEqual(len(started),len(set(started)))
+        self.assertFalse(self.router.writes)
     def test_negative_answer_retries_once_and_preserves_routes(self):
         started=self.fake({'shared.example'})
         self.apply()

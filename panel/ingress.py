@@ -778,9 +778,13 @@ def ks_warm(call,job):
     for name in names:
         reply=call(dict(host=name,count=1,packetsize=84),ping=True)
         for step in range(9):
+            # Keenetic can omit message while the diagnostic has no new lines.
+            # Still require output on completion and reject malformed messages.
             expect(type(reply) is dict and not reply.get('error') and
                    reply.get('status') not in ('error','failure','failed') and
-                   type(reply.get('message')) is list and type(reply.get('continued',False)) is bool,
+                   type(reply.get('continued',False)) is bool and
+                   (type(reply.get('message')) is list or
+                    (reply.get('continued') is True and 'message' not in reply)),
                    'Keenetic не подтвердил запуск диагностики DNS.')
             if not reply.get('continued'):break
             if step==8:raise Stop('Keenetic ещё выполняет диагностику DNS.')
