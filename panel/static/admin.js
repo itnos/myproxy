@@ -135,7 +135,11 @@
 		if(!r.headers.get('Content-Type')?.includes('application/json'))throw new ResponseError('Служба недоступна. Проверьте состояние ещё раз.')
 		const result=await r.json().catch(()=>{throw new ResponseError('Ответ панели получен не полностью.')})
 		if(r.status===400&&result?.conflict==='routing')throw new RouteConflict(result.error)
-		if(!r.ok)throw new ResponseError(result?.error||'Операция не завершена.')
+		if(!r.ok){
+			const error=new ResponseError(result?.error||'Операция не завершена.')
+			if(result?.sourceIssue===true)error.sourceIssue=true
+			throw error
+		}
 		if(!signal)signedIn=Date.now()
 		return result
 	}
@@ -1050,6 +1054,7 @@
 			if(!data.observedAt||!data.nodes||[...serverRows.keys()].some(key=>!data.nodes[key]))throw Error()
 			keepDashboardPosition(()=>{
 				for(const [key,refresh] of serverRows)refresh(data.nodes[key])
+				if(data.xrayIssues)for(const item of db.xray||[])item.sourceIssue=data.xrayIssues.includes(item.ref)
 				if((data.xrayReady!==undefined&&db.xrayReady!==data.xrayReady)||db.reloadOnSwitch!==data.reloadOnSwitch){
 					if(data.xrayReady!==undefined)db.xrayReady=data.xrayReady
 					db.reloadOnSwitch=data.reloadOnSwitch
@@ -1203,11 +1208,12 @@
 			const badge=make('span'),addr=make('span','mp-server-ip mp-mono')
 			const last=make('span','mp-server-last'),connection=txt('','mp-mini'),checked=txt('','mp-mini')
 			const proto=make('span','mp-server-proto',transport(s))
-			const subscriptionWarning=txt('Не удалось обновить подписку. Сохранены прежние настройки. Повторим через час.','mp-mini mp-block')
+			const subscriptionWarning=txt('','mp-mini mp-block')
 			const info=make('div','mp-server-info')
 			info.append(badge,addr)
 			function drawStatus(){
-				subscriptionWarning.hidden=off||!s.subscriptionIssue
+				subscriptionWarning.hidden=!s.sshIssue&&!s.subscriptionIssue
+				subscriptionWarning.textContent=s.sshIssue?'Ошибка подключения по SSH':s.subscriptionIssue?'Ошибка обновления подписки. Прежние настройки сохранены.':''
 				const ready=s.health==='up'
 				const status=off?'Выключен':!s.health||s.health==='pending'?'Проверяем выход':healthLabel[s.health]
 				const tone=off?'':ready?'mp-ready':healthHelp[s.health]?'mp-waiting':s.health==='down'?'mp-block':''
@@ -1339,6 +1345,7 @@
 				if(s.fingerprint)acts.append(bt('Отпечаток',()=>{feedback.classList.remove('mp-block');feedback.textContent=s.fingerprint;feedback.hidden=false},'mp-switch'))
 				if(s.subscription)acts.append(bt('Обновить из подписки',()=>refreshSubscription(n),'mp-switch'))
 			}
+			if(s.subscription)acts.append(bt('Способ загрузки подписки',()=>subscriptionPath(n),'mp-switch'))
 			acts.append(bt('Изменить имя и страну',()=>editServer(n),'mp-switch'))
 			if(n&&!s.imported&&s.sshHosts?.length)acts.append(bt(s.ssh?'SSH · '+sshKind(s.ssh.kind):'SSH',()=>sshSettings(n),'mp-switch'))
 			if(s.move)acts.append(bt('Переезд',()=>moveExit(n)))
@@ -1888,7 +1895,8 @@
 		const body=openEditor('Добавить сервер','Способ подключения')
 		option('Импорт конфига или подписки','AmneziaWG, Xray или ссылка HTTPS',importServers,false,body)
 		option('IPv6 через SSH','Подойдёт IPv4 или IPv6. Перед установкой MyProxy проверит доступность входного сервера по IPv6.',()=>serverForm(false),false,body)
-		if(!db.pending)option('Обратное подключение по IPv4','Запустите команду из GitHub на выходном VPS. Нужны HTTPS и двусторонний обмен UDP.',()=>serverForm(true),false,body)
+		option('Обратное подключение по IPv4 через SSH','MyProxy установит туннель по SSH. Выходной VPS сам подключится к входному по UDP.',()=>serverForm(false,{reverse4:true}),false,body)
+		if(!db.pending)option('Обратное подключение по приглашению','Запустите команду из GitHub на выходном VPS. Нужны HTTPS и двусторонний обмен UDP.',()=>serverForm(true),false,body)
 		else body.append(txt('Сначала завершите приглашение для '+db.pending.name+' или отзовите его в списке серверов.'))
 		editorActions.append(bt('Отмена',closeEditor,'mp-editor-cancel'))
 	}
@@ -1905,15 +1913,54 @@
 		const limit=4_000_000
 		source.rows=4;source.spellcheck=false;source.autocapitalize='none';source.autocomplete='off'
 		source.placeholder='vpn://…\nvless://…\nhttps://…'
-		source.oninput=()=>{file.value=''}
-		file.onchange=()=>{if(file.files[0])source.value=''}
+		const box=make('div','mp-stack')
+		fields.append(box)
+		let via=null,known='',pending=null
+		function showRoute(value){
+			known=value
+			box.replaceChildren()
+			via=null
+			box.hidden=!/^https:\/\//i.test(value)
+			if(box.hidden)return
+			via=servicePicker('Загружать через','direct',importPurpose,[],box)
+			if(value.length>4096)return
+			pending=outboundApi('lookup',{source:value}).then(answer=>{
+				if(value!==known||!answer.members.length)return
+				box.replaceChildren()
+				via=()=>answer.via
+				option('Загрузка · '+pathLabel(answer.via),'Общая настройка подписки. Серверов · '+answer.members.length,()=>subscriptionPath(answer.members[0]),false,box)
+			}).catch(()=>{})
+		}
+		let lookupTimer
+		showRoute('')
+		source.oninput=()=>{
+			file.value=''
+			clearTimeout(lookupTimer)
+			const value=source.value.trim()
+			lookupTimer=setTimeout(()=>showRoute(value),180)
+		}
+		file.onchange=()=>{if(file.files[0]){source.value='';clearTimeout(lookupTimer);showRoute('')}}
 		detail('Используйте только собственные конфиги или доверенные подписки. Ключи и адрес подписки будут видны в открытой резервной копии.')
 		main('Показать серверы',()=>task(async()=>{
 			const f=file.files[0]
 			if(f&&(!f.size||f.size>limit))throw Error('Выберите непустой файл до 4 МБ.')
 			const raw=(f?await f.text():source.value).trim()
 			if(!raw||utf8(raw).length>limit)throw Error('Вставьте конфиг или ссылку до 4 МБ.')
-			const preview=await outboundApi('preview',{source:raw})
+			clearTimeout(lookupTimer)
+			if(known!==raw){
+				showRoute(raw)
+				if(via&&!f){
+					box.append(txt('Выберите способ загрузки и нажмите «Показать серверы».','mp-info'))
+					return
+				}
+			}
+			if(pending)await pending
+			if(f&&via){
+				source.value=raw;file.value=''
+				box.append(txt('В файле ссылка на подписку. Выберите способ загрузки и нажмите «Показать серверы».','mp-info'))
+				return
+			}
+			const preview=await outboundApi('preview',{source:raw,via:via?via():'direct'})
 			file.value=source.value=''
 			importPreview(preview)
 		},'Читаю конфигурацию…'))
@@ -2015,9 +2062,21 @@
 		if(free)fields.append(submit)
 		else detail('Все серверы уже есть в панели.')
 	}
+	function subscriptionPath(id){
+		const server=db.nodes[id],members=server.subscriptionMembers||[id]
+		screen('Способ загрузки подписки',server.name)
+		summary('Серверов в подписке · '+members.length)
+		if(server.subscriptionIssue)fields.append(txt('Не удалось обновить подписку. Прежние настройки сохранены.','mp-readout mp-block'))
+		const via=servicePicker('Загружать через',server.subscriptionVia,importPurpose,members)
+		main('Сохранить для всех серверов подписки',()=>task(async()=>{
+			const answer=await outboundApi('path',{id,via:via()})
+			await load('Способ загрузки сохранён. Серверов в подписке · '+answer.count,true)
+		}))
+	}
 	function refreshSubscription(id){
 		screen('Обновить из подписки?',db.nodes[id].name)
-		summary('MyProxy заново скачает настройки у провайдера для всех включённых серверов из этой ссылки.')
+		summary('Загрузка · '+pathLabel(db.nodes[id].subscriptionVia))
+		option('Способ загрузки подписки','Для всех серверов этой подписки',()=>subscriptionPath(id))
 		detail('Проверка запускается автоматически раз в сутки. При ошибке MyProxy повторит её через час. Срок оплаты не меняется.')
 		detail('Если настройки изменились, MyProxy проверит новые подключения перед заменой. Связь может ненадолго прерваться. При ошибке останутся прежние настройки.')
 		main('Обновить сейчас',()=>task(async()=>{
@@ -2048,7 +2107,10 @@
 	}
 	function ipv4Options(parent,q,clear=()=>{}){
 		const over6=q.host.includes(':')
-		const draft={name:q.name,code:q.code,host:over6?'':q.host,port:q.port,user:q.user}
+		const draft={name:q.name,code:q.code,host:over6?'':q.host,port:q.port,user:q.user,via:q.via}
+		if(!q.reverse4)option('Обратное подключение по IPv4 через SSH','Понадобится публичный IPv4. Туннель будет работать по UDP без промежуточного сервера.',()=>{
+			clear();serverForm(false,{...draft,reverse4:true})
+		},false,parent)
 		if(over6&&db.ingress6)option('Войти по SSH через IPv4','Укажите IPv4 этого же VPS и заново сверьте отпечаток. Туннель по-прежнему будет работать по IPv6.',()=>{
 			clear();serverForm(false,{...draft,ssh4:true})
 		},false,parent)
@@ -2059,7 +2121,8 @@
 	}
 	function serverForm(reverse,draft={}){
 		screen('Новый выходной VPS',reverse?'Обратное подключение по IPv4':'1 из 2 · Подключение')
-		if(!reverse&&!db.ingress6){
+		const reverse4=!!draft.reverse4
+		if(!reverse&&!reverse4&&!db.ingress6){
 			summary(ipv6Issues.no_ingress)
 			ipv4Options(fields,{...draft,host:draft.host||''})
 			main('Повторить проверку',()=>task(async()=>{db=await api({op:'state'});serverForm(false,draft)}))
@@ -2074,24 +2137,27 @@
 			main('Создать приглашение',()=>task(async()=>ticket(await api({op:'invite',host:host.value.trim(),code:geo.value,name:name.value.trim()}))))
 			return
 		}
-		const host=input(draft.ssh4?'IPv4 этого же VPS для SSH':'Публичный IPv4 или IPv6 для SSH',draft.host||'')
-		detail('Можно указать IPv4 даже при проблемах с IPv6. По SSH MyProxy проверит маршрут с этого VPS до '+db.ingress6+'.')
+		const host=input(reverse4?'Публичный IPv4 выходного VPS':draft.ssh4?'IPv4 этого же VPS для SSH':'Публичный IPv4 или IPv6 для SSH',draft.host||'')
+		detail(reverse4?'Выходной VPS будет подключаться к входному по IPv4. Для работы туннеля нужен двусторонний обмен UDP.':'Можно указать IPv4 даже при проблемах с IPv6. По SSH MyProxy проверит маршрут с этого VPS до '+db.ingress6+'.')
 		const port=input('Порт SSH',String(draft.port||22),'text',5);port.inputMode='numeric'
 		const user=input('Пользователь с правами root или sudo -n',draft.user||'root','text',31)
-		const help=make('details','mp-ip-help')
-		help.append(make('summary','','Как узнать IPv6 на Debian или Ubuntu?'))
-		help.append(txt('Выполните команду на выходном VPS. Вставьте полученный адрес без скобок и длины сети. Если адреса нет, для SSH укажите IPv4.'))
-		copyBox('Команда для проверки IPv6','ip -6 route get '+db.ingress6+" | awk '{for (i=1;i<NF;i++) if ($i==\"src\") {print $(i+1); exit}}'",help)
-		fields.append(help)
-		ipv6Help(fields)
+		const via=servicePicker('Подключаться через',draft.via,sshPurpose)
+		if(!reverse4){
+			const help=make('details','mp-ip-help')
+			help.append(make('summary','','Как узнать IPv6 на Debian или Ubuntu?'))
+			help.append(txt('Выполните команду на выходном VPS. Вставьте полученный адрес без скобок и длины сети. Если адреса нет, для SSH укажите IPv4.'))
+			copyBox('Команда для проверки IPv6','ip -6 route get '+db.ingress6+" | awk '{for (i=1;i<NF;i++) if ($i==\"src\") {print $(i+1); exit}}'",help)
+			fields.append(help)
+			ipv6Help(fields)
+		}
 		detail('Нужен Debian 13 x86_64 с Python 3, systemd, TUN и публичным IPv4.')
 		const options=make('div','mp-stack')
 		main('Получить отпечаток SSH',()=>task(async()=>{
 			options.replaceChildren()
-			const q={host:host.value.trim(),port:Number(port.value),user:user.value.trim(),code:geo.value,name:name.value.trim()}
-			if(draft.ssh4&&q.host.includes(':'))throw Error('Укажите IPv4 этого же VPS.')
+			const q={host:host.value.trim(),port:Number(port.value),user:user.value.trim(),code:geo.value,name:name.value.trim(),via:via(),reverse4}
+			if((draft.ssh4||reverse4)&&q.host.includes(':'))throw Error('Укажите IPv4 этого же VPS.')
 			let key
-			try{key=await api({op:'fingerprint',host:q.host,port:q.port})}
+			try{key=await api({op:'fingerprint',host:q.host,port:q.port,via:q.via})}
 			catch(e){
 				if(e instanceof MissingReply)throw e
 				options.append(txt(e.message,'mp-backup-warning'))
@@ -2101,17 +2167,17 @@
 				return
 			}
 			screen('Подтверждение VPS','2 из 2 · Проверка и установка')
-			summary(q.name+(q.code?' · '+country(q.code):'')+' · '+q.user+'@'+q.host+' · '+q.port)
-			detail('Сверьте отпечаток ключа с консолью хостинга. После успешной проверки IPv6 MyProxy установит AmneziaWG и настроит туннель.')
+			summary(q.name+(q.code?' · '+country(q.code):'')+' · '+q.user+'@'+q.host+' · '+q.port+(key.viaName?' · через '+key.viaName:''))
+			detail(reverse4?'Сверьте отпечаток ключа с консолью хостинга. MyProxy установит AmneziaWG и настроит обратное подключение по IPv4.':'Сверьте отпечаток ключа с консолью хостинга. После успешной проверки IPv6 MyProxy установит AmneziaWG и настроит туннель.')
 			fields.append(txt(key.algorithm+' · '+key.fingerprint,'mp-readout mp-mono'))
 			const agree=make('input');agree.type='checkbox'
 			control('Отпечаток совпадает. Это мой VPS.',agree).parentElement.classList.add('check')
 			const login=sshInput()
 			const remember=toggle('Сохранить доступ SSH','На сервере пароль или ключ хранится зашифрованным. В открытой копии он будет виден. Снимите галочку для разового входа.',true)
-			detail('Если проверка не пройдёт, установка остановится. MyProxy не меняет шлюз IPv6 по SSH.')
+			if(!reverse4)detail('Если проверка не пройдёт, установка остановится. MyProxy не меняет шлюз IPv6 по SSH.')
 			const result=make('div','mp-stack')
 			result.setAttribute('aria-live','polite')
-			const start=bt('Проверить IPv6 и добавить',()=>install(false),'mp-mainbtn')
+			const start=bt(reverse4?'Подключить по IPv4':'Проверить IPv6 и добавить',()=>install(false),'mp-mainbtn')
 			fields.append(start,result)
 			function install(allowUnverified){
 				return task(async()=>{
@@ -2120,7 +2186,7 @@
 					result.replaceChildren()
 					let answer
 					try{
-						answer=await api({...q,op:'add',checkIPv6:true,allowUnverified,fingerprint:key.fingerprint,remember:remember.checked,...auth})
+						answer=await api({...q,op:'add',checkIPv6:!reverse4,allowUnverified,fingerprint:key.fingerprint,remember:remember.checked,...auth})
 					}catch(e){
 						login.clear()
 						if(e instanceof MissingReply)throw Error(e.message+' Проверьте список серверов перед повторной установкой.')
@@ -2144,7 +2210,7 @@
 					login.clear()
 					if(!Number.isInteger(answer.added))throw Error('Установка не подтверждена. Проверьте список серверов.')
 					await load('Сервер добавлен. Проверьте IP выхода перед назначением маршрутов.')
-				},'Проверяю IPv6. При успехе начнётся установка…')
+				},reverse4?'Настраиваю обратное подключение…':'Проверяю IPv6. При успехе начнётся установка…')
 			}
 		}))
 		fields.append(options)
@@ -2231,13 +2297,15 @@
 		const auth=(request,pass)=>api({...request,id,password:pass.value},'/api/transfer')
 		if(stored&&!edit){
 			summary(stored.user+'@'+stored.host+' · порт '+stored.port+' · '+sshKind(stored.kind))
+			if(s.sshIssue)fields.append(txt('Ошибка подключения по SSH. Проверьте доступ и выбранные серверы.','mp-readout mp-block'))
+			const via=servicePicker('Подключаться через',stored.via,sshPurpose,[Number(id)])
 			fields.append(txt(stored.fingerprint,'mp-readout mp-mono'))
 			detail('Доступ хранится в зашифрованном виде. Проверка выполняет вход без запуска команд.')
 			const unlock=stored.locked?input('Пароль ключа','','password',512):null
 			const admin=input('Текущий пароль администратора','','password',192)
-			main('Проверить вход по SSH',()=>task(async()=>{
-				await auth({op:'ssh_test',keyPass:unlock?.value||''},admin)
-				await load(s.name+' · вход по SSH проверен.')
+			main('Проверить и сохранить способ подключения',()=>task(async()=>{
+				const answer=await auth({op:'ssh_test',via:via(),keyPass:unlock?.value||''},admin)
+				await load(s.name+' · вход по SSH проверен'+(answer.viaName?' через '+answer.viaName:'')+'. Способ подключения сохранён.')
 			},'Проверяю вход по SSH…'))
 			fields.append(bt('Изменить доступ',()=>sshSettings(id,true)),bt('Удалить сохранённый доступ',()=>{
 				screen('Удалить доступ SSH?',s.name)
@@ -2254,12 +2322,13 @@
 		const host=select('Адрес для SSH',s.sshHosts.map(v=>[v,v]),stored?.host||s.sshHosts.at(-1))
 		const port=input('Порт SSH',String(stored?.port||22),'text',5);port.inputMode='numeric'
 		const user=input('Пользователь SSH',stored?.user||'root','text',31)
+		const via=servicePicker('Подключаться через',stored?.via,sshPurpose,[Number(id)])
 		main('Получить отпечаток SSH',()=>task(async()=>{
-			const dest={id,host:host.value,port:Number(port.value),user:user.value.trim()}
+			const dest={id,host:host.value,port:Number(port.value),user:user.value.trim(),via:via()}
 			const key=await api({op:'ssh_pin',...dest})
 			screen('Сохранить доступ SSH',s.name)
 			el('back').onclick=()=>sshSettings(id,true);say('back','← К адресу SSH')
-			summary(dest.user+'@'+dest.host+' · порт '+dest.port)
+			summary(dest.user+'@'+dest.host+' · порт '+dest.port+(key.viaName?' · через '+key.viaName:''))
 			fields.append(txt(key.algorithm+' · '+key.fingerprint,'mp-readout mp-mono'))
 			if(stored&&key.fingerprint!==stored.fingerprint)fields.append(txt('Отпечаток изменился. Сверьте новый отпечаток в консоли хостинга.','mp-backup-warning'))
 			const agree=toggle('Отпечаток совпадает','Сверьте его в консоли хостинга этого VPS.',false)
@@ -4352,7 +4421,8 @@
 			block.append(heading)
 			for(const item of items){
 				const b=bt('',()=>xrayCard(item),'mp-xray-item')
-				b.append(make('strong','',item.name),make('small','',xrayStatus(item)))
+				b.append(make('strong','',item.name),make('small','',xrayStatus(item)+' · Загрузка · '+pathLabel(item.via)))
+				if(item.sourceIssue)b.append(make('small','mp-source-error','Ошибка загрузки подписки'))
 				if(!c||item.paused||c.paused||!serverById(c.serverId)||db.xrayReady===false)b.classList.add('mp-xray-inactive')
 				block.append(b)
 			}
@@ -4450,6 +4520,7 @@
 		const source=item?xrayProvider(item,true):input('Ссылка от VPN-провайдера','','password',4096)
 		source.placeholder='https://…'
 		if(!item)detail('Вставьте ссылку на JSON-подписку Xray или готовую ссылку ProxyGPT.')
+		const via=servicePicker('Загружать через',item?.via,'Этот путь используется для проверки источника и при каждом обновлении ссылки в Happ. Путь самого клиентского трафика задаётся отдельно.')
 		const label=input('Название подписки (необязательно)',item?.name||'')
 		label.placeholder='Например, телефон'
 		const legacy=item&&!item.client
@@ -4461,7 +4532,7 @@
 			if(!client)throw Error('Выберите клиента Amnezia.')
 			if(!source.parentElement.hidden&&!source.value.trim())throw Error('Вставьте ссылку провайдера.')
 			const answer=await api({op:'xray_save',ref:item?.ref||'',client,name:label.value.trim(),
-				url:source.value.trim(),confirmBinding:confirmation.checked})
+				url:source.value.trim(),via:via(),confirmBinding:confirmation.checked})
 			source.value=''
 			const saved=await xrayRefresh(answer.ref)
 			if((!item||answer.rotated)&&!saved.paused)await xrayShare(saved)
@@ -4489,9 +4560,12 @@
 		const result=txt('');result.hidden=true
 		fields.append(bt('Проверить источник VPN',()=>task(async()=>{
 			result.textContent=''
-			const t=await api({op:'xray_test',ref:item.ref})
+			let t
+			try{t=await api({op:'xray_test',ref:item.ref})}catch(e){if(e.sourceIssue)item.sourceIssue=true;throw e}
+			item.sourceIssue=false
+			fields.querySelector('.mp-source-error')?.remove()
 			result.hidden=false
-			result.textContent='Сервер получил и преобразовал профили. Всего — '+t.count+', с автовыбором — '+t.automatic+'. Подключение проверьте на устройстве.'
+			result.textContent=(t.via!=null?'Загружено через «'+db.nodes[t.via]?.name+'». ':'')+'Профилей — '+t.count+', с автовыбором — '+t.automatic+'. Подключение проверьте на устройстве.'
 		},'Получаю профили у VPN-провайдера…')),result)
 	}
 	async function xrayShare(item){
@@ -4513,6 +4587,8 @@
 		summary(owner?owner.name+' · '+owner.address+'\nОсновной выход · '+clientExit(owner)+'\n'+xrayStatus(item):xrayStatus(item))
 		fields.lastElementChild.style.whiteSpace='pre-line'
 		xrayProvider(item)
+		detail('Загрузка · '+pathLabel(item.via))
+		if(item.sourceIssue)fields.append(txt('Не удалось загрузить профили. Проверьте источник и выбранные серверы.','mp-readout mp-block mp-source-error'))
 		if(!owner)main('Привязать к клиенту',()=>xrayEdit(item))
 		else{
 			if(!item.paused)main('Ссылка для приложения',()=>task(()=>xrayShare(item)))
@@ -4570,6 +4646,82 @@
 		fields.append(section)
 	}
 
+	function pickerGroup(parent,label,...help){
+		const box=make('div','mp-tg-field')
+		const heading=make('div','mp-tg-label')
+		heading.append(make('span','',label),optionHelp(label,...help))
+		box.append(heading)
+		parent.append(box)
+		return box
+	}
+	function serverPicker(field,initial,parent,excluded,label,all,...help){
+		const ids=(db.dnsOrder||Object.keys(db.nodes).map(Number)).filter(n=>!excluded.includes(n))
+		const route=field==='route'
+		const box=pickerGroup(parent,label,...help)
+		const mode=make('select')
+		mode.setAttribute('aria-label',label)
+		if(route)mode.add(new Option('Напрямую','direct'))
+		mode.add(new Option(all,'all'))
+		mode.add(new Option('Выбранные серверы','selected'))
+		mode.value=Array.isArray(initial)?'selected':route&&initial!=='auto'?'direct':'all'
+		const selected=Array.isArray(initial)?initial.filter(id=>ids.includes(id)):[]
+		const list=make('div','mp-tg-list')
+		const warning=txt('','mp-info mp-block')
+		box.append(mode,list,warning)
+		function render(focus){
+			const chosen=mode.value==='selected'
+			list.hidden=!chosen
+			list.replaceChildren()
+			if(chosen){
+				const order=field!=='watch'?[...selected,...ids.filter(id=>!selected.includes(id))]:ids
+				for(const id of order){
+					const node=db.nodes[id],index=selected.indexOf(id)
+					const line=make('div','mp-tg-server')
+					const name=(field!=='watch'&&index>=0?(index+1)+'. ':'')+node.name
+					const check=toggle(name,node.disabled?'Выключен':'',index>=0,line)
+					check.dataset.id=String(id)
+					check.setAttribute('aria-label',node.name)
+					check.onchange=()=>{
+						if(check.checked)selected.push(id)
+						else selected.splice(index,1)
+						render(id)
+					}
+					if(field!=='watch'&&index>=0&&selected.length>1){
+						for(const [text,glyph,move] of [['Выше','↑',-1],['Ниже','↓',1]]){
+							const b=bt(glyph,()=>{
+								selected.splice(index,1)
+								selected.splice(index+move,0,id)
+								render(id)
+							},'mp-switch')
+							b.setAttribute('aria-label',text+' · '+node.name)
+							b.disabled=index+move<0||index+move>=selected.length
+							line.append(b)
+						}
+					}
+					list.append(line)
+				}
+			}
+			const candidates=chosen?selected:ids
+			warning.textContent=!ids.length?'Сначала добавьте сервер.':!candidates.length?'Выберите хотя бы один сервер.':
+				candidates.every(n=>db.nodes[n].disabled)?'Все серверы выключены.':''
+			warning.hidden=mode.value==='direct'||!warning.textContent
+			if(focus!==undefined)list.querySelector('[data-id="'+focus+'"]')?.focus()
+		}
+		mode.onchange=()=>render()
+		render()
+		return ()=>{
+			if(route&&mode.value==='selected'&&!selected.length)throw Error('Выберите хотя бы один сервер.')
+			return mode.value==='selected'?[...selected]:route?(mode.value==='direct'?'direct':'auto'):null
+		}
+	}
+	function servicePicker(label,initial,purpose,excluded=[],parent=fields){
+		return serverPicker('route',initial,parent,excluded,label,'Автоматически',purpose,
+			'«Напрямую» использует интернет входного сервера. В режиме «Автоматически» MyProxy пробует включённые серверы в порядке добавления. Вручную можно выбрать несколько серверов и менять порядок стрелками.',
+			'При ошибке соединения MyProxy пробует следующий сервер. Если выбран VPN, прямого подключения в обход него не будет.')
+	}
+	const pathLabel=via=>Array.isArray(via)&&!via.length?'Проверьте привязку':Array.isArray(via)?via.map(n=>db.nodes[n]?.name||'Сервер удалён').join(' → '):via==='auto'?'Автоматически':'Напрямую'
+	const sshPurpose='Выберите, через какой сервер подключаться по SSH к IPv4 нового VPS. Проверка отпечатка и установка проходят по этому пути. Этот выбор касается только SSH. Сам туннель подключается отдельно по IPv6 или IPv4. После начала авторизации автоматических повторов нет.'
+	const importPurpose='MyProxy запоминает этот выбор для всей подписки. Он действует при импорте, ручном и ежедневном обновлении всех её серверов. Трафик клиентов не меняется.'
 	function telegramSettings(message=''){
 		screen('Уведомления в Telegram','Настройки',true,{page:'telegram'})
 		const saved=db.telegram
@@ -4581,16 +4733,8 @@
 		if(message)fields.append(txt(message,'mp-ready'))
 		if(saved?.enabled&&saved.error)fields.append(txt(saved.error+(saved.retry?' Следующая попытка после '+serverStamp(saved.retry)+'.':saved.retry===null?' После проверки сохраните настройки заново.':''),'mp-readout mp-block'))
 		else if(saved?.enabled&&(saved.pending||saved.last))detail(saved.pending?'Ожидают отправки · '+saved.pending:'Последняя отправка · '+serverStamp(saved.last))
-		function group(parent,label,...help){
-			const box=make('div','mp-tg-field')
-			const heading=make('div','mp-tg-label')
-			heading.append(make('span','',label),optionHelp(label,...help))
-			box.append(heading)
-			parent.append(box)
-			return box
-		}
 		function entry(label,type,max,value,placeholder,...help){
-			const box=group(fields,label,...help)
+			const box=pickerGroup(fields,label,...help)
 			const field=make('input')
 			field.setAttribute('aria-label',label)
 			field.type=type;field.value=value;field.maxLength=max;field.placeholder=placeholder
@@ -4605,62 +4749,7 @@
 		const chat=entry('ID чата','text',20,saved?.chat||'','Личный чат или группа',
 			'Для личных сообщений откройте своего бота и нажмите «Запустить». Для группы добавьте в неё бота и разрешите ему отправлять сообщения.',
 			'Введите числовой идентификатор чата. У группы он отрицательный, сохраните знак минус. Перед включением отправьте пробное сообщение.')
-		const ids=db.dnsOrder||Object.keys(db.nodes).map(Number)
-		function picker(field,label,all,...help){
-			const box=group(fields,label,...help)
-			const mode=make('select')
-			mode.setAttribute('aria-label',label)
-			mode.add(new Option(all,'all'))
-			mode.add(new Option('Выбранные серверы','selected'))
-			const initial=saved?.[field]
-			mode.value=Array.isArray(initial)?'selected':'all'
-			const selected=[...(initial||[])]
-			const list=make('div','mp-tg-list')
-			const warning=txt('','mp-info mp-block')
-			box.append(mode,list,warning)
-			function render(focus){
-				const chosen=mode.value==='selected'
-				list.hidden=!chosen
-				list.replaceChildren()
-				if(chosen){
-					const order=field==='via'?[...selected,...ids.filter(id=>!selected.includes(id))]:ids
-					for(const id of order){
-						const node=db.nodes[id],index=selected.indexOf(id)
-						const line=make('div','mp-tg-server')
-						const name=(field==='via'&&index>=0?(index+1)+'. ':'')+node.name
-						const check=toggle(name,node.disabled?'Выключен':'',index>=0,line)
-						check.dataset.id=String(id)
-						check.setAttribute('aria-label',node.name)
-						check.onchange=()=>{
-							if(check.checked)selected.push(id)
-							else selected.splice(index,1)
-							render(id)
-						}
-						if(field==='via'&&index>=0&&selected.length>1){
-							for(const [text,glyph,move] of [['Выше','↑',-1],['Ниже','↓',1]]){
-								const b=bt(glyph,()=>{
-									selected.splice(index,1)
-									selected.splice(index+move,0,id)
-									render(id)
-								},'mp-switch')
-								b.setAttribute('aria-label',text+' · '+node.name)
-								b.disabled=index+move<0||index+move>=selected.length
-								line.append(b)
-							}
-						}
-						list.append(line)
-					}
-				}
-				const candidates=chosen?selected:ids
-				warning.textContent=!ids.length?'Сначала добавьте сервер.':!candidates.length?'Выберите хотя бы один сервер.':
-					candidates.every(n=>db.nodes[n].disabled)?'Все серверы выключены.':''
-				warning.hidden=!warning.textContent
-				if(focus!==undefined)list.querySelector('[data-id="'+focus+'"]')?.focus()
-			}
-			mode.onchange=()=>render()
-			render()
-			return ()=>mode.value==='selected'?[...selected]:null
-		}
+		const picker=(field,...args)=>serverPicker(field,saved?.[field],fields,[],...args)
 		const watch=picker('watch','За какими серверами наблюдать','Все включённые серверы',
 			'В режиме «Все включённые серверы» новые серверы попадают под наблюдение автоматически. В выборочном режиме бот сообщает только об отмеченных серверах.',
 			'Используются обычные проверки доступности MyProxy. Выбор серверов для доставки задаётся отдельно.')
@@ -4674,7 +4763,7 @@
 			list.setAttribute('aria-label',label)
 			for(let i=1;i<=30;i++)list.add(new Option(i+' мин',i))
 			list.value=String(saved?.[key]||2)
-			group(times,label,help).append(list)
+			pickerGroup(times,label,help).append(list)
 			return list
 		}
 		const down=minutes('Сообщить о сбое через','down','Отсчёт начинается с первой неудачной проверки. Если связь вернулась раньше, бот ничего не отправит. Пока сбой продолжается, повторных сообщений не будет.')
@@ -4782,7 +4871,7 @@
 		pass.oninput=confirm.oninput=()=>{submit.disabled=!pass.value||confirm.value.trim().toUpperCase()!=='ОЧИСТИТЬ'}
 		fields.append(submit)
 	}
-	const restoreActions={same:'Уже есть',add:'Добавить',replace:'Заменить',metadata:'Вернуть имя и страну',access:'Вернуть доступ SSH'}
+	const restoreActions={same:'Уже есть',add:'Добавить',replace:'Заменить',metadata:'Вернуть настройки',access:'Вернуть доступ SSH'}
 	const themeNames=new Map([...el('theme').content.querySelectorAll('[data-mode]')].map(b=>[b.dataset.mode,b.textContent]))
 	function finishRestore(result,message){
 		if(themeNames.has(result.theme))document.documentElement.dataset.theme=result.theme
@@ -4804,12 +4893,75 @@
 	function resumeOptions(box,stats){
 		return box?.checked?{resumeRouting:true,allowDirect:stats.direct}:{}
 	}
+	function resolveNumbers(info,proceed,previous){
+		screen('Совпадают номера серверов',info.live?'Текущая панель · Проверка':'Резервная копия · Проверка',true)
+		const groups=info.numberConflicts, actions={},bindings={},names={}
+		for(const group of groups){
+			const box=pickerGroup(fields,'Номер '+group.number+(info.live?' на панели':' в копии'),
+				'Выберите, за каким сервером оставить номер. Остальные могут получить свободные номера. Названия, адреса и привязки к выходам сохранятся.',
+				info.live?'Действующие серверы сохранятся. Новый номер будет записан только после подтверждения.':'Пропуск исключает запись только из этого восстановления. Если сервер нужен для работы настроек, его можно перенумеровать. Сам файл копии останется прежним.')
+			for(const node of group.servers){
+				const title=serverName(node)
+				names[node.key]=title
+				const options=[['new','Выдать новый номер'],['keep','Оставить № '+group.number]]
+				if(!node.uses.length)options.push(['skip','Пропустить'])
+				const action=select(title,options,previous?.actions[node.key]||'new',box)
+				actions[node.key]=action
+				if(node.uses.length)box.append(txt('Используется · '+node.uses.join(', ')))
+				action.onchange=()=>{
+					if(action.value==='keep')for(const peer of group.servers){
+						const other=actions[peer.key]
+						if(other!==action&&other.value==='keep')other.value='new'
+					}
+					update()
+				}
+			}
+		}
+		if(Object.keys(info.references).length){
+			const box=pickerGroup(fields,'Привязки серверов',
+				'В этих настройках указан повторяющийся номер. Выберите, какой сервер должен использоваться для каждого подключения. Порядок резервных серверов не изменится.')
+			for(const [ref,item] of Object.entries(info.references)){
+				const options=[['','Выберите сервер'],...item.keys.map(k=>[k,names[k]])]
+				const field=select(item.label,options,previous?.bindings[ref]||'',box)
+				bindings[ref]=field
+				field.onchange=update
+			}
+		}
+		const hint=txt('','mp-readout')
+		const next=bt('Проверить решение',()=>task(async()=>{
+			const values=items=>Object.fromEntries(Object.entries(items).map(([key,item])=>[key,item.value]))
+			await proceed({actions:values(actions),bindings:values(bindings)})
+		},'Проверяю привязки…'),'mp-mainbtn')
+		function update(){
+			let counter=info.maximum,missing=''
+			for(const group of groups){
+				if(!group.servers.some(n=>actions[n.key].value==='keep'))missing||='Выберите, кому оставить № '+group.number+'.'
+				for(const n of group.servers){
+					const el=actions[n.key]
+					el.options[0].text=el.value==='new'?'Выдать новый № '+(++counter):'Выдать новый номер'
+				}
+			}
+			for(const [ref,field] of Object.entries(bindings)){
+				const owner=bindings[info.references[ref].owner]?.value
+				for(const option of field.options)if(option.value)option.disabled=actions[option.value].value==='skip'||option.value===owner
+				if(field.value&&field.selectedOptions[0].disabled)field.value=''
+				if(!field.value)missing||='Укажите сервер для каждой привязки.'
+			}
+			next.disabled=!!missing
+			hint.hidden=!missing
+			hint.textContent=missing
+		}
+		fields.append(hint,next,bt('Отменить',transfer))
+		update()
+	}
 	function previewSettings(info,send,selected={servers:[],rules:[],default:false}){
 		screen('Выберите настройки','2 из 3 · Выбор',true)
 		fields.append(txt('Копия проверена. Пока ничего не изменилось.','mp-ready'))
 		detail(info.origin+' · '+new Date(info.time*1000).toLocaleString('ru-RU'))
 		detail('Профилей Amnezia в копии — '+info.clients+'. Чтобы вернуть удалённые профили, выберите в настройках «Восстановить клиентов Amnezia».')
-		const controls=[],nodes=new Map(),routes=[]
+		if(info.reviseNumbers)fields.append(bt('Изменить выбор номеров',info.reviseNumbers))
+		for(const [name,old,value] of info.renumber||[])summary(name+' · № '+old+' → № '+value)
+		const controls=[],nodes=new Map(),routes=[],numberModes=new Map()
 		const empty=!Object.keys(db.nodes).length&&!db.xray?.length
 		const tools=make('div','mp-byline')
 		fields.append(tools)
@@ -4844,6 +4996,16 @@
 			const action=node.action
 			const item=choice('servers',node.key,node.name,text.join(' · '),action,action==='add')
 			nodes.set(node.key,item.box)
+			if(node.numberConflict){
+				const conflict=node.numberConflict
+				const box=pickerGroup(fields,'Номер '+conflict.number+' уже занят',
+					'Новый номер сохранит сервер, который занимает этот номер. Замена удалит его после подтверждения. Если при этом занят сам сетевой канал, проверьте все замены на последнем шаге.')
+				box.append(txt(conflict.name))
+				const mode=select(node.name,[['skip','Пропустить'],['new','Выдать новый номер'],['replace','Заменить '+conflict.name]],
+					selected.replaceNumbers?.includes(node.key)?'replace':'new',box)
+				mode.onchange=()=>{item.box.checked=mode.value!=='skip';refresh()}
+				numberModes.set(node.key,{mode,conflict,action})
+			}
 		}
 		const rules=Object.entries(info.rules)
 		fields.append(make('h2','mp-divider','Выходы · '+rules.length))
@@ -4895,6 +5057,8 @@
 				else (selection[group]??=[]).push(id)
 			}
 			if(selection.domains)Object.assign(selection,resumeOptions(resume,info.routing))
+			const replace=selection.servers.filter(k=>numberModes.get(k)?.mode.value==='replace')
+			if(replace.length)selection.replaceNumbers=replace
 			const plan=await send('settings_plan',{selection})
 			reviewSettings(info,send,selection,plan)
 		},'Проверяю выбранные настройки…'),'mp-mainbtn')
@@ -4902,6 +5066,15 @@
 			if(resume){
 				resume.parentElement.hidden=!domains.checked
 				if(!domains.checked)resume.checked=false
+			}
+			for(const [key,{mode,conflict,action}] of numberModes){
+				const input=nodes.get(key)
+				const freed=info.servers.some(s=>s.conflicts.includes(conflict.key)&&nodes.get(s.key).checked)
+				if(!input.checked)mode.value='skip'
+				else if(mode.value==='skip'||freed)mode.value='new'
+				mode.options[1].text=freed?'Оставить № '+conflict.number:'Выдать новый номер'
+				mode.options[2].disabled=freed
+				input.parentElement.querySelector('em').textContent=!input.checked?'Пропустить':mode.value==='replace'?'Заменить':restoreActions[action]
 			}
 			let missing=false
 			for(const {box,note,serverId,old,id} of routes){
@@ -4919,7 +5092,7 @@
 				note.classList.toggle('mp-block',!!absent.length&&box.checked)
 				if(absent.length&&box.checked)missing=true
 			}
-			const count=controls.filter(c=>c.box.checked).length
+			const count=controls.filter(c=>c.box.checked).length+(info.renumber?.length||0)
 			hint.textContent=missing?'Отметьте связанный сервер из копии.':count?'Выбрано пунктов — '+count+'. На следующем шаге проверьте изменения.':controls.length?'Отметьте только то, что хотите восстановить.':'Все настройки из копии уже есть на этом сервере.'
 			submit.disabled=!count||missing
 		}
@@ -4929,7 +5102,7 @@
 			tools.append(bt('Снять выбор',()=>pick(false)))
 		}else tools.remove()
 		fields.append(hint)
-		if(controls.length)fields.append(submit)
+		if(controls.length||info.renumber?.length)fields.append(submit)
 		fields.append(bt('Закрыть без изменений',transfer))
 		refresh()
 	}
@@ -4943,6 +5116,7 @@
 			d.append(make('strong','',title),make('small','',hint))
 			fields.append(d)
 		}
+		for(const [name,old,value] of plan.renumber||[])pair(name,'Номер на панели · '+old+' → '+value)
 		if(plan.theme)pair('Тема панели',themeNames.get(plan.theme))
 		if(plan.telegram)pair('Уведомления в Telegram','Вернутся настройки и токен из копии. Отправку нужно включить вручную.')
 		if(plan.keeneticHold)pair('Синхронизация Keenetic','Автосинхронизация приостановится, пока вы не проверите списки в карточке клиента.')
@@ -4950,17 +5124,18 @@
 			pair('Keenetic · '+name,url+' · '+(exists?'Заменится сохранённый токен.':'Токен будет восстановлен.')+' Чтобы возобновить автосинхронизацию, подтвердите настройки в карточке клиента.')
 		}
 		for(const entry of plan.servers){
-			pair(restoreActions[entry.action]+' · '+entry.name,(['access','metadata'].includes(entry.action)?'Туннель не изменится':entry.replaced.length?'Будут отключены местные туннели — '+entry.replaced.join(', '):entry.disabled?'Сервер будет выключен':'Сервер будет включён')+
+			pair(restoreActions[entry.action]+' · '+entry.name+(entry.number!=null?' · № '+entry.number:''),(['access','metadata'].includes(entry.action)?'Туннель не изменится':entry.replaced.length?'Будут отключены местные туннели — '+entry.replaced.join(', '):entry.disabled?'Сервер будет выключен':'Сервер будет включён')+
 				(entry.replaced.length&&entry.disabled?'. Сервер останется выключенным после восстановления':'')+
 				(entry.sshKind?'. Восстановится доступ SSH из копии ('+sshKind(entry.sshKind)+').':''))
 		}
+		for(const [label,change] of plan.connections||[])pair(label,change)
 		if(plan.xrayCount)pair('Подписки Xray · '+plan.xrayCount,'Вернутся привязки и ключи из копии. Текущие подписки будут заменены. Ссылки v1.5.0 нужно привязать к клиентам.')
 		for(const [label,old,to] of plan.routes)pair(label,old+' → '+to)
 		for(const change of plan.affected){
 			fields.append(txt(change.before+' → '+change.after+
 				(change.rules.length?'. Изменится выход для '+change.rules.join(', ')+'.':''),'mp-readout mp-block'))
 		}
-		if(!plan.themeOnly&&!plan.keeneticOnly&&!plan.telegramOnly)detail('Текущие клиенты Amnezia и пароль панели сохранятся. Соединения на изменённых маршрутах могут прерваться. После восстановления проверьте связь с выходами.')
+		if(!plan.numbersOnly&&!plan.themeOnly&&!plan.keeneticOnly&&!plan.telegramOnly)detail('Текущие клиенты Amnezia и пароль панели сохранятся. Соединения на изменённых маршрутах могут прерваться. После восстановления проверьте связь с выходами.')
 		main('Восстановить выбранное',()=>task(async()=>{
 			const result=await send('settings_restore',{selection,token:plan.token,confirm:true})
 			await finishRestore(result,plan.themeOnly?'Тема панели восстановлена.':
@@ -4973,6 +5148,7 @@
 	function chooseProfiles(info,moving,apply){
 		screen('Выберите клиентов','2 из 3 · Выбор',true)
 		detail(moving?'На новом сервере появятся только отмеченные клиенты. Местный тестовый профиль заменится.':'Панель добавит только отсутствующих клиентов. Занятые адреса, действующие ключи и маршруты сохранятся.')
+		if(info.reviseNumbers)fields.append(bt('Изменить выбор номеров',info.reviseNumbers))
 		const controls=[]
 		const tools=make('div','mp-byline')
 		fields.append(tools)
@@ -5132,22 +5308,34 @@
 				const archive=(await f.text()).trim()
 				if(plain!==archive.startsWith('{'))throw Error('Выберите файл заново.')
 				if(utf8(JSON.stringify(archive)).length>11.8*1024*1024)throw Error('Файл слишком велик для панели.')
-				if(local){
-					const info=await send('settings_preview',{archive})
-					previewSettings(info,async(op,extra)=>{
-						const result=await send(op,{archive,...extra})
-						if(op==='settings_restore'){pass.value='';key.value=''}
-						return result
+				const prompts={}
+				const preview=async (choices={})=>{
+					const fileArgs={archive,...choices}
+					const info=await send(local?'settings_preview':clients?'clients_preview':'preview',fileArgs)
+					const revise=key=>resolveNumbers(prompts[key],answer=>preview(key==='liveChoices'?
+						{liveChoices:answer}:{...choices,numberChoices:answer}),choices[key])
+					if(info.numberConflicts){
+						const key=info.live?'liveChoices':'numberChoices'
+						prompts[key]=info
+						return revise(key)
+					}
+					if(prompts.liveChoices||prompts.numberChoices)info.reviseNumbers=()=>revise(prompts.liveChoices?'liveChoices':'numberChoices')
+					if(local){
+						previewSettings(info,async(op,extra)=>{
+							const result=await send(op,{...fileArgs,...extra})
+							if(op==='settings_restore'){pass.value='';key.value=''}
+							return result
+						})
+						return
+					}
+					chooseProfiles(info,!clients,async(ids,confirm,keepPort,routing)=>{
+						const result=await send(clients?'clients_restore':'restore',{...fileArgs,confirm,clients:ids,token:info.token,keepPort,...routing})
+						pass.value='';key.value=''
+						if(clients)await load('Добавлено клиентов Amnezia — '+result.added+'. Проверьте их маршруты.')
+						else await finishRestore(result,'Перенесено клиентов — '+result.clients+'. Адрес подключения — '+info.target+':'+(result.port||info.port)+'. Проверьте «Переезд» у выходов.')
 					})
-					return
 				}
-				const info=await send(clients?'clients_preview':'preview',{archive})
-				chooseProfiles(info,!clients,async(ids,confirm,keepPort,routing)=>{
-					const result=await send(clients?'clients_restore':'restore',{archive,confirm,clients:ids,token:info.token,keepPort,...routing})
-					pass.value='';key.value=''
-					if(clients)await load('Добавлено клиентов Amnezia — '+result.added+'. Проверьте их маршруты.')
-					else await finishRestore(result,'Перенесено клиентов — '+result.clients+'. Адрес подключения — '+info.target+':'+(result.port||info.port)+'. Проверьте «Переезд» у выходов.')
-				})
+				await preview()
 			}else{
 				if(!plain&&key.value!==repeat.value)throw Error('Пароли архива не совпадают.')
 				const info=await send('export')

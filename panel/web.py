@@ -291,11 +291,9 @@ def manage():
         if not _xray_slots.acquire(False):return err('Проверка занята. Повторите чуть позже.',503)
         try:
             relay=reply.get_json()
-            try:source,_=fetch_xray(relay['url'])
-            except Exception:return err('Сервер не смог скачать JSON. Проверьте исходную ссылку и доступ с этого сервера.',400)
-            try:rows=xray_profiles(source,relay)
-            except Exception:return err('Эта подписка не содержит поддерживаемых профилей Xray.',400)
-            return jsonify(count=len(rows),automatic=sum('balancers' in v['routing'] for v in rows))
+            try:rows,_,via=load_xray(relay)
+            except Exception:return jsonify(sourceIssue=True,error='Не удалось получить совместимые профили Xray. Проверьте ссылку и серверы загрузки.'),400
+            return jsonify(count=len(rows),automatic=sum('balancers' in v['routing'] for v in rows),via=via)
         finally:_xray_slots.release()
     if q['op'].startswith('update_'):
         allowed={'op','rev','target','token'} if q['op']=='update_install' else {'op','rev'}
@@ -334,8 +332,10 @@ def transfer():
     if not authorized():return err('Нужен вход в панель.',401)
     q=request_object()
     if isinstance(q,dict) and q.get('op')=='domain_normalize':return normalize_draft(q)
-    if isinstance(q,dict) and q.get('op') in ('outbound_preview','outbound_add','outbound_refresh'):
-        fields={'outbound_preview':{'source'},'outbound_add':{'token','items'},'outbound_refresh':{'id'}}
+    if isinstance(q,dict) and q.get('op') in ('outbound_preview','outbound_add','outbound_refresh','outbound_path','outbound_lookup'):
+        fields={'outbound_preview':{'source'},'outbound_add':{'token','items'},'outbound_refresh':{'id'},
+                'outbound_path':{'id','via'},'outbound_lookup':{'source'}}
+        if q['op']=='outbound_preview' and 'via' in q:fields['outbound_preview'].add('via')
         if set(q)!={'op','rev'}|fields[q['op']]:return err('Проверьте параметры импорта.',400)
         if q['op']!='outbound_preview' and (request.content_length or 0)>65536:return err('Слишком большой запрос.',400)
         return send_control(q)
@@ -413,29 +413,71 @@ def send_control(q):
 # select a stored subscription, never a URL, outbound, client or relay address.
 _xray_slots=threading.BoundedSemaphore(2)
 
-def fetch_xray(url):
+def xray_local(relay,**fields):
+    # Only called with controller-generated metadata. No public API accepts
+    # a provider URL, redirect, server ID, or feedback for this operation.
+    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
+        s.settimeout(8)
+        s.connect(SOCKET)
+        fields.update(ref=relay['ref'],rev=relay['rev'],stamp=relay['stamp'])
+        s.sendall(json.dumps(fields).encode()+b'\n')
+        if fields['op']=='xray_feedback':
+            s.recv(512)
+            return
+        payload,fds,_,_=socket.recv_fds(s,1,1,getattr(socket,'MSG_CMSG_CLOEXEC',0))
+        if payload!=b'1' or len(fds)!=1:
+            for fd in fds:os.close(fd)
+            raise ConnectionError()
+        return socket.socket(fileno=fds[0])
+
+def load_xray(relay):
+    started=time.monotonic_ns()
+    deadline=time.monotonic()+25
+    failed=True
+    try:
+        for n in relay.get('paths',[None]):
+            if time.monotonic()>=deadline:break
+            try:
+                if n is None:source,usage=fetch_xray(relay['url'])
+                else:
+                    def dial(host,hop):
+                        return xray_local(relay,op='xray_dial',host=host,hop=hop,server=n)
+                    source,usage=fetch_xray(relay['url'],dial,deadline)
+                rows=xray_profiles(source,relay)
+                if len(json.dumps(rows,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode())>6000000:raise ValueError()
+                failed=False
+                return rows,usage,n
+            except Exception:continue
+        raise ValueError()
+    finally:
+        if 'stamp' in relay:
+            try:xray_local(relay,op='xray_feedback',failed=failed,started=started)
+            except (OSError,KeyError):pass
+
+def fetch_xray(url,dial=None,deadline=None):
     import http.client,ipaddress,urllib.request as u,urllib.parse
     from http.cookiejar import CookieJar
     import exit_profile as profiles
-    deadline=time.monotonic()+22
+    deadline=deadline or time.monotonic()+22
     class PublicHTTPS(u.HTTPSHandler):
         def https_open(self,req):
             target=ingress.xray_url(req.full_url)
-            answers=socket.getaddrinfo(target.hostname,443,socket.AF_INET,socket.SOCK_STREAM)
-            addresses=[ipaddress.IPv4Address(a[4][0]) for a in answers]
-            if not addresses or any(not profiles._public(a) or str(a)==os.environ['MP_IP'] for a in addresses):
-                raise ValueError()
+            if dial is None:
+                answers=socket.getaddrinfo(target.hostname,443,socket.AF_INET,socket.SOCK_STREAM)
+                addresses=[ipaddress.IPv4Address(a[4][0]) for a in answers]
+                if not addresses or any(not profiles._public(a) or str(a)==os.environ['MP_IP'] for a in addresses):
+                    raise ValueError()
             # Connect to an already validated numeric address while keeping
             # the original TLS name for SNI and certificate verification.
             def pinned(*args,**kw):
                 conn=http.client.HTTPSConnection(*args,**kw)
                 def connect(address,timeout,source_address=None):
-                    sock=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+                    sock=dial(target.hostname,hop) if dial else socket.socket(socket.AF_INET,socket.SOCK_STREAM)
                     try:
                         remaining=deadline-time.monotonic()
                         if remaining<=0:raise TimeoutError()
                         sock.settimeout(min(timeout,remaining))
-                        sock.connect((str(addresses[0]),443))
+                        if not dial:sock.connect((str(addresses[0]),443))
                         return sock
                     except Exception:
                         sock.close()
@@ -550,9 +592,11 @@ def xray_sub(token):
     try:
         relay=read()
         if not relay:return '',404
-        source,usage=fetch_xray(relay['url'])
-        output=xray_profiles(source,relay)
-        if relay!=read():return '',404
+        output,usage,_=load_xray(relay)
+        # A rename of an unrelated server may increment the global revision.
+        # Still recheck access, credentials and download policy after the fetch.
+        current=read()
+        if not current or dict(current,rev=None)!=dict(relay,rev=None):return '',404
         body=json.dumps(output,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode()
         if len(body)>6000000:raise ValueError()
         headers={'profile-title':'base64:'+base64.b64encode(('MyProxy · '+relay['name']).encode()).decode(),

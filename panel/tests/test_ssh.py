@@ -1,6 +1,7 @@
 """Authentication/packaging test with a disposable loopback-only peer. No shell execution."""
 import sys, json, socket, threading, secrets, hashlib, base64
 from pathlib import Path
+from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import sshops as S, relay
 from cryptography.hazmat.primitives.asymmetric import ed25519,rsa,ec
@@ -37,7 +38,7 @@ class Mock(P.ServerInterface):
     def check_channel_exec_request(self,channel,cmd):
         return cmd.startswith(b'python3 -IB -c ') and password.encode() not in cmd
 def accept(sock):
-    for attempt in range(6):
+    for attempt in range(7):
         with sock.accept()[0] as s, P.Transport(s) as t:
             t.add_server_key(key)
             try: t.start_server(server=Mock())
@@ -65,24 +66,31 @@ def accept(sock):
                 assert 'def move(' in data['move'] and 'bin' not in data
                 chan.sendall(b'{"moved":true}\n')
                 chan.send_exit_status(0);chan.shutdown_write();chan.close()
+                t.join(3)
                 continue
             assert all(hashlib.sha256(base64.b64decode(data['bin'][n])).hexdigest()==h for n,h in relay.HASH.items())
             assert 'E.install' in data['bootstrap'] and 'def install(' in data['profile']
             chan.sendall(b'{"ok": true}\n')
             chan.send_exit_status(0);chan.shutdown_write();chan.close()
+            t.join(3)
 with socket.socket() as s:
     s.bind(('127.0.0.1',0));s.listen()
     thr=threading.Thread(target=accept,args=(s,),daemon=True);thr.start()
     req={'host':'127.0.0.1','port':s.getsockname()[1],'op':'fingerprint'}
-    fp=S.connect(req)['fingerprint']
+    def via(req):
+        with socket.create_connection((req['host'],req['port']),timeout=5) as stream, \
+             patch.object(socket,'create_connection',side_effect=AssertionError('direct fallback')):
+            return S.connect(req,stream)
+    fp=via(req)['fingerprint']
     req.update(op='add',fingerprint='mismatch',user='root',password=password,payload={'peer6':'2606:4700:4700::1'})
-    assert 'error' in S.connect(dict(req)) and not authenticated
+    assert 'error' in via(dict(req)) and not authenticated
     req.update(fingerprint=fp)
-    assert S.connect(req)['ok'] and len(authenticated)==1
+    assert S.connect(dict(req))['ok'] and len(authenticated)==1
     assert S.connect(dict(req,password=password,payload={'peer6':'2606:4700:4700::2'},allowUnverified=True))=={'ipv6':'missing_gateway'}
+    assert via(dict(req,payload={'peer4':'192.0.2.1'}))['ok']
     req.update(op='check',password=text,keyPass=phrase)
-    assert S.connect(dict(req))==dict(kind='key') and authenticated[-1]=='key'
+    assert via(dict(req))==dict(kind='key') and authenticated[-1]=='key'
     req.update(op='move',payload={'n':1})
     assert S.connect(dict(req))==dict(kind='key',moved=True)
     thr.join(3)
-print('PASS SSH password, RSA, ECDSA, encrypted Ed25519, pin, no key fallback, test-only login, move payload')
+print('PASS SSH via connected socket, reverse4, password, RSA, ECDSA, encrypted Ed25519, pin, no key fallback, test-only login, move payload')

@@ -59,13 +59,24 @@ def remote(tr,payload,sudo=False,timeout=380):
         if len(output)>2048 or chan.recv_exit_status()!=0:return None
         return json.loads(output)
 
-def connect(req):
+def connect(req,connected=None):
     address=str(ipaddress.ip_address(req['host']))
-    with socket.create_connection((address,req['port']),timeout=9) as sock:
+    # A descriptor supplied by the controller is already connected and
+    # pinned to its VPN interface. Never reconnect it via the default route.
+    with (connected if connected is not None else socket.create_connection((address,req['port']),timeout=9)) as sock:
+        if connected is not None:
+            if sock.getpeername()[:2]!=(address,req['port']):raise ValueError()
+            sock.settimeout(9)
         with paramiko.Transport(sock) as tr:
             tr.banner_timeout=9; tr.auth_timeout=12
-            tr.start_client(timeout=12)
-            key=tr.get_remote_server_key()
+            try:
+                tr.start_client(timeout=12)
+                key=tr.get_remote_server_key()
+            except (paramiko.SSHException,EOFError,OSError):
+                # Only the handshake can be retried. A mismatch, authentication
+                # failure or interrupted installer is always terminal.
+                if connected is not None:return {'retry':True}
+                raise
             fp='SHA256:'+base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip('=')
             if req['op']=='fingerprint':
                 return {'fingerprint':fp,'algorithm':key.get_name()}
@@ -75,7 +86,7 @@ def connect(req):
             if req['op']=='check':return {'kind':kind}
             payload=req['payload']
             bootstrap=(here/'exit_install.py').read_text()
-            if req['op']=='add':
+            if req['op']=='add' and 'peer4' not in payload:
                 # One pinned connection. Check as the SSH user before setup or key transfer.
                 result=remote(tr,dict(diagnose=True,peer6=payload['peer6'],bootstrap=bootstrap),timeout=30)
                 status=result.get('status') if isinstance(result,dict) else 'check_failed'
@@ -93,7 +104,9 @@ def connect(req):
                 return {'error':'Установка не завершилась. Проверьте root или sudo -n, TUN и наличие свободного канала.'}
             return dict(data,kind=kind)
 if __name__=='__main__':
-    try: print(json.dumps(connect(json.load(sys.stdin))))
+    try:
+        stream=socket.socket(fileno=int(sys.argv[1])) if len(sys.argv)==2 else None
+        print(json.dumps(connect(json.load(sys.stdin),stream)))
     except BadKey as e: print(json.dumps({'error':str(e)}))
     except paramiko.AuthenticationException: print(json.dumps({'error':'Сервер отклонил вход SSH. Проверьте логин, пароль или ключ.'}))
     except Exception: print(json.dumps({'error':'Нет связи по SSH или VPS не поддерживает установку. Проверьте адрес, порт и доступность SSH.'}))

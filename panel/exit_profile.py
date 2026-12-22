@@ -198,15 +198,16 @@ def subscription_url(url):
         return url
     except Exception:raise ValueError(_URL_ERROR) from None
 
-def subscription_text(url):
+def subscription_text(url,dial=None,deadline=None):
     """Pinned HTTPS with the original TLS hostname and no proxy, cookies or redirects to LAN."""
     import http.client
-    deadline=time.monotonic()+20
+    deadline=deadline or time.monotonic()+20
     try:
         for _ in range(4):
             part=urlsplit(subscription_url(url))
-            address=resolve_outbound(part.hostname)
+            address=None if dial else resolve_outbound(part.hostname)
             def pinned(unused,timeout,source_address=None):
+                if dial:return dial(part.hostname,timeout)
                 sock=socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET,socket.SOCK_STREAM)
                 try:
                     sock.settimeout(timeout)

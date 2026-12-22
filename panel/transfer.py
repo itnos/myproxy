@@ -110,6 +110,16 @@ def overview(data):
         result['Уведомления в Telegram']={'Включены':tg['enabled'],'ID чата':tg['chat'],
             'Наблюдение':servers('watch','Все включённые'),'Отправка':servers('via','Автоматически'),
             'Сбой, мин':tg['down'],'Восстановление, мин':tg['up'],'Токен':'telegram → token'}
+    if st.get('servicePaths'):
+        owners=path_owners(data)
+        result['Подключения через серверы']=[]
+        for k,via in resolved_paths(st).items():
+            if k.startswith('xray:'):label='Xray · '+data['xray'][k[5:]]['name']
+            else:
+                label=('SSH · ' if k.startswith('ssh:') else 'Импорт · ')
+                label+=', '.join(st['nodes'][n]['name'] for n in sorted(owners[k],key=int))
+            order='Автоматически' if via=='auto' else [st['nodes'][str(n)]['name'] for n in via]
+            result['Подключения через серверы'].append({'Назначение':label,'Через':order})
     if data.get('outbounds'):
         result['Импортированные выходы']={st['nodes'][k]['name']:'outbounds → '+k for k in data['outbounds']}
     if 'domainRouting' not in st and not data.get('xray'):return result
@@ -470,9 +480,104 @@ def restore_outbounds(data,fresh,ids):
         store_outbound(node,item['profile'],item['url'])
 
 
+# Service paths are separate from the data plane. One path per subscription
+# URL, even when some of its servers are currently disabled. No URLs in keys.
+def subscription_key(url):
+    return 'import:'+hashlib.sha256(url.encode()).hexdigest()
+
+def translate_path(key,via,ids):
+    # Persist record numbers. Resolve them to current network slots only
+    # inside the controller. Never fall back to direct on an unknown number.
+    if key.startswith('ssh:'):
+        value=key[4:]
+        check(re.fullmatch(r'0|[1-9][0-9]{0,15}',value) and int(value) in ids,'Не найден сервер SSH.')
+        key='ssh:'+str(ids[int(value)])
+    if isinstance(via,list):
+        check(1<=len(via)<=32 and all(type(n) is int and n in ids for n in via)
+              and len(via)==len(set(via)),'Не найдены выбранные серверы подключения.')
+        via=[ids[n] for n in via]
+    else:check(via in ('direct','auto'),'Проверьте способ подключения.')
+    return key,via
+
+def resolved_paths(st):
+    paths=st.get('servicePaths',{})
+    check(type(paths) is dict,'Проверьте пути подключения.')
+    if not paths:return {}
+    slots={v:k for k,v in N.server_numbers(st).items()}
+    return dict(translate_path(k,v,slots) for k,v in paths.items())
+
+def path_for(st,key):
+    if not st.get('servicePaths'):return 'direct'
+    numbers=N.server_numbers(st)
+    stored=translate_path(key,'direct',numbers)[0]
+    via=st['servicePaths'].get(stored,'direct')
+    if via=='direct' or via=='auto':return via
+    return translate_path(stored,via,{v:k for k,v in numbers.items()})[1]
+
+def set_path(st,key,via):
+    key,via=translate_path(key,via,N.server_numbers(st))
+    paths=st.setdefault('servicePaths',{})
+    if via=='direct':paths.pop(key,None)
+    else:paths[key]=via
+    if not paths:st.pop('servicePaths',None)
+
+def validate_path(st,via,exclude=()):
+    check(via in ('auto','direct') or (type(via) is list and 1<=len(via)<=32 and
+          all(type(n) is int and 0<=n<=220 and str(n) in st['nodes'] and n not in exclude for n in via)
+          and len(set(via))==len(via)),'Проверьте список серверов для подключения и порядок попыток.')
+    return via
+
+def path_owners(data):
+    owners={'ssh:'+k:{k} for k in data.get('ssh',{})}
+    owners.update({'xray:'+k:set() for k in data.get('xray',{})})
+    for k,v in data.get('outbounds',{}).items():
+        if v['url']:owners.setdefault(subscription_key(v['url']),set()).add(k)
+    return owners
+
+def check_paths(data):
+    state=data['routes']
+    paths=resolved_paths(state)
+    if paths:
+        owners=path_owners(data)
+        for key,via in paths.items():
+            check(key in owners,'В копии не найден владелец настройки подключения.')
+            validate_path(state,via,{int(n) for n in owners[key]})
+
+def import_members(st,unreadable=None):
+    # Discovery is best effort so one damaged profile can itself be restored.
+    # Export and validation of backup contents still require every profile.
+    result={}
+    for k,v in st['nodes'].items():
+        if v.get('imported') and v.get('subscription'):
+            try:_,url=open_outbound(v)
+            except P.PairError:
+                if unreadable is not None:unreadable.add(k)
+                continue
+            result.setdefault(subscription_key(url),set()).add(k)
+    return result
+
+def unneeded_paths(st,removed):
+    # A surviving owner must never silently point to a reused slot.
+    if not removed or not st.get('servicePaths'):return
+    unreadable=set()
+    groups=import_members(st,unreadable)
+    # An unreadable survivor could own any subscription. Preserve its path
+    # and all its dependencies until the record is repaired or removed.
+    unknown=unreadable-removed
+    for key,via in resolved_paths(st).items():
+        if (key.startswith('ssh:') and key[4:] in removed) or (key.startswith('import:') and not unknown and not groups.get(key,set())-removed):
+            set_path(st,key,'direct')
+        elif isinstance(via,list) and any(str(n) in removed for n in via):
+            owner=('SSH · '+st['nodes'][key[4:]]['name'] if key.startswith('ssh:') else
+                   'Xray · '+open_xray(st)[key[5:]]['name'] if key.startswith('xray:') else
+                   'подписка · '+st['nodes'][min(groups.get(key) or unknown)]['name'])
+            raise P.PairError('Сначала измените серверы подключения в настройках «'+owner+'».')
+
 def serial(st):
     routes=copy.deepcopy(N.server_routes(st))
     N.check_exits(routes)
+    # Retain the old archive shape without exporting deleted-number history.
+    if 'next' in routes:routes['next']=max(N.server_numbers(routes).values(),default=0)+1
     if 'dnsOrder' in routes:routes['dnsOrder']=N.dns_order(st)
     data={'version':1,'time':int(time.time()),'gateway':P.gateway(),'published':N.OUTSIDE,'routes':routes,'ssh':{},'peers':link_keys(st),'amnezia':live_files()}
     # До первой правки все назначения автоматические. Сохраняем это явно.
@@ -496,6 +601,7 @@ def serial(st):
             data.setdefault('outbounds',{})[key]=dict(profile=record,url=url)
         if node.pop('sshAccess',None):
             data['ssh'][key]=open_ssh(st['nodes'][key])
+    check_paths(data)
     return data
 
 def restore_ssh(data,fresh,ids):
@@ -634,7 +740,7 @@ def subset(files,ids):
     return result
 def profile_token(q,current):
     payload=json.dumps([q['op'].startswith('clients_'),q['rev'],hashlib.sha256(q['archive'].encode()).hexdigest(),
-                        P.gateway(),N.OUTSIDE,current],sort_keys=True).encode()
+                        P.gateway(),N.OUTSIDE,current,q.get('numberChoices')],sort_keys=True).encode()
     return hmac.new(PREVIEW_KEY,payload,'sha256').hexdigest()
 def verify_profile_token(q,current):
     check(isinstance(q.get('token'),str) and hmac.compare_digest(q['token'].encode(),profile_token(q,current).encode()),
@@ -741,7 +847,7 @@ def restore_clients(q,data,st):
         ref=profile['id']
         if ref in data.get('keenetic',{}):profile['keenetic']=data['keenetic'][ref]['url']
         if profile['action']!='add' or ref not in pins:continue
-        if options is None:options=compare_nodes(st,source,data['peers'],data.get('ssh'),data.get('outbounds'))
+        if options is None:options=compare_nodes(st,source,data['peers'],data.get('ssh'),data.get('outbounds'),clients_only=True)
         key=pins[ref]
         label=N.exit_profiles(source)[key]['name'] if key else 'По умолчанию'
         profile['savedExit']=label+' · '+gateway_label(source,N.destinations(source)[key])
@@ -819,6 +925,147 @@ def plan(data,st,c):
     summary['xrayCount']=len(data.get('xray',{}))
     if 'theme' in data:summary['theme']=data['theme']
     return summary,links,current,files,fresh
+def number_conflicts(data,q,local=None,*,live=False):
+    """Work only on a verified, in-memory archive. Network slots never change here."""
+    routes=data['routes']
+    nodes=routes.get('nodes')
+    bad='Проверьте номера серверов в копии.'
+    check(isinstance(nodes,dict) and len(nodes)<=32,bad)
+    by_number={}
+    for k,row in nodes.items():
+        check(re.fullmatch(r'0|[1-9][0-9]{0,2}',k) and int(k)<=220 and isinstance(row,dict),bad)
+        number=row.get('serverNumber',int(k))
+        check(type(number) is int and 0<=number<2**53-1,bad)
+        by_number.setdefault(number,[]).append(k)
+    duplicates={n:sorted(keys,key=int) for n,keys in sorted(by_number.items()) if len(keys)>1}
+    if not duplicates:
+        check('numberChoices' not in q,'В этой копии нет совпадающих номеров. Повторите проверку.')
+        return
+    maximum=max(max(by_number),routes.get("next",1)-1) if live else max(by_number)
+    if local is not None:
+        maximum=max(maximum,local.get('next',1)-1,*N.server_numbers(local).values())
+    source=N.server_routes(routes)
+    check(all(isinstance(data.get(k,{}),dict) for k in ('ssh','outbounds','peers','xray')),bad)
+    check(set(data['peers']).isdisjoint(data.get('outbounds',{})) and
+          set(data['peers'])|set(data.get('outbounds',{}))==set(nodes),bad)
+    ssh=data.get('ssh',{})
+    paths=source.get('servicePaths',{})
+    check(isinstance(paths,dict) and len(paths)<=192,bad)
+    groups=[]
+    reserved={}
+    for number,keys in duplicates.items():
+        entries=[]
+        for k in keys:
+            row=nodes[k]
+            check(isinstance(row.get('name'),str) and 1<=len(row['name'])<=64 and
+                  isinstance(row.get('ip'),str) and 1<=len(row['ip'])<=64,bad)
+            n=int(k)
+            uses=['действующий сервер'] if live else []
+            if n in N.gateways(source) or n in routes.get('active',{}).values():uses.append('выход')
+            if n in N.referenced_nodes(source):uses.append('правила или DNS')
+            if any(n in (data.get('telegram',{}).get(field) or []) for field in ('watch','via')):uses.append('Telegram')
+            if k in ssh and 'ssh:'+str(number) in paths and sum(s in ssh for s in keys)==1:uses.append('путь SSH')
+            reserved[k]=uses
+            entries.append(dict(key=k,name=row['name'],ip=row['ip'],uses=uses))
+        groups.append(dict(number=number,servers=entries))
+    # A path contains record numbers, not tunnel slots. Resolve each ambiguous
+    # reference explicitly. Never infer a destination from a display name.
+    references={}
+    owners=path_owners(data)
+    for i,(path,via) in enumerate(sorted(paths.items())):
+        _,via=translate_path(path,via,{n:n for n in by_number})
+        if path.startswith('ssh:'):
+            candidates=[k for k in by_number[int(path[4:])] if k in ssh]
+            check(candidates,'Не найден владелец доступа SSH в копии.')
+            title='SSH · '+' / '.join(nodes[k]['name'] for k in candidates)
+            if len(candidates)>1:
+                references[str(i)]=dict(label='Владелец доступа SSH · № '+path[4:],keys=candidates)
+        else:
+            check(path in owners,'Не найден владелец пути в копии.')
+            candidates=list(owners[path])
+            if path.startswith('xray:'):title='Xray · '+data['xray'][path[5:]]['name']
+            else:title='Импорт · '+', '.join(nodes[k]['name'] for k in sorted(candidates,key=int))
+        if isinstance(via,list):
+            for j,n in enumerate(via):
+                if n not in duplicates:continue
+                owner_ref=str(i) if str(i) in references else None
+                choices=[k for k in duplicates[n] if owner_ref or k not in candidates]
+                check(choices,'В копии нет подходящего сервера для подключения.')
+                references[f'{i}:{j}']=dict(label=title+' · через № '+str(n),keys=choices,owner=owner_ref)
+    if q['op'] in ('preview','settings_preview') and 'numberChoices' not in q:
+        return dict(numberConflicts=groups,references=references,maximum=maximum)
+    decision=q.get('numberChoices')
+    check(type(decision) is dict and set(decision)=={'actions','bindings'} and
+          type(decision['actions']) is dict and set(decision['actions'])==set(reserved) and
+          type(decision['bindings']) is dict and set(decision['bindings'])==set(references),
+          'Выберите, какие серверы оставить в копии.')
+    actions=decision['actions']
+    bindings=decision['bindings']
+    next_id=maximum+1
+    skip=set()
+    for keys in duplicates.values():
+        check(sum(actions[k]=='keep' for k in keys)==1,'Укажите один сервер, за которым останется номер.')
+        for k in keys:
+            if actions[k]=='skip':
+                check(not reserved[k],'Сервер используется в настройках. Выдайте ему новый номер.')
+                skip.add(k)
+            elif actions[k]=='new':
+                check(next_id<2**53-2,bad)
+                nodes[k]['serverNumber']=next_id
+                next_id+=1
+            else:check(actions[k]=='keep',bad)
+    for ref,item in references.items():
+        check(bindings[ref] in item['keys'] and bindings[ref] not in skip and bindings[ref]!=bindings.get(item.get('owner')),
+              'Выберите оставленный сервер для каждой привязки.')
+    translated={}
+    for i,(path,via) in enumerate(sorted(paths.items())):
+        if path.startswith('import:') and owners[path]<=skip:continue
+        if path.startswith('ssh:'):
+            candidates=[k for k in by_number[int(path[4:])] if k in ssh]
+            owner=bindings.get(str(i),candidates[0])
+            path='ssh:'+str(nodes[owner].get('serverNumber',int(owner)))
+        if isinstance(via,list):
+            via=[nodes[bindings[f'{i}:{j}']].get('serverNumber',n) if n in duplicates else n
+                 for j,n in enumerate(via)]
+        check(path not in translated,bad)
+        translated[path]=via
+    if paths:routes['servicePaths']=translated
+    # Only unreferenced records can be omitted. No routing rule is rewritten.
+    for k in skip:
+        del nodes[k]
+        for field in ('peers','outbounds','ssh'):data.get(field,{}).pop(k,None)
+    if skip and 'dnsOrder' in routes:
+        routes['dnsOrder']=[n for n in routes['dnsOrder'] if str(n) not in skip]
+    N.server_numbers(routes)
+    check_paths(data)
+
+def resolve_live_numbers(st,q):
+    # Older panels could introduce a duplicate after a downgrade. Resolve it
+    # separately, in a draft. No live record can be skipped or deleted here.
+    try:N.server_numbers(st)
+    except N.DomainError:pass
+    else:
+        check('liveChoices' not in q,'Проверьте настройки заново. Номера уже различаются.')
+        return st,None,[]
+    draft=copy.deepcopy(st)
+    nodes=draft['nodes']
+    local=dict(routes=draft,ssh={k:{} for k,row in nodes.items() if 'sshAccess' in row},
+               peers={k:{} for k,row in nodes.items() if not row.get('imported')},
+               outbounds={k:dict(url=open_outbound(row)[1] if row.get('subscription') else '')
+                          for k,row in nodes.items() if row.get('imported')},
+               xray=open_xray(st))
+    args=dict(op=q['op'])
+    if 'liveChoices' in q:args['numberChoices']=q['liveChoices']
+    prompt=number_conflicts(local,args,live=True)
+    if prompt:return st,dict(prompt,live=True),[]
+    numbers=N.server_numbers(draft)
+    draft['next']=max(st.get('next',1),max(numbers.values(),default=0)+1)
+    changes=[]
+    for n,number in numbers.items():
+        old=st['nodes'][str(n)].get('serverNumber',n)
+        if old!=number:changes.append([server_label(nodes[str(n)]),old,number])
+    return draft,None,changes
+
 def route_plan(data,st,c,*,local):
     valid_xray(data.get("xray",{}))
     old=data['routes']
@@ -834,7 +1081,10 @@ def route_plan(data,st,c,*,local):
     old=N.server_routes(old)
     N.check_exits(old)
     check(old.get('routingVersion')==2,'Неизвестный формат назначения серверов.')
-    fresh=dict(rev=st['rev'],nodes={},routingVersion=2,default=old['default'],rules={},next=1)
+    numbers=N.server_numbers(old)
+    # This may be a legacy copy. Its historical cursor is not authoritative.
+    fresh=dict(rev=st['rev'],nodes={},routingVersion=2,default=old['default'],rules={},
+               next=max(numbers.values(),default=0)+1)
     ids={};links=[];names=set();addresses=set();uids=set();places=None if local else P.candidates(st)
     for key,row in sorted(old['nodes'].items(),key=lambda item:item[0]=='0'):
         oldn=int(key)
@@ -865,7 +1115,6 @@ def route_plan(data,st,c,*,local):
             fresh['nodes'][key]=dict(code=c.code(row['code']),name=name,ip=addr,v6=None,transport=mode,builtIn=False,
                                      suggest=c.prefix(row['suggest']) if row.get('suggest') else None,
                                      uid=profile['uid'],imported=profile['kind'],subscription=row['subscription'])
-            fresh['next']=max(fresh['next'],n+1)
             continue
         peer=data['peers'][key]
         addr=global_ip(row['ip'],4)
@@ -903,8 +1152,13 @@ def route_plan(data,st,c,*,local):
                 node['v6']=global_ip(row['v6'],6)
             ssh_record(node,access[key])
         fresh['nodes'][str(n)]=node
-        fresh['next']=max(fresh['next'],n+1)
         links.append((n,cfg,sk,pk,shared))
+    for oldn,n in ids.items():
+        if numbers[oldn]!=n or 'serverNumber' in old['nodes'][str(oldn)]:
+            fresh['nodes'][str(n)]['serverNumber']=numbers[oldn]
+    check_paths(data)
+    for key,via in resolved_paths(old).items():
+        set_path(fresh,key,[ids[n] for n in via] if isinstance(via,list) else via)
     if 'dnsOrder' in old:
         order=old['dnsOrder']
         check(type(order) is list and len(order)<=221 and all(type(n) is int and 0<=n<=220 for n in order)
@@ -1033,8 +1287,9 @@ def replace_settings(st,fresh,links,keep,reset=False):
     return dict(ok=True)
 def server_label(node):
     return node['name']+' ('+node['ip']+')'
-def compare_nodes(st,source,peers,access=None,profiles=None):
+def compare_nodes(st,source,peers,access=None,profiles=None,*,clients_only=False):
     current=link_keys(st)
+    live_numbers={v:str(k) for k,v in N.server_numbers(st).items()} if not clients_only else {}
     result={}
     for key,node in source['nodes'].items():
         matches=[k for k,v in st['nodes'].items() if k==key
@@ -1053,6 +1308,9 @@ def compare_nodes(st,source,peers,access=None,profiles=None):
             matches=[]
         else:action='replace' if matches else 'add'
         ssh=(access or {}).get(key)
+        if action=='same' and not clients_only:
+            pathkey=('ssh:'+key if ssh else subscription_key(profiles[key]['url']) if node.get('subscription') else None)
+            if pathkey and path_for(st,pathkey)!=path_for(source,pathkey):action='metadata'
         if ssh and action=='same':
             try:same='sshAccess' in st['nodes'][key] and open_ssh(st['nodes'][key])==ssh
             except P.PairError:same=False
@@ -1061,6 +1319,10 @@ def compare_nodes(st,source,peers,access=None,profiles=None):
                          sshKind=ssh['kind'] if ssh else None,
                          action=action,conflicts=matches,
                          differentKeys=key in st['nodes'] and not same_keys)
+        number=node.get('serverNumber',int(key))
+        other=live_numbers.get(number)
+        if action in ('add','replace') and other is not None and other not in matches:
+            result[key]['numberConflict']=dict(number=number,key=other,name=server_label(st['nodes'][other]))
         if node.get('disabled'):result[key]['disabled']=True
         if node.get('imported'):
             result[key].update(imported=node['imported'],subscription=node['subscription'])
@@ -1114,9 +1376,9 @@ def server_metadata_only(selection,options):
     return bool(keys) and all(options[k]['action'] in ('metadata','access') for k in keys) and not any(
         selection.get(k) for k in ('assignments','rules','default','domains','xray'))
 
-def merge_selection(selection,st,source,options,links,c,bindings=None,routers=None):
+def merge_selection(selection,st,source,options,links,c,bindings=None,routers=None,*,renumber=False):
     check(isinstance(selection,dict) and {'servers','rules','default'}<=set(selection)<=
-          {'servers','rules','default','domains','resumeRouting','allowDirect','xray','theme','assignments','keenetic','telegram'} and
+          {'servers','rules','default','domains','resumeRouting','allowDirect','xray','theme','assignments','keenetic','telegram','replaceNumbers'} and
           type(selection.get('telegram',False)) is bool and
           type(selection.get('theme',False)) is bool and
           type(selection.get('xray',False)) is bool and
@@ -1128,12 +1390,14 @@ def merge_selection(selection,st,source,options,links,c,bindings=None,routers=No
               and len(set(keys))==len(keys),'Проверьте выбранные элементы.')
         return keys
     servers=chosen('servers',options)
+    replace_numbers=chosen('replaceNumbers',servers) if 'replaceNumbers' in selection else []
     rules=chosen('rules',source['rules'])
     owners=chosen('assignments',bindings or {}) if 'assignments' in selection else []
     devices=chosen('keenetic',routers or {}) if 'keenetic' in selection else []
     if not (owners or servers or rules or selection['default'] or selection.get('domains') or selection.get('xray')):
         if selection.get('telegram'):return copy.deepcopy(st),[],set(),dict(servers=[],routes=[],affected=[],telegramOnly=True)
         if devices:return copy.deepcopy(st),[],set(),dict(servers=[],routes=[],affected=[],keeneticOnly=True)
+        if renumber:return copy.deepcopy(st),[],set(),dict(servers=[],routes=[],affected=[],numbersOnly=True)
         check(selection.get('theme'),'Выберите хотя бы один пункт.')
         return st,[],set(),dict(servers=[],routes=[],affected=[],themeOnly=True)
     fresh=copy.deepcopy(st)
@@ -1142,20 +1406,48 @@ def merge_selection(selection,st,source,options,links,c,bindings=None,routers=No
         opt=options[key]
         check(opt['action']!='same','Этот сервер уже настроен.')
         removed.update(opt['conflicts'])
+    # Selecting another replacement may already free the number. Compute all
+    # physical conflicts first, regardless of the order of the user's choices.
+    extra_replacements={}
+    for key in replace_numbers:
+        collision=options[key].get('numberConflict')
+        check(collision,'Проверьте выбор заменяемого сервера.')
+        old=collision['key']
+        if old in removed:continue
+        check(old not in servers,'Проверьте выбор заменяемого сервера.')
+        check(not any(int(old) in (st.get('telegram',{}).get(f) or []) for f in ('via','watch')),
+              'Сервер используется в Telegram. Выберите новый номер или измените уведомления.')
+        extra_replacements[key]=old
+    removed.update(extra_replacements.values())
+    if selection.get('xray'):
+        for pathkey in list(fresh.get('servicePaths',{})):
+            if pathkey.startswith('xray:'):set_path(fresh,pathkey,'direct')
+    unneeded_paths(fresh,removed)
     for key in removed:del fresh['nodes'][key]
     telegram_removed(fresh,removed)
     keep=set(fresh['nodes'])
     changed=[]
+    # Allocate new numbers above all selected records, even if the checkboxes
+    # were submitted out of order. A replacement must be explicitly selected.
+    if any(options[k].get('numberConflict',{}).get('key') in keep for k in servers):
+        fresh['next']=max(fresh.get('next',1),max(N.server_numbers(st).values(),default=0)+1,
+                          max(source['nodes'][k].get('serverNumber',int(k)) for k in servers)+1)
     for key in servers:
         node=source['nodes'][key]
         opt=options[key]
         if opt['action']=='metadata':
             fresh['nodes'][key].update(name=node['name'],code=node['code'])
         elif opt['action']!='access':
+            node=node.copy()
+            N.number_exit(fresh,int(key),node,restoring=True)
             fresh['nodes'][key]=node
-            fresh['next']=max(fresh['next'],int(key)+1)
         changed.append(dict(name=server_label(node),action=opt['action'],sshKind=opt['sshKind'],
                             disabled=N.exit_off(source,key),replaced=[server_label(st['nodes'][k]) for k in opt['conflicts']]))
+        if opt.get('numberConflict'):
+            changed[-1]['number']=fresh['nodes'][key].get('serverNumber',int(key))
+            if key in extra_replacements:
+                changed[-1]['action']='replace'
+                changed[-1]['replaced'].append(opt['numberConflict']['name'])
     check(len({v['name'].casefold() for v in fresh['nodes'].values()})==len(fresh['nodes']),
           'Имя из копии уже занято другим сервером. Сначала переименуйте его в панели.')
     if servers:
@@ -1265,6 +1557,10 @@ def settings(q,st,c):
         check(global_ip(data['gateway'],4)==P.gateway(),message)
         live=cmd('docker','exec',N.CT,'awg','show',N.AWGIF,'public-key',masked=True)
         check(R.key(data['amnezia'][FILES[3]].strip())==live,message)
+        st,prompt,changed_numbers=resolve_live_numbers(st,q)
+        if prompt:return prompt
+        conflicts=number_conflicts(data,q,st)
+        if conflicts:return conflicts
         fresh,links=route_plan(data,st,c,local=True)
     except (KeyError,AttributeError,TypeError,ValueError,IndexError):
         raise P.PairError('В архиве неполные или некорректные настройки MyProxy.') from None
@@ -1279,7 +1575,7 @@ def settings(q,st,c):
     if op=='settings_preview':
         # Из копии возвращаем только доступные назначения текущих клиентов.
         count=sum(line.strip()=='[Peer]' for line in data['amnezia'][FILES[0]].splitlines())
-        return dict(origin=P.gateway(),time=data['time'],clients=count,servers=list(options.values()),
+        return dict(origin=P.gateway(),time=data['time'],clients=count,servers=list(options.values()),renumber=changed_numbers,
                     xrayCount=len(data.get('xray',{})),theme=data.get('theme'),keenetic=routers,telegram='telegram' in data,
                     exitProfiles=restored_profiles(st,fresh),sameExits=sorted(same_exits(st,fresh)),assignments=bindings,
                     rules=fresh['rules'],default=fresh['default'],skipCommonRules=fresh.get('skipCommonRules',[]),
@@ -1289,7 +1585,39 @@ def settings(q,st,c):
     check(isinstance(selected,dict) and (selected.get('domains') is True or
           not ('resumeRouting' in selected or 'allowDirect' in selected)),'Выберите списки и правила из копии.')
     resume_routing(selected,data,fresh)
-    merged,prepared,keep,review=merge_selection(selected,st,fresh,options,links,c,bindings,routers)
+    merged,prepared,keep,review=merge_selection(selected,st,fresh,options,links,c,bindings,routers,renumber=bool(changed_numbers))
+    if changed_numbers:review['renumber']=changed_numbers
+    # Describe path changes at confirmation, including the other members of
+    # a shared subscription. A legacy backup cannot silently clear their path.
+    def path_label(state,via):
+        if via=='direct':return 'Напрямую'
+        if via=='auto':return 'Автоматически'
+        return ' → '.join(state['nodes'][str(n)]['name'] for n in via)
+    live_groups=None
+    unreadable=set()
+    for key,owners in path_owners(data).items():
+        if not (owners.intersection(selected['servers']) or key.startswith('xray:') and selected.get('xray')):continue
+        via=path_for(fresh,key)
+        old='direct'
+        if not key.startswith('ssh:') or key[4:] in st['nodes']:old=path_for(st,key)
+        if key.startswith('import:'):
+            if live_groups is None:live_groups=import_members(st,unreadable)
+            others=live_groups.get(key,set()).intersection(keep).difference(selected['servers'])
+            names=others|owners.intersection(selected['servers'])
+            label='Импорт · '+', '.join(merged['nodes'][k]['name'] for k in sorted(names,key=int))
+            if (others or unreadable.intersection(keep)) and via=='direct' and old!='direct':
+                review.setdefault('connections',[]).append([label,'Останется текущая загрузка · '+path_label(st,old)])
+                continue
+        elif key.startswith('xray:'):label='Xray · '+data['xray'][key[5:]]['name']
+        else:label='SSH · '+merged['nodes'][key[4:]]['name']
+        if isinstance(via,list):
+            for n in via:
+                k=str(n)
+                check(k in merged['nodes'] and (k in selected['servers'] or options[k]['action'] in ('same','metadata','access')),
+                      'Для подключения выберите также сервер «'+fresh['nodes'][k]['name']+'» из копии.')
+        if old!=via or path_label(st,old)!=path_label(merged,via):
+            review.setdefault('connections',[]).append([label,path_label(st,old)+' → '+path_label(merged,via)])
+        set_path(merged,key,via)
     if selected.get('telegram'):
         check('telegram' in data,'В этой копии нет настроек Telegram.')
         for field in ('watch','via'):
@@ -1313,7 +1641,7 @@ def settings(q,st,c):
         review['xrayCount']=len(data['xray'])
     # Sign what was actually reviewed. A different selection, file or revision
     # requires a fresh confirmation. Neither secrets nor the file are cached.
-    stamp=json.dumps([st['rev'],hashlib.sha256(q['archive'].encode()).hexdigest(),selected,review],sort_keys=True)
+    stamp=json.dumps([st['rev'],hashlib.sha256(q['archive'].encode()).hexdigest(),q.get('numberChoices'),q.get('liveChoices'),selected,review],sort_keys=True)
     token=hmac.new(PREVIEW_KEY,stamp.encode(),'sha256').hexdigest()
     if op=='settings_plan':return dict(review,token=token)
     check(op=='settings_restore' and q.get('confirm') is True,'Подтвердите восстановление выбранных настроек.')
@@ -1327,7 +1655,7 @@ def settings(q,st,c):
     if selected.get('xray'):restore_xray(data,merged)
     restore_ssh(data,merged,selected['servers'])
     restore_outbounds(data,merged,selected['servers'])
-    if review.get('telegramOnly') or review.get('keeneticOnly') or server_metadata_only(selected,options):
+    if review.get('numbersOnly') or review.get('telegramOnly') or review.get('keeneticOnly') or server_metadata_only(selected,options):
         merged['rev']+=1
         N.save(merged)
         result=dict(ok=True)
@@ -1348,6 +1676,10 @@ def transfer(q,st,c):
                     sshCount=len(x.get('ssh',{})),keeneticCount=len(x.get('keenetic',{})),telegram='telegram' in x)
     data=read_archive(q)
     if q['op'] in ('clients_preview','clients_restore'):return restore_clients(q,data,st)
+    try:conflicts=number_conflicts(data,q)
+    except (KeyError,AttributeError,TypeError,ValueError,IndexError):
+        raise P.PairError('Проверьте записи серверов и привязки в копии.') from None
+    if conflicts:return conflicts
     summary,links,previous,files,fresh=plan(data,st,c)
     if q['op']=='preview':
         profiles=profile_choices(profile_parts(files)[1])

@@ -1088,10 +1088,36 @@ def dns_order(st):
             available.remove(n)
     return order+sorted(available)
 
+# Network slots are bounded and reusable. A record number is independent
+# of that slot. Legacy nodes retain their original number without a rewrite.
+def server_numbers(st):
+    numbers={int(k):row.get('serverNumber',int(k)) for k,row in st['nodes'].items()}
+    domain_check(all(type(v) is int and 0<=v<2**53-1 for v in numbers.values())
+                 and len(numbers)==len(set(numbers.values()))==len(st['nodes']),
+                 'Проверьте номера серверов. В списке есть повторяющийся или неверный номер.')
+    return numbers
+
+def number_exit(st,n,row,*,restoring=False):
+    # Call under the same writer lock as the insertion. During a profile
+    # refresh, keep the record even if the endpoint or its keys changed.
+    numbers=server_numbers(st)
+    used=set(numbers.values())
+    cursor=st.get('next',1)
+    domain_check(type(cursor) is int and cursor>=1,'Неверный счётчик серверов.')
+    candidate=max(cursor,max(used,default=0)+1)
+    if n in numbers:number=numbers[n]
+    elif restoring and row.get('serverNumber',n) not in used:number=row.get('serverNumber',n)
+    else:number=candidate
+    domain_check(type(number) is int and 0<=number<2**53-1 and
+                 (numbers.get(n)==number or number not in used),'Не удалось выделить номер сервера.')
+    if number!=n or 'serverNumber' in row:row['serverNumber']=number
+    st['next']=max(candidate,number+1)
+
 def register_exit(st,n,row):
     need(type(n) is int and 0<=n<=220,'Invalid exit ID')
     order=dns_order(st)
     if n not in order:order.append(n)
+    number_exit(st,n,row)
     st['nodes'][str(n)]=row
     st['dnsOrder']=order
 

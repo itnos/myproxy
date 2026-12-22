@@ -60,8 +60,8 @@ def boot(q):
         E.deps()
         used=E.unavailable()
         n=next(i for i in q['slots'] if i not in used)
-        c=E.config(n,'ssh6',q['peer6'])
-        E.require(q['host'] in (c['v4'],c['v6']),'SSH address mismatch')
+        c=E.config(n,'reverse4',q['peer4']) if 'peer4' in q else E.config(n,'ssh6',q['peer6'])
+        E.require(q['host'] and q['host'] in (c['v4'],c.get('v6')),'SSH address mismatch')
         files={'relay.py':q['relay'].encode(),'exit_profile.py':q['profile'].encode()}
         for name,h in R.HASH.items():
             binary=base64.b64decode(q['bin'][name])
@@ -70,7 +70,7 @@ def boot(q):
             files[name]=binary
         sk,pk=E.keypair(Path(tmp))
         E.install(n,c,sk,q['peerkey'],q['shared'],files)
-        return dict(n=n,v4=c['v4'],v6=c['v6'],pub=pk)
+        return dict(n=n,v4=c['v4'],v6=c.get('v6'),pub=pk)
 if 'payload' in globals():
     try:print(json.dumps(boot(payload)))
     except Exception:

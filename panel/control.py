@@ -45,18 +45,88 @@ def netparse(value,st):
     main,_=R.route('-6','2606:4700:4700::1111') if addr.version==6 else R.route('-4','1.1.1.1')
     require(dev==main,'Для SSH требуется публичный маршрут.')
     return str(addr)
-def user_ssh(payload):
+# Service requests only ever use their own connected socket. Never edit
+# routes, marks on other traffic or the global resolver to reach a provider.
+def service_servers(st,via,exclude=()):
+    T.validate_path(st,via,exclude)
+    if via=='direct':return [None]
+    return [n for n in (N.dns_order(st) if via=='auto' else via) if n not in exclude and not N.exit_off(st,n)]
+
+def service_socket(st,n,host,port,timeout=5):
+    # Public IPv4 only inside an existing tunnel. No libc DNS in this path.
+    binding=N.xray_binding(n)
+    host=E._host(host)
+    try:addresses=[str(ip.ip_address(host))]
+    except ValueError:addresses=N.probe_dns(host,binding)
+    own=E._local_ips()
+    if not addresses or any(not E._public(ip.IPv4Address(a)) or ip.IPv4Address(a) in own for a in addresses):
+        raise ValueError()
+    if not telegram_current(st,N.settings(),[n]) or T.journal().exists():raise ConnectionError()
+    sock=N.probe_socket(binding,N.public_v4(addresses[0]),port,socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    return sock
+
+# Persist failures, not links, access data, or remote errors. Stale results
+# cannot overwrite a newer request or follow a reused server slot.
+_issue_lock=threading.Lock()
+_issue_latest={}
+def service_stamp(st,key,identity):
+    return hashlib.sha256(json.dumps([key,T.path_for(st,key),identity],sort_keys=True).encode()).hexdigest()
+def service_issues():
+    try:
+        rows=json.loads((N.ROOT/'service-issues.json').read_text())
+        return rows if type(rows) is dict else {}
+    except (ValueError,OSError):return {}
+
+def service_issue(key,stamp,started=None,failed=False):
+    with _issue_lock:
+        rows=service_issues()
+        if started is None:return rows.get(key)==stamp
+        if started<_issue_latest.get(key,0):return
+        _issue_latest[key]=started
+        if len(_issue_latest)>512:_issue_latest.pop(next(iter(_issue_latest)))
+        before=rows.get(key)
+        if failed:rows[key]=stamp
+        else:rows.pop(key,None)
+        if before!=rows.get(key):
+            while len(rows)>256:rows.pop(next(iter(rows)))
+            try:N.put(N.ROOT/'service-issues.json',json.dumps(rows),0o600)
+            except OSError:pass
+
+def ssh_attempt(payload,connected=None):
+    args=['/usr/bin/python3','-B',str(BASE/'sshops.py')]
+    fds=() if connected is None else (connected.fileno(),)
+    if fds:args.append(str(fds[0]))
     uid=pwd.getpwnam('myproxy')
-    p=sp.run(['/usr/bin/python3','-B',str(BASE/'sshops.py')],cwd=str(BASE),user=uid.pw_uid,group=uid.pw_gid,extra_groups=(),
+    p=sp.run(args,pass_fds=fds,cwd=str(BASE),user=uid.pw_uid,group=uid.pw_gid,extra_groups=(),
              input=json.dumps(payload),stdout=sp.PIPE,stderr=sp.DEVNULL,text=True,timeout=410,env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8'})
     require(p.returncode==0 and len(p.stdout)<=4096,'Ошибка запуска SSH.')
     result=json.loads(p.stdout)
     if 'error' in result: raise Reject(result['error'][:180])
     return result
+def user_ssh(payload):
+    via=payload.get('via','direct')
+    if via=='direct':return ssh_attempt(payload)
+    require(ip.ip_address(payload['host']).version==4,'Для SSH через сервер укажите IPv4 нового VPS. Туннель по-прежнему может работать по IPv6.')
+    st=N.settings()
+    deadline=time.monotonic()+35
+    for n in service_servers(st,via,payload.get('exclude',())):
+        if time.monotonic()>=deadline:break
+        try:stream=service_socket(st,n,payload['host'],payload['port'],9)
+        except (ValueError,OSError,RuntimeError,N.DomainError,sp.TimeoutExpired):continue
+        with stream:answer=ssh_attempt(payload,stream)
+        if not answer.get('retry'):
+            return dict(answer,viaName=st['nodes'][str(n)]['name'])
+    raise Reject('Не удалось установить соединение SSH через выбранные серверы. Проверьте адрес, порт и способ подключения.')
+
 def pinned(request,st):
     host=netparse(request.get('host',''),st); port=request.get('port')
     require(type(port)==int and 1<=port<=65535,'Проверьте порт SSH.')
-    return {'host':host,'port':port,'op':request['op']}
+    result={'host':host,'port':port,'op':request['op']}
+    if 'via' in request:
+        require(request.get('rev')==st['rev'],'Настройки изменились. Повторите проверку SSH.')
+        result['via']=T.validate_path(st,request['via'])
+    return result
 def ssh_login(q):
     value=q.pop('credential',q.pop('password',''))
     phrase=q.pop('keyPass','')
@@ -78,9 +148,12 @@ def manage_ssh(q):
         require(type(q.get('id')) is int and q['id']>0 and str(q['id']) in st['nodes'],'Выберите выходной сервер.')
         node=st['nodes'][str(q['id'])]
         require(not node.get('imported'),'SSH недоступен для импортированного профиля.')
+        service='ssh:'+str(q['id'])
+        via=T.validate_path(st,q.get('via',T.path_for(st,service)),[q['id']])
         if op=='ssh_forget':
             require(q.get('confirm')==node['name'],'Подтвердите удаление сохранённого доступа.')
             node.pop('sshAccess',None)
+            T.set_path(st,service,'direct')
             st['rev']+=1;N.save(st)
             return {'ok':True}
         if op in ('ssh_test','ssh_move'):
@@ -94,15 +167,30 @@ def manage_ssh(q):
                           peer=cfg['v6'] if cfg['transport']=='ssh6' else P.gateway(),exit=node['ip'])
             entry=T.open_ssh(node)
             # Never allow a request to redirect the saved credential or override its host pin.
-            q=dict(host=entry['host'],port=entry['port'],user=entry['user'],credential=entry['secret'],
+            q=dict(id=q['id'],host=entry['host'],port=entry['port'],user=entry['user'],credential=entry['secret'],
                    fingerprint=entry['fingerprint'],keyPass=q.get('keyPass','') if entry['locked'] else '')
         require(q.get('host') and q['host'] in (node['ip'],node.get('v6')),'Выберите адрес этого сервера.')
         ssh=pinned(dict(host=q['host'],port=q.get('port'),op='fingerprint' if op=='ssh_pin' else 'check'),{'nodes':{}})
+        if op=='ssh_move':via=T.path_for(st,service)
+        if via!='direct':ssh.update(via=via,exclude=[q['id']])
         if op!='ssh_pin':ssh.update(ssh_login(q))
         if op=='ssh_move':ssh.update(op='move',payload=move)
-    result=user_ssh(ssh)
+    started=time.monotonic_ns()
+    saved=op in ('ssh_test','ssh_move') and via==T.path_for(st,service)
+    try:result=user_ssh(ssh)
+    except Exception:
+        if saved:service_issue(service,service_stamp(st,service,node['sshAccess']),started,True)
+        raise
     if op=='ssh_pin':return result
+    if saved:service_issue(service,service_stamp(st,service,node['sshAccess']),started)
     require(result.get('kind') in ('key','certificate','password'),'Проверка SSH не пройдена.')
+    if op=='ssh_test' and not saved:
+        with lock:
+            require(N.settings()['rev']==st['rev'],'Настройки изменились.')
+            T.set_path(st,service,via)
+            st['rev']+=1
+            N.save(st)
+            service_issue(service,service_stamp(st,service,node['sshAccess']),started)
     if op=='ssh_move':
         require(result.get('moved') is True,'Переезд не подтверждён. Проверьте выход.')
         with lock:
@@ -113,8 +201,9 @@ def manage_ssh(q):
         with lock:
             require(N.settings()['rev']==st['rev'],'Обновите данные и повторите проверку.')
             remember(node,ssh,result['kind'])
+            T.set_path(st,service,via)
             st['rev']+=1;N.save(st)
-    return {'ok':True}
+    return dict(ok=True,viaName=result['viaName']) if 'viaName' in result else {'ok':True}
 
 def probe_keenetic(access):
     # Pinning, TLS and parsing of external input run without root. Pass the
@@ -676,9 +765,18 @@ def ipv6_issue(request,status):
 def add(request):
     with lock:
         st=N.settings()
-        local6=ingress6()
-        if not local6:return ipv6_issue(request,'no_ingress')
+        reverse=request.get('reverse4',False)
+        require(type(reverse) is bool,'Проверьте способ подключения.')
+        mode='reverse4' if reverse else 'ssh6'
+        if not reverse:
+            local6=ingress6()
+            if not local6:return ipv6_issue(request,'no_ingress')
         ssh=pinned(request,st)
+        if reverse:
+            require(ip.ip_address(ssh['host']).version==4 and not request.get('allowUnverified'),
+                    'Для обратного подключения укажите публичный IPv4 выходного VPS.')
+            peer=dict(peer4=P.route4(ssh['host'])[1])
+        else:peer=dict(peer6=local6)
         title=request['name'].strip()
         require(re.fullmatch(r'[A-Za-zА-Яа-яЁё0-9 _.-]{1,32}',title) and all(x['name'].lower()!=title.lower() for x in st['nodes'].values()),'Укажите уникальное имя сервера.')
         target=code(request['code'])
@@ -695,23 +793,30 @@ def add(request):
         slots=P.candidates(st)
         private,pub=P.keypair()
         keys=P.shared()
-        ssh.update(**login,allowUnverified=allow,payload=dict(peer6=local6,slots=slots,peerkey=pub,shared=keys))
+        ssh.update(**login,allowUnverified=allow,payload=dict(**peer,slots=slots,peerkey=pub,shared=keys))
     data=user_ssh(ssh)
     if 'ipv6' in data:return ipv6_issue(request,data['ipv6'])
     with lock:
         st=N.settings()
-        v4=netparse(data['v4'],st);v6=netparse(data['v6'],st)
-        require(ip.ip_address(v4).version==4 and ip.ip_address(v6).version==6 and netparse(request['host'],st) in (v4,v6),'Проверьте адреса сервера.')
+        v4=netparse(data['v4'],st)
+        v6=None if reverse else netparse(data['v6'],st)
+        require(ip.ip_address(v4).version==4 and (reverse or ip.ip_address(v6).version==6)
+                and netparse(request['host'],st) in (v4,v6),'Проверьте адреса сервера.')
         n=data['n']
         require(type(n) is int and n in slots and str(n) not in st['nodes'],'Неверный номер канала.')
-        cfg=P.ingress(n,v4,'ssh6',v6)
-        require(cfg['v6']==local6,'Проверьте исходный IPv6.')
+        cfg=P.ingress(n,v4,mode,v6)
+        if reverse:require(cfg['v4']==peer['peer4'],'Проверьте исходный IPv4.')
+        else:require(cfg['v6']==local6,'Проверьте исходный IPv6.')
         try:
             P.configure(n,cfg,private,R.key(data['pub']),keys)
             P.start(n)
-            N.register_exit(st,n,dict(name=title,code=target,ip=v4,v6=v6,builtIn=False,suggest=p,transport='ssh6',ownerKey=P.fingerprint(pub),externalPort=cfg['peerport']))
-            if request.get('remember'):remember(st['nodes'][str(n)],ssh,data['kind'])
-            st['next']=max(st['next'],n+1); st['rev']+=1
+            node=dict(name=title,code=target,ip=v4,v6=v6,builtIn=False,suggest=p,transport=mode,ownerKey=P.fingerprint(pub),externalPort=cfg['peerport'])
+            if reverse:node['fingerprint']=P.fingerprint(data['pub'])
+            N.register_exit(st,n,node)
+            if request.get('remember'):
+                remember(st['nodes'][str(n)],ssh,data['kind'])
+                T.set_path(st,'ssh:'+str(n),ssh.get('via','direct'))
+            st['rev']+=1
             N.save(st)
         except Exception:
             N.detach(n,None)
@@ -857,17 +962,46 @@ def switch_server(st,n,enabled):
     return result
 
 
+def xray_mark(st,ref,record):
+    return service_stamp(st,'xray:'+ref,record)
+
 def xray_public(st):
     rows=T.open_xray(st)
-    return [dict(ref=k,name=v['name'],client=v.get('client'),paused=v['paused'])
+    issues=service_issues()
+    return [dict(ref=k,name=v['name'],client=v.get('client'),paused=v['paused'],
+                 via=T.path_for(st,'xray:'+k),sourceIssue=issues.get('xray:'+k)==xray_mark(st,k,v))
             for k,v in sorted(rows.items(),key=lambda pair:pair[1]['name'].casefold())]
 
 def xray_host():
     return I.site_name() or P.gateway()
 
-def xray_source(record,name):
+def xray_source(st,ref,record,name):
     return dict(host=xray_host(),address=P.gateway(),uuid=record['uuid'],url=record['url'],
-                name=name+' · '+record['name'])
+                name=name+' · '+record['name'],ref=ref,stamp=xray_mark(st,ref,record),
+                paths=service_servers(st,T.path_for(st,'xray:'+ref)),rev=st['rev'])
+
+def xray_transport(q,channel):
+    # Unix socket only. Web workers keep TLS, cookies and profile parsing
+    # unprivileged. They receive a connected TCP socket, never CAP_NET_RAW.
+    import hmac
+    st=N.settings()
+    ref=q['ref']
+    row=T.open_xray(st).get(ref)
+    require(row and not T.journal().exists() and q['rev']==st['rev'] and
+            hmac.compare_digest(q['stamp'],xray_mark(st,ref,row)),'Источник изменился.')
+    key='xray:'+ref
+    if q['op']=='xray_feedback':
+        require(type(q['failed']) is bool and type(q['started']) is int and
+                0<=time.monotonic_ns()-q['started']<=120_000_000_000,'Проверьте время ответа.')
+        service_issue(key,q['stamp'],q['started'],q['failed'])
+        return dict(ok=True)
+    n=q['server']
+    require(type(n) is int and n in service_servers(st,T.path_for(st,key)) and
+            type(q['hop']) is int and 0<=q['hop']<=3 and
+            (q['hop'] or I.xray_url(row['url']).hostname==q['host']),'Проверьте путь загрузки.')
+    with service_socket(st,n,q['host'],443) as stream:
+        socket.send_fds(channel,[b'1'],[stream.fileno()])
+    return None
 
 def xray_sub(token):
     import hmac
@@ -877,7 +1011,7 @@ def xray_sub(token):
         for ref,row in T.open_xray(st).items():
             if hmac.compare_digest(row['token'],token):
                 active=N.xray_access(st,{ref:row},N.read_peers())
-                if ref in active:return xray_source(row,active[ref][0])
+                if ref in active:return xray_source(st,ref,row,active[ref][0])
                 break
     raise Reject('Нет доступа.')
 
@@ -905,7 +1039,7 @@ def xray_manage(q):
             clients={key:name for name,key in N.read_peers().values()}
             if op=='xray_test':
                 require(owner in clients,'Сначала привяжите подписку к клиенту.')
-                return xray_source(record,clients[owner])
+                return xray_source(st,ref,record,clients[owner])
             if op=='xray_link':
                 require(owner in clients,'Сначала привяжите подписку к клиенту.')
                 return dict(link='https://'+xray_host()+'/xray/'+record['token']+'/sub')
@@ -929,8 +1063,10 @@ def xray_manage(q):
             require(isinstance(url,str),'Проверьте ссылку.')
             record['url']=url.strip() or record.get('url','')
             I.xray_url(record['url'])
+            if 'via' in q:T.set_path(st,'xray:'+ref,T.validate_path(st,q['via']))
         elif op=='xray_remove':
             del rows[ref]
+            T.set_path(st,'xray:'+ref,'direct')
         elif op in ('xray_pause','xray_resume'):
             record['paused']=op=='xray_pause'
         else:require(rotate,'Неизвестная операция.')
@@ -941,6 +1077,11 @@ def xray_manage(q):
             d['rules']=[r for r in d['rules'] if r['client']!=ref]
         if create or rotate:
             record.update(token=secrets.token_hex(32),uuid=str(uuid.uuid4()))
+        if not create and op=='xray_save' and T.open_xray(st)==rows:
+            # A download-only edit must not re-key the client or restart Xray.
+            st['rev']+=1
+            N.save(st)
+            return dict(ref=ref,rotated=False)
         T.save_xray(st,rows)
     if rows and op not in ('xray_pause','xray_remove'):
         N.domain_binary(download=True)
@@ -998,6 +1139,13 @@ def server_status(st,only=None,*,routes=None):
     watching=N.checked_exits(st)
     dns_watching=N.dns_nodes(st)
     nodes={}
+    issues=service_issues()
+    # Keep the recovery screen reachable on a panel rolled back to an older
+    # release. The real transport functions still reject ambiguous bindings.
+    try:N.server_numbers(st);ambiguous=False
+    except N.DomainError:ambiguous=True
+    imports=T.import_members(st)
+    by_node={k:key for key,group in imports.items() for k in group}
     for k,row in st['nodes'].items():
         n=int(k)
         if only is not None and only!=n:continue
@@ -1007,8 +1155,16 @@ def server_status(st,only=None,*,routes=None):
             except (OSError,ValueError,IndexError,sp.TimeoutExpired):pass
             if age is not None:handshake=int(time.time())-max(0,age)
         item=dict(age=age,usage=N.exit_usage.describe(n,row))
+        if 'sshAccess' in row:
+            key='ssh:'+k
+            item['sshIssue']=ambiguous or issues.get(key)==service_stamp(st,key,row['sshAccess'])
         if row.get('subscription'):
-            item['subscriptionIssue']=_subscription_errors.get(n)==N._identity(n,row)
+            key=by_node.get(k)
+            item['subscriptionIssue']=ambiguous or not key or issues.get(key)==service_stamp(st,key,key)
+            if key:
+                item['subscriptionVia']=[] if ambiguous else T.path_for(st,key)
+                item['subscriptionMembers']=sorted(map(int,imports[key]))
+            else:item['subscriptionVia']=[]
         with N.health.lock:
             item['health'],item['exitIp']=N.health.read(n,row) if n in watching else (None,None)
             item['downSeconds']=N.health.downtime(n,row) if n in watching else None
@@ -1018,12 +1174,20 @@ def server_status(st,only=None,*,routes=None):
             item['dnsHealth']=N.dns_health.read(n,row,N.dns_policy(st)['delay'])[0]
         nodes[k]=item
     result=dict(rev=st['rev'],observedAt=int(time.time()),nodes=nodes)
+    if ambiguous:result['numberConflict']=True
+    if not ambiguous and only is None and st.get('xray'):
+        result['xrayIssues']=[]
+        if any(k.startswith('xray:') for k in issues):
+            try:
+                result['xrayIssues']=[k for k,v in T.open_xray(st).items() if issues.get('xray:'+k)==xray_mark(st,k,v)]
+            except P.PairError:result.pop('xrayIssues')
     if routes is None:gateway_status(result,st)
     else:result.update(routes)
     return result
 
 def public(st):
     out=json.loads(json.dumps(st))
+    out.pop('servicePaths',None)
     if 'telegram' in out:out['telegram']=telegram.public(st)
     routers=out.pop('keenetic',{})
     out.pop('xray',None)
@@ -1065,12 +1229,16 @@ def public(st):
             issues.append('Проверьте серверы. Заблокированные выходы — '+', '.join(names)+'.')
         if '_suspended' in runtime and not affected:issues.append('Проверьте серверы в правилах сайтов и DNS.')
         out['routeIssue']=' '.join(issues)
+    if status.get('numberConflict'):
+        out['routeIssue']=(out.get('routeIssue','')+' Совпадают номера серверов. Откройте «Восстановить настройки» с копией этого входа и уточните номера.').strip()
     dns_watching=N.dns_nodes(st)
     for k,v in out['nodes'].items():
         v.pop('outboundBox',None)
         v.update(status['nodes'][k])
         entry=v.pop('sshAccess',None)
-        if entry:v['ssh']={f:entry[f] for f in ('host','port','user','fingerprint','kind','locked')}
+        if entry:
+            v['ssh']={f:entry[f] for f in ('host','port','user','fingerprint','kind','locked')}
+            v['ssh']['via']=[] if status.get('numberConflict') else T.path_for(st,'ssh:'+k)
         v['sshHosts']=[x for x in (v['ip'],v.pop('v6',None)) if x]
         if v.get('imported'):v['sshHosts']=[]
         if v.get('ownerKey') and v.get('externalPort',0)==54000+int(k):
@@ -1273,6 +1441,8 @@ def remove_node(q,st,n):
         require(not other.get('fingerprint') or q.get('confirmKey')==other['fingerprint'],'Сверьте отпечаток резервного сервера.')
     if not n:
         require(row.get('builtIn') and LEG.is_file() and (LEG.parent/'.owner').read_text()==R.OWNER,'Не удалось проверить исходный туннель.')
+    after=dict(st,servicePaths=dict(st.get('servicePaths',{})))
+    T.unneeded_paths(after,{str(n)})
     old=n in N.gateways(st) or n in N.dns_nodes(st)
     retire(st,n,q.get('replacement'))
     if old:
@@ -1296,17 +1466,32 @@ def remove_node(q,st,n):
         for file in ('private','link.conf','shared'):(LEG.parent/file).unlink(missing_ok=True)
     del st['nodes'][str(n)]
     T.telegram_removed(st,{str(n)})
+    if after.get('servicePaths'):st['servicePaths']=after['servicePaths']
+    else:st.pop('servicePaths',None)
     if 'dnsOrder' in st:st['dnsOrder']=N.dns_order(st)
     st['rev']+=1
     N.save(st)
     return {'ok':True}
 _previews={}
-_subscription_errors={}
-def import_list(source):
+def import_list(source,st=None,via='direct',exclude=(),expected=()):
     require(isinstance(source,str) and 0<len(source.encode())<=4_000_000,'Выберите конфигурацию до 4 МБ.')
     source=source.strip()
     try:
         url=E.subscription_url(source) if source.lower().startswith('https://') else ''
+        if via!='direct':
+            require(url and st,'Выберите HTTPS-подписку.')
+            deadline=time.monotonic()+35
+            for n in service_servers(st,via,exclude):
+                if time.monotonic()>=deadline:break
+                try:
+                    def dial(host,timeout):
+                        return service_socket(st,n,host,443,min(5,timeout))
+                    records=E.parse_outbounds(E.subscription_text(url,dial,deadline))
+                    if not records:continue
+                    if expected:refreshed_profiles(st,expected,{r['uid']:r for r in records})
+                    return url,{r['uid']:r for r in records}
+                except Exception:continue
+            raise Reject('Не удалось получить совместимую подписку через выбранные серверы. Проверьте ссылку и способ загрузки.')
         records=E.parse_outbounds(E.subscription_text(url) if url else source)
     except ValueError as e:raise Reject(str(e)) from None
     return url,{r['uid']:r for r in records}
@@ -1347,7 +1532,6 @@ def put_imports(st,prepared,*,tested=None):
             changed.append(n)
             N.start_import(n,node)
             N.register_exit(st,n,node)
-            st['next']=max(st['next'],n+1)
         if changed:
             if tested is None:
                 pid,ns,_,_=N.namespace()
@@ -1375,7 +1559,8 @@ def subscriptions(st):
     grouped={}
     for k,row in st['nodes'].items():
         if row.get('imported') and row.get('subscription') and not N.exit_off(st,k):
-            profile,url=T.open_outbound(row)
+            try:profile,url=T.open_outbound(row)
+            except P.PairError:continue
             grouped.setdefault(url,[]).append((int(k),row,profile))
     return grouped
 
@@ -1396,6 +1581,22 @@ def refreshed_profiles(st,rows,records):
     return matched.values()
 
 def outbound(q):
+    if q['op']!='outbound_refresh':return outbound_action(q)
+    st=N.settings()
+    n=q.get('id')
+    require(type(n) is int and q.get('rev')==st['rev'],'Выберите сервер и обновите данные.')
+    key=next((k for k,ids in T.import_members(st).items() if str(n) in ids),None)
+    require(key,'Выберите сервер из подписки.')
+    started=time.monotonic_ns()
+    stamp=service_stamp(st,key,key)
+    try:result=outbound_action(q)
+    except Exception:
+        service_issue(key,stamp,started,True)
+        raise
+    service_issue(key,stamp,started)
+    return result
+
+def outbound_action(q):
     with lock:
         st=N.settings()
         require(q.get('rev')==st['rev'] and not T.journal().exists(),'Обновите список серверов.')
@@ -1403,11 +1604,35 @@ def outbound(q):
     now=time.monotonic()
     for key in list(_previews):
         if _previews[key][0]<=now:_previews.pop(key)
-    if op=='outbound_preview':
-        url,records=import_list(q.get('source'))
+    if op=='outbound_path':
+        require(type(q.get('id')) is int,'Выберите сервер.')
+        key,group=next(((k,ids) for k,ids in T.import_members(st).items() if str(q['id']) in ids),(None,set()))
+        require(key,'Выберите сервер из подписки.')
+        via=T.validate_path(st,q.get('via'),{int(k) for k in group})
+        T.set_path(st,key,via)
+        st['rev']+=1
+        with lock:
+            require(N.settings()['rev']==q['rev'] and not T.journal().exists(),'Обновите список серверов.')
+            N.save(st)
+        return dict(ok=True,rev=st['rev'],count=len(group))
+    if op in ('outbound_preview','outbound_lookup'):
+        source=q.get('source')
+        require(isinstance(source,str),'Проверьте источник.')
+        url=E.subscription_url(source.strip()) if source.strip().lower().startswith('https://') else ''
+        key=T.subscription_key(url) if url else None
+        group=T.import_members(st).get(key,set()) if key else set()
+        require(not key or group or key not in st.get('servicePaths',{}),
+                'Не удалось прочитать профиль этой подписки. Восстановите его из копии перед импортом.')
+        if op=='outbound_lookup':
+            require(url,'Укажите ссылку подписки.')
+            return dict(via=T.path_for(st,key),members=sorted(map(int,group)))
+        via=T.path_for(st,key) if group else q.get('via','direct')
+        require(not group or q.get('via',via)==via,'Способ загрузки уже сохранён. Измените его в карточке сервера этой подписки.')
+        T.validate_path(st,via,{int(k) for k in group})
+        url,records=import_list(source,st,via,{int(k) for k in group})
         token=secrets.token_urlsafe(32)
         while len(_previews)>=3:_previews.pop(next(iter(_previews)))
-        _previews[token]=(time.monotonic()+600,st['rev'],url,records)
+        _previews[token]=(time.monotonic()+600,st['rev'],url,records,via)
         return dict(token=token,subscription=bool(url),
                     items=[dict({k:r[k] for k in ('uid','label','kind','host','port')},
                                 already=any(v.get('uid')==r['uid'] for v in st['nodes'].values())) for r in records.values()])
@@ -1418,7 +1643,8 @@ def outbound(q):
                     if any(n==q['id'] for n,_,_ in rows)),None)
         require(group,'Выберите сервер из подписки.')
         url,rows=group
-        _,records=import_list(url)
+        key=T.subscription_key(url)
+        _,records=import_list(url,st,T.path_for(st,key),{int(k) for k in T.import_members(st)[key]},rows)
         for n,row,original,rec in refreshed_profiles(st,rows,records):
             addr=E.resolve_outbound(rec['host'])
             if rec==original and row['ip']==addr:continue
@@ -1429,7 +1655,8 @@ def outbound(q):
         token=q.get('token')
         preview=_previews.get(token) if isinstance(token,str) else None
         require(preview and preview[1]==st['rev'],'Предпросмотр устарел. Откройте конфигурацию заново.')
-        _,_,url,records=preview
+        _,_,url,records,via=preview
+        if url:T.set_path(st,T.subscription_key(url),via)
         items=q.get('items')
         require(isinstance(items,list) and 1<=len(items)<=32-len(st['nodes']),'Можно подключить до 32 серверов.')
         slots=P.candidates(st)
@@ -1454,8 +1681,6 @@ def outbound(q):
     with lock:
         result=put_imports(st,prepared,tested=tested)
         if op=='outbound_add':_previews.pop(token,None)
-        else:
-            for n,_,_ in rows:_subscription_errors.pop(n,None)
         return result
 
 def refresh_subscriptions():
@@ -1481,7 +1706,6 @@ def refresh_subscriptions():
                 except Exception:
                     # В панели показываем только факт ошибки, без адреса
                     # подписки, реквизитов или текста ответа провайдера.
-                    for n,row,_ in group:_subscription_errors[n]=N._identity(n,row)
                     due[key]=tick+3600
                     print('MyProxy: subscription update postponed',flush=True)
                 break
@@ -2273,7 +2497,7 @@ def run(q):
             if roster and roster[0]==st['rev'] and time.monotonic()-roster[1]<35:
                 result['clientsAt'],result['clientStats']=N.client_stats(roster[2],result['observedAt'])
         return result
-    if op in I.KEENETIC_OPS or op in ('outbound_preview','outbound_add','outbound_refresh','xray_save','xray_remove','xray_link','xray_original','xray_pause','xray_resume','xray_test','xray_rotate','add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','update_check','update_install','addresses','domains','domain_preview','route_probe','settings_restore','restore'):
+    if op in I.KEENETIC_OPS or op in ('outbound_preview','outbound_lookup','outbound_path','outbound_add','outbound_refresh','xray_save','xray_remove','xray_link','xray_original','xray_pause','xray_resume','xray_test','xray_rotate','add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','update_check','update_install','addresses','domains','domain_preview','route_probe','settings_restore','restore'):
         reserve_operation(op)
         notify_routers=False
         try:
@@ -2461,10 +2685,10 @@ class WebWatchdog:
 def routing_stamp(st):
     # Ревизия защищает форму от устаревших изменений. Для сети важны
     # только параметры подключения, назначения, правила и состояние выходов.
-    config={k:v for k,v in st.items() if k not in ('rev','nodes','_healthy','clientEntries','exitProfiles','clientExits','keenetic','telegram')}
+    config={k:v for k,v in st.items() if k not in ('rev','next','nodes','_healthy','clientEntries','exitProfiles','clientExits','keenetic','telegram','servicePaths')}
     config['prefixes']=N.prefix_index(st)
     config['clientExits']=st.get('clientExits',{})
-    config['nodes']={k:{f:v for f,v in row.items() if f not in ('name','code')}
+    config['nodes']={k:{f:v for f,v in row.items() if f not in ('name','code','sshAccess','serverNumber')}
                      for k,row in st['nodes'].items()}
     return R.hashof(json.dumps(config,sort_keys=True).encode())
 
@@ -2545,7 +2769,7 @@ def read_request(stream):
     require(type(q) is dict and isinstance(q.get('op'),str) and
             re.fullmatch('[a-z][a-z_]{0,39}',q['op']),message)
     if 'rev' in q:require(type(q['rev']) is int and q['rev']>=0,message)
-    if q['op'] in ('enroll','xray_sub'):require(len(line)<=4096,message)
+    if q['op'] in ('enroll','xray_sub','xray_dial','xray_feedback'):require(len(line)<=4096,message)
     return q
 
 class Handler(socketserver.StreamRequestHandler):
@@ -2555,7 +2779,11 @@ class Handler(socketserver.StreamRequestHandler):
             try:request=read_request(self.rfile)
             except (ConnectionError,socket.timeout):return
             self.connection.settimeout(450)
-            res=run(request)
+            if request['op'] in ('xray_dial','xray_feedback'):
+                try:res=xray_transport(request,self.connection)
+                except Exception:res=dict(error='Ошибка загрузки.')
+                if res is None:return
+            else:res=run(request)
         except RouteConflict as e:res={'error':str(e),'conflict':'routing'}
         except (Reject,P.PairError,U.UpdateError,I.Stop,N.DomainError) as e:res={'error':str(e)}
         except Exception as e:
