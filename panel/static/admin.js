@@ -1213,7 +1213,7 @@
 			info.append(badge,addr)
 			function drawStatus(){
 				subscriptionWarning.hidden=!s.sshIssue&&!s.subscriptionIssue
-				subscriptionWarning.textContent=s.sshIssue?'Ошибка подключения по SSH':s.subscriptionIssue?'Ошибка обновления подписки. Прежние настройки сохранены.':''
+				subscriptionWarning.textContent=s.sshIssue?'Ошибка подключения по SSH':s.subscriptionIssue?'Последнее обновление подписки не удалось. Нажмите на имя сервера → «Восстановить подключение».':''
 				const ready=s.health==='up'
 				const status=off?'Выключен':!s.health||s.health==='pending'?'Проверяем выход':healthLabel[s.health]
 				const tone=off?'':ready?'mp-ready':healthHelp[s.health]?'mp-waiting':s.health==='down'?'mp-block':''
@@ -1345,7 +1345,8 @@
 				if(s.fingerprint)acts.append(bt('Отпечаток',()=>{feedback.classList.remove('mp-block');feedback.textContent=s.fingerprint;feedback.hidden=false},'mp-switch'))
 				if(s.subscription)acts.append(bt('Обновить из подписки',()=>refreshSubscription(n),'mp-switch'))
 			}
-			if(s.subscription)acts.append(bt('Способ загрузки подписки',()=>subscriptionPath(n),'mp-switch'))
+			if(s.subscription)acts.append(bt('Восстановить подключение',()=>repairSubscription(n),'mp-switch'),
+				bt('Способ загрузки подписки',()=>subscriptionPath(n),'mp-switch'))
 			acts.append(bt('Изменить имя и страну',()=>editServer(n),'mp-switch'))
 			if(n&&!s.imported&&s.sshHosts?.length)acts.append(bt(s.ssh?'SSH · '+sshKind(s.ssh.kind):'SSH',()=>sshSettings(n),'mp-switch'))
 			if(s.move)acts.append(bt('Переезд',()=>moveExit(n)))
@@ -2073,9 +2074,100 @@
 			await load('Способ загрузки сохранён. Серверов в подписке · '+answer.count,true)
 		}))
 	}
+	function repairSubscription(id){
+		const server=db.nodes[id]
+		const endpoint=r=>(r.host.includes(':')?'['+r.host+']':r.host)+':'+r.port
+		function menu(){
+			const body=openEditor('Восстановить подключение',server.name+' · '+server.ip)
+			const actions=make('div','mp-router-menu')
+			function action(title,glyph,fn,...help){
+				const line=make('div','mp-router-row')
+				const button=bt('',fn,'mp-router-action')
+				button.append(icon(glyph),make('span','',title))
+				line.append(button,optionHelp(title,...help))
+				actions.append(line)
+			}
+			action('Проверить текущий профиль','refresh-icon',()=>verify(null,menu),
+				'MyProxy заново узнает IP сервера по его домену и проверит подключение с сохранёнными ключами. Это работает и без доступа к подписке.',
+				'Если адрес прежний, после проверки можно перезапустить этот сервер. Если он изменился, вы увидите оба адреса до сохранения.')
+			action('Выбрать локацию из подписки','globe',()=>task(async()=>{
+				locations(await outboundApi('locations',{id}))
+			},'Загружаю локации…'),
+				'Загрузка · '+pathLabel(server.subscriptionVia)+'. Будут показаны совместимые профили из сохранённой подписки.',
+				'После проверки вы сможете заменить профиль только этого сервера. Номер, название, флаг и правила сохранятся. Название и страну можно изменить в меню сервера.')
+			body.append(actions)
+			editorActions.append(bt('Отмена',closeEditor,'mp-editor-cancel'))
+		}
+		function locations(data,query='',selected='',scroll=0){
+			const body=openEditor('Выбор локации',server.name+' · '+importKind(server.imported))
+			const search=input('Поиск по названию или адресу',query,'text',256,body)
+			const list=make('div','mp-exit-options mp-location-list')
+			list.setAttribute('role','radiogroup')
+			list.setAttribute('aria-label','Локации из подписки')
+			const empty=txt('Ничего не найдено')
+			const next=bt('Проверить подключение',()=>{
+				const pos=list.scrollTop
+				verify({token:data.token,uid:selected},()=>locations(data,search.value,selected,pos))
+			},'mp-mainbtn')
+			function filter(){
+				list.replaceChildren()
+				next.disabled=true
+				const pattern=search.value.trim().toLowerCase()
+				for(const item of data.items){
+					if(!(item.label+' '+endpoint(item)).toLowerCase().includes(pattern))continue
+					const line=make('label','mp-exit-radio')
+					const box=make('input'),text=make('span')
+					box.type='radio';box.name='location';box.value=item.uid
+					box.disabled=item.already
+					box.checked=!item.already&&item.uid===selected
+					if(box.checked)next.disabled=false
+					box.onchange=()=>{selected=item.uid;next.disabled=false;notice('editor-error','')}
+					const info=[endpoint(item)]
+					if(item.already)info.push('Уже добавлен')
+					else if(item.current)info.push('Текущая локация')
+					if(item.copies>1)info.push('Одинаковых записей · '+item.copies)
+					text.append(make('strong','',item.label),make('small','',info.join(' · ')))
+					line.append(box,text);list.append(line)
+				}
+				empty.hidden=!!list.childElementCount
+				list.scrollTop=0
+			}
+			body.append(list,empty)
+			search.oninput=filter
+			editorButtons(next,menu)
+			filter()
+			list.scrollTop=scroll
+		}
+		function verify(selection,back){
+			return task(async()=>{
+				const r=await outboundApi(selection?'verify_profile':'verify_ip',{id,...selection})
+				const body=openEditor('Проверка подключения',server.name)
+				const profile=make('div','mp-keenetic-info')
+				profile.append(make('strong','',r.label),make('small','',endpoint(r)))
+				body.append(profile,txt('IP подключения · '+r.oldIp+(r.ip===r.oldIp?' (без изменений)':' → '+r.ip),'mp-readout'),
+					txt('IP выхода в интернет · '+r.external,'mp-ready'),
+					txt(r.dns?'DNS отвечает':'DNS не ответил. Сайты могут не открываться.',r.dns?'mp-ready':'mp-block'))
+				if(r.disabled&&r.same){
+					body.append(txt('Профиль работает. Чтобы подключиться, включите сервер в списке.','mp-editor-note'))
+					editorButtons(bt('Готово',closeEditor,'mp-mainbtn'),back)
+					return
+				}
+				body.append(txt(r.disabled?'Сервер останется выключенным.':r.same?'Перезапустится только этот сервер.':'Изменится только этот сервер. Его номер, имя и правила сохранятся.','mp-editor-note'))
+				const button=bt(r.disabled?'Сохранить':r.same?'Перезапустить':'Применить',()=>task(async()=>{
+					const result=await outboundApi('replace',{id,token:r.token,confirm:true})
+					closeEditor()
+					const msg=r.disabled?'Профиль сохранён. Сервер выключен.':r.same?'Сервер перезапущен.':'Подключение обновлено.'
+					await load(msg+(result.subscriptionIssue&&!r.disabled?' Чтобы проверить всю подписку, нажмите «Обновить из подписки».':''),true)
+				},'Применяю проверенные настройки…'),'mp-mainbtn')
+				editorButtons(button,back)
+			},'Проверяю интернет и DNS…')
+		}
+		menu()
+	}
 	function refreshSubscription(id){
 		screen('Обновить из подписки?',db.nodes[id].name)
 		summary('Загрузка · '+pathLabel(db.nodes[id].subscriptionVia))
+		option('Восстановить подключение','Проверить IP или выбрать другую локацию',()=>repairSubscription(id))
 		option('Способ загрузки подписки','Для всех серверов этой подписки',()=>subscriptionPath(id))
 		detail('Проверка запускается автоматически раз в сутки. При ошибке MyProxy повторит её через час. Срок оплаты не меняется.')
 		detail('Если настройки изменились, MyProxy проверит новые подключения перед заменой. Связь может ненадолго прерваться. При ошибке останутся прежние настройки.')

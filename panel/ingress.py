@@ -481,6 +481,9 @@ def renew_site(c):
     finally:c.busy.release()
 
 
+OUTBOUND_REPAIR={'outbound_locations':{'id'},'outbound_verify_ip':{'id'},
+                 'outbound_verify_profile':{'id','token','uid'},'outbound_replace':{'id','token','confirm'}}
+
 KEENETIC_OPS={'keenetic_store':{'url','credential'},'keenetic_test':set(),'keenetic_forget':{'confirm'},
               'keenetic_preview':{'clear'},'keenetic_apply':{'clear','ticket','auto','exclusive'},
               'keenetic_start':{'ticket','auto','exclusive'},'keenetic_progress':set(),'keenetic_dns':set(),

@@ -21,6 +21,7 @@ class ServicePaths(unittest.TestCase):
         C.ROOT=self.root
         C._issue_latest.clear()
         C._previews.clear()
+        C._repairs.clear()
         N.BASE=Path(__file__).resolve().parents[1]
         self.il=N.read_peers()['10.8.1.1'][1]
         self.cz=N.read_peers()['10.8.1.2'][1]
@@ -282,6 +283,235 @@ class ServicePaths(unittest.TestCase):
         self.assertNotIn(SOURCE,json.dumps(preview))
         self.assertNotIn(SOURCE,N.CONF.read_text())
         return T.subscription_key(SOURCE)
+    def trial_lab(self):
+        self.replace(P,'check_slot')
+        self.replace(N,'namespace',return_value=(1,['ns'],None,0))
+        self.replace(N,'attach')
+        self.replace(N,'detach')
+        self.replace(N,'external_ip',return_value='8.8.8.8')
+        self.replace(N,'dns_probe',return_value=True)
+        N.start_import.reset_mock()
+        N.stop_import.reset_mock()
+
+    def test_duplicate_location_dns_refresh(self):
+        k=self.add_imports()
+        self.trial_lab()
+        st=N.settings()
+        del st['nodes']['6']
+        old=self.profiles.splitlines()[0].replace('tls#','tls&fp=chrome#')
+        original=E.parse_outbounds(old)[0]
+        T.store_outbound(st['nodes']['5'],original,SOURCE)
+        T.set_path(st,k,'auto')
+        N.save(st)
+        host=old.split('#')[0]
+        self.fetch.return_value=host+'#NL-A\n'+host+'#NL-B'
+        self.assertEqual(run('outbound_refresh',id=5)['added'],[])
+        self.assertEqual(N.settings(),st)
+        self.fetch.return_value=self.fetch.return_value.replace('chrome','firefox')
+        E.resolve_outbound.return_value='9.9.9.9'
+        self.assertEqual(run('outbound_refresh',id=5)['added'],[5])
+        updated=N.settings()
+        row=updated['nodes']['5']
+        self.assertEqual(row['ip'],'9.9.9.9')
+        self.assertEqual(T.open_outbound(row),(original,SOURCE))
+        self.assertEqual(T.path_for(updated,k),'auto')
+        self.assertEqual([c.args[0] for c in N.start_import.call_args_list],[6,5])
+        for changed in [host.replace(original['config']['uuid'],str(uuid.uuid4())),
+                        host.replace('example.org','other.example.org'),host.replace(':443',':8443'),
+                        host+'&sni=other.example.org',host.replace('&fp=chrome','')]:
+            self.fetch.return_value=changed+'#Other A\n'+changed+'#Other B'
+            self.assertIn('Восстановить подключение',refused(run,'outbound_refresh',id=5))
+            self.assertEqual(N.settings(),updated)
+        self.assertTrue(C.server_status(updated)['nodes']['5']['subscriptionIssue'])
+        self.assertFalse(self.apply.called)
+
+    def test_repair_ip_without_subscription(self):
+        k=self.add_imports()
+        self.trial_lab()
+        saved=N.settings()
+        self.fetch.side_effect=TimeoutError
+        refused(run,'outbound_refresh',id=5)
+        self.fetch.reset_mock()
+        E.resolve_outbound.return_value='9.9.9.9'
+        N.external_ip.side_effect=TimeoutError
+        refused(run,'outbound_verify_ip',id=5)
+        self.assertEqual(N.settings(),saved)
+        self.assertFalse(N._trials)
+        N.detach.assert_called_once_with(7,['ns'])
+        N.external_ip.side_effect=None
+        info=run('outbound_verify_ip',id=5)
+        self.assertEqual((info['ip'],info['external'],info['dns']),('9.9.9.9','8.8.8.8',True))
+        self.assertEqual(info['oldIp'],saved['nodes']['5']['ip'])
+        self.assertEqual(N.settings(),saved)
+        self.assertNotIn(SOURCE,json.dumps(info))
+        N.dns_probe.assert_called_once_with(7)
+        args=dict(id=5,confirm=True,token=info['token'])
+        for bad in [dict(id=6),dict(confirm=1),dict(ip='8.8.8.8'),dict(id=True),dict(token=[])]:
+            refused(run,'outbound_replace',**dict(args,**bad))
+        self.assertEqual(N.settings(),saved)
+        E.resolve_outbound.side_effect=AssertionError('must use the tested address')
+        self.assertTrue(run('outbound_replace',**args)['subscriptionIssue'])
+        self.assertFalse(self.fetch.called)
+        refused(run,'outbound_replace',**args)
+        saved['rev']+=1
+        saved['nodes']['5']['ip']='9.9.9.9'
+        self.assertEqual(N.settings(),saved)
+        self.assertEqual(T.path_for(saved,k),[4,1])
+        self.assertEqual([c.args[0] for c in N.start_import.call_args_list],[7,7,5])
+        self.assertFalse(self.apply.called)
+
+    def test_repair_profile_and_restore(self):
+        st=N.settings()
+        st['next']=221
+        N.save(st)
+        k=self.add_imports()
+        self.trial_lab()
+        link=run('xray_save',client=self.il,url=SOURCE,via=[6,5])['ref']
+        saved=N.settings()
+        new='vless://'+str(uuid.uuid4())+'@new.example.org:443?security=tls'
+        self.fetch.return_value=self.profiles+'\n'+new+'#New\n'+new+'#Alias'
+        data=run('outbound_locations',id=5)
+        self.assertEqual(len(data['items']),3)
+        first,used,item=data['items']
+        self.assertTrue(first['current'] and used['already'])
+        self.assertEqual(item['copies'],2)
+        args=dict(id=5,token=data['token'],uid=item['uid'])
+        refused(run,'outbound_replace',id=5,token=args['token'],confirm=True)
+        refused(run,'outbound_add',token=args['token'],items=[])
+        for bad in [dict(uid=used['uid']),dict(uid='bad'),dict(id=6),dict(source=SOURCE),dict(uid={})]:
+            refused(run,'outbound_verify_profile',**dict(args,**bad))
+        self.assertFalse(N.start_import.called)
+        E.resolve_outbound.return_value='9.9.9.9'
+        info=run('outbound_verify_profile',**args)
+        self.assertNotEqual(info['token'],data['token'])
+        self.assertEqual(N.settings(),saved)
+        for secret in (SOURCE,'vless://',new[8:].split('@')[0],'outboundBox','config'):
+            self.assertNotIn(secret,json.dumps([data,info]))
+        refused(run,'outbound_verify_profile',**dict(args,token=info['token']))
+        self.fetch.side_effect=AssertionError('unexpected subscription fetch')
+        run('outbound_replace',id=5,token=info['token'],confirm=True)
+        fresh=N.settings()
+        self.assertEqual(N.server_numbers(fresh)[5],221)
+        self.assertEqual(T.path_for(fresh,'xray:'+link),[6,5])
+        self.assertEqual(T.path_for(fresh,k),[4,1])
+        expected=E.parse_outbounds(new+'#New')[0]
+        self.assertEqual(T.open_outbound(fresh['nodes']['5']),(expected,SOURCE))
+        saved['rev']+=1
+        saved['nodes']['5'].update(uid=expected['uid'],ip='9.9.9.9',outboundBox=fresh['nodes']['5']['outboundBox'])
+        self.assertEqual(fresh,saved)
+        self.assertFalse(self.apply.called)
+        P.candidates.return_value=list(range(1,221))
+        for opts in [dict(format='json'),dict(format='encrypted',phrase=secrets.token_urlsafe(24))]:
+            opts['archive']=run('export',**opts)['archive']
+            archive=T.read_archive(opts)
+            self.assertEqual(archive['outbounds']['5'],dict(profile=expected,url=SOURCE))
+            restored,_=T.route_plan(archive,dict(nodes={},rev=1),C,local=False)
+            self.assertEqual(N.server_numbers(restored),N.server_numbers(fresh))
+            self.assertEqual(restored['nodes']['5']['ip'],'9.9.9.9')
+            self.assertEqual(T.path_for(restored,k),[4,1])
+            self.assertEqual(T.path_for(restored,'xray:'+link),[6,5])
+
+    def test_repair_stale_disabled_and_rollback(self):
+        self.add_imports()
+        self.trial_lab()
+        saved=N.settings()
+        info=run('outbound_verify_ip',id=5)
+        self.assertTrue(info['same'])
+        with patch.object(time,'monotonic',return_value=time.monotonic()+121):
+            refused(run,'outbound_replace',id=5,token=info['token'],confirm=True)
+        info=run('outbound_verify_ip',id=5)
+        N.start_import.side_effect=[RuntimeError('failed'),None]
+        refused(run,'outbound_replace',id=5,token=info['token'],confirm=True)
+        N.stop_import.assert_called_once_with(5)
+        self.assertEqual(N.start_import.call_args.args,(5,saved['nodes']['5']))
+        self.assertEqual(N.settings(),saved)
+        N.start_import.side_effect=None
+        E.resolve_outbound.return_value='9.9.9.9'
+        info=run('outbound_verify_ip',id=5)
+        run('outbound_path',id=6,via='auto')
+        refused(run,'outbound_replace',id=5,token=info['token'],confirm=True)
+        saved=N.settings()
+        saved['nodes']['5']['disabled']=True
+        N.save(saved)
+        N.start_import.reset_mock()
+        N.dns_probe.return_value=False
+        info=run('outbound_verify_ip',id=5)
+        self.assertTrue(info['disabled'])
+        self.assertFalse(info['dns'])
+        run('outbound_replace',id=5,token=info['token'],confirm=True)
+        self.assertEqual([c.args[0] for c in N.start_import.call_args_list],[7])
+        saved['nodes']['5']['ip']='9.9.9.9'
+        saved['rev']+=1
+        self.assertEqual(N.settings(),saved)
+        self.assertFalse(self.apply.called)
+
+    def test_reselect_after_provider_rename(self):
+        k=self.add_imports()
+        self.trial_lab()
+        st=N.settings()
+        del st['nodes']['6']
+        T.set_path(st,k,'auto')
+        N.save(st)
+        self.fetch.side_effect=TimeoutError
+        refused(run,'outbound_refresh',id=5)
+        self.assertTrue(C.server_status(st)['nodes']['5']['subscriptionIssue'])
+        self.fetch.side_effect=None
+        old=self.profiles.splitlines()[0].split('#')[0]
+        self.fetch.return_value=self.profiles.splitlines()[1]+'\n'+old+'#NL-1\n'+old+'#NL-2'
+        choices=run('outbound_locations',id=5)
+        current=choices['items'][0]
+        self.assertTrue(current['current'])
+        self.assertEqual(current['copies'],2)
+        for item in choices['items']*4:
+            check=run('outbound_verify_profile',id=5,token=choices['token'],uid=item['uid'])
+        self.assertEqual(N.settings(),st)
+        self.assertEqual(len(C._repairs),2)
+        result=run('outbound_replace',id=5,token=check['token'],confirm=True)
+        self.assertFalse(result['subscriptionIssue'])
+        updated=N.settings()
+        self.assertFalse(C.server_status(updated)['nodes']['5']['subscriptionIssue'])
+        self.assertEqual(T.open_outbound(updated['nodes']['5'])[0]['label'],'West')
+        self.assertEqual(T.path_for(updated,k),'auto')
+        self.assertEqual(run('outbound_refresh',id=5)['added'],[])
+
+    def test_repair_awg_does_not_take_over_active_peer(self):
+        source='[Interface]\nAddress = 10.9.1.30/24\nPrivateKey = '+key()+(
+            '\n[Peer]\nPublicKey = '+public(key())+'\nAllowedIPs = 0.0.0.0/0\nEndpoint = vpn.example.org:51820\n')
+        self.replace(E,'subscription_text',return_value=source)
+        preview=run('outbound_preview',source=SOURCE,via='auto')
+        one=dict(uid=preview['items'][0]['uid'],name='AWG',code='NL')
+        run('outbound_add',token=preview['token'],items=[one])
+        self.trial_lab()
+        st=N.settings()
+        self.assertIn('ключи',refused(run,'outbound_verify_ip',id=5))
+        self.assertFalse(N.start_import.called)
+        self.assertEqual(N.settings(),st)
+        st['nodes']['5']['disabled']=True
+        N.save(st)
+        E.resolve_outbound.return_value='9.9.9.9'
+        trial=run('outbound_verify_ip',id=5)
+        run('outbound_replace',id=5,token=trial['token'],confirm=True)
+        self.assertTrue(N.exit_off(N.settings(),5))
+        self.assertEqual(N.settings()['nodes']['5']['ip'],'9.9.9.9')
+
+    def test_repair_api(self):
+        self.add_imports()
+        self.trial_lab()
+        opts=dict(id=5,rev=N.settings()['rev'])
+        with W.app.test_client() as web,patch.object(W,'authorized',return_value=True),\
+             patch.object(W,'send_control',side_effect=lambda q:(C.run(q),200)):
+            def post(op,**args):
+                return web.post('/api/transfer',base_url=W.ORIGIN,json=dict(opts,op=op,**args),
+                                headers={'X-MP':'1','Origin':W.ORIGIN})
+            for op in C.I.OUTBOUND_REPAIR:
+                self.assertEqual(post(op,source=SOURCE).status_code,400)
+            info=post('outbound_locations').json
+            test=post('outbound_verify_profile',uid=info['items'][0]['uid'],token=info['token']).json
+            result=post('outbound_verify_ip')
+            self.assertEqual(result.status_code,200)
+            refused(run,'outbound_replace',id=5,token=test['token'],confirm=True)
+            self.assertEqual(post('outbound_replace',token=result.json['token'],confirm=True).status_code,200)
+
     def test_shared_import_updates(self):
         k=self.add_imports()
         st=N.settings()

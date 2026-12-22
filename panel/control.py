@@ -1473,6 +1473,7 @@ def remove_node(q,st,n):
     N.save(st)
     return {'ok':True}
 _previews={}
+_repairs={}
 def import_list(source,st=None,via='direct',exclude=(),expected=()):
     require(isinstance(source,str) and 0<len(source.encode())<=4_000_000,'Выберите конфигурацию до 4 МБ.')
     source=source.strip()
@@ -1481,6 +1482,7 @@ def import_list(source,st=None,via='direct',exclude=(),expected=()):
         if via!='direct':
             require(url and st,'Выберите HTTPS-подписку.')
             deadline=time.monotonic()+35
+            mismatch=None
             for n in service_servers(st,via,exclude):
                 if time.monotonic()>=deadline:break
                 try:
@@ -1490,13 +1492,15 @@ def import_list(source,st=None,via='direct',exclude=(),expected=()):
                     if not records:continue
                     if expected:refreshed_profiles(st,expected,{r['uid']:r for r in records})
                     return url,{r['uid']:r for r in records}
+                except Reject as error:mismatch=str(error)
                 except Exception:continue
+            if mismatch:raise Reject(mismatch)
             raise Reject('Не удалось получить совместимую подписку через выбранные серверы. Проверьте ссылку и способ загрузки.')
         records=E.parse_outbounds(E.subscription_text(url) if url else source)
     except ValueError as e:raise Reject(str(e)) from None
     return url,{r['uid']:r for r in records}
 
-def test_subscription(st,prepared):
+def test_subscription(st,prepared,*,check_dns=False):
     # A profile from a subscription may have changed keys or transport.
     # Test it on an unused slot. No rule can reference this temporary ID.
     slot=next((n for n in P.candidates(st,trial=True) if str(n) not in st['nodes']),None)
@@ -1510,7 +1514,7 @@ def test_subscription(st,prepared):
         try:
             N.start_import(slot,node)
             N.attach(slot,pid,ns)
-            results[n]=(N.external_ip(slot),N.dns_probe(slot) if n in N.dns_nodes(st) else None)
+            results[n]=(N.external_ip(slot),N.dns_probe(slot) if check_dns or n in N.dns_nodes(st) else None)
         except Exception:
             raise Reject('Обновлённый профиль не прошёл проверку. Прежние настройки сохранены.') from None
         finally:
@@ -1530,8 +1534,10 @@ def put_imports(st,prepared,*,tested=None):
         for n,node in prepared:
             if tested is None:P.check_slot(st,n)
             changed.append(n)
+            if tested is not None and old['nodes'][str(n)]==node:N.stop_import(n)
             N.start_import(n,node)
-            N.register_exit(st,n,node)
+            if tested is None:N.register_exit(st,n,node)
+            else:st['nodes'][str(n)]=node
         if changed:
             if tested is None:
                 pid,ns,_,_=N.namespace()
@@ -1564,9 +1570,18 @@ def subscriptions(st):
             grouped.setdefault(url,[]).append((int(k),row,profile))
     return grouped
 
+def same_xray_settings(original,rec):
+    # Providers may rotate the browser fingerprint and labels on each fetch.
+    # Only permit keeping the *stored* settings, never take keys from a guess.
+    if original['kind']!='xray' or any(rec[k]!=original[k] for k in ('kind','host','port')):return False
+    def comparable(cfg):
+        tls=cfg.get('tls',{})
+        utls=tls.get('utls',{})
+        if not utls.get('fingerprint'):return cfg
+        return dict(cfg,tls=dict(tls,utls=dict(utls,fingerprint=None)))
+    return comparable(original['config'])==comparable(rec['config'])
+
 def refreshed_profiles(st,rows,records):
-    # Изменение подписи допускается лишь при единственном точном
-    # совпадении всех параметров подключения, включая учётные данные.
     used={v.get('uid') for v in st['nodes'].values()}
     matched={}
     for n,row,original in rows:
@@ -1575,10 +1590,113 @@ def refreshed_profiles(st,rows,records):
             matches=[v for uid,v in records.items() if uid not in used and
                      all(v[k]==original[k] for k in ('kind','host','port','config'))]
             if len(matches)==1:rec=matches[0]
+            elif original['kind']=='xray':
+                candidates=[v for v in records.values() if v['kind']=='xray' and
+                            (v['host'],v['port'])==(original['host'],original['port'])]
+                if candidates and all(v['uid'] not in used and same_xray_settings(original,v) for v in candidates):
+                    rec=original
         require(rec and rec['kind']==row['imported'] and rec['uid'] not in matched,
-                'Не удалось однозначно найти сервер «'+row['name']+'» в подписке. Прежние профили сохранены.')
+                'Не удалось однозначно найти сервер «'+row['name']+'» в подписке. Откройте «Восстановить подключение» и выберите локацию. Прежние настройки сохранены.')
         matched[rec['uid']]=(n,row,original,rec)
     return matched.values()
+
+def repair_subscription(q,st):
+    # Never accept a URL, IP, credentials or a node object from this UI.
+    # A location list and a tested replacement have different, short-lived tickets.
+    op=q['op']
+    n=q.get('id')
+    require(set(q)=={'op','rev'}|I.OUTBOUND_REPAIR[op] and type(n) is int and type(q['rev']) is int,
+            'Проверьте параметры восстановления.')
+    row=st['nodes'].get(str(n),{})
+    require(row.get('imported') and row.get('subscription'),'Выберите сервер из подписки.')
+    original,url=T.open_outbound(row)
+    key=T.subscription_key(url)
+    stamp=service_stamp(st,key,key)
+    scope=(st['rev'],n,N.server_numbers(st)[n],N._identity(n,row),stamp)
+    def ticket(stage,ttl,data):
+        token=secrets.token_urlsafe(32)
+        # Going back to try another location invalidates the previous result
+        # without pushing the original location list out of the cache.
+        for previous,item in list(_repairs.items()):
+            if item[1:3]==(scope,stage):_repairs.pop(previous)
+        while len(_repairs)>=6:_repairs.pop(next(iter(_repairs)))
+        _repairs[token]=(time.monotonic()+ttl,scope,stage,data)
+        return token
+    def read(stage):
+        token=q['token']
+        item=_repairs.get(token) if isinstance(token,str) else None
+        require(item and item[1:3]==(scope,stage) and time.monotonic()<item[0],
+                'Проверка устарела. Откройте восстановление заново.')
+        if stage=='tested':_repairs.pop(token)
+        return item[3]
+    def caption(rec):
+        # A provider's display label can itself contain a link.
+        return rec['host'] if '://' in rec['label'] or url in rec['label'] else rec['label']
+    if op=='outbound_locations':
+        group=T.import_members(st)[key]
+        _,records=import_list(url,st,T.path_for(st,key),{int(k) for k in group})
+        # Equivalent labels need only one row. Preserve the current UID when possible.
+        used={r.get('uid') for k,r in st['nodes'].items() if k!=str(n)}
+        others=[T.open_outbound(st['nodes'][k])[0] for k in group if k!=str(n)]
+        variants={}
+        for rec in records.values():
+            if rec['kind']!=row['imported']:continue
+            identity=(rec['host'],rec['port'],json.dumps(rec['config'],sort_keys=True))
+            variants.setdefault(identity,[]).append(rec)
+        items=[]
+        choices={}
+        for copies in variants.values():
+            rec=next((v for v in copies if v['uid']==row['uid']),copies[0])
+            already=any(v['uid'] in used for v in copies) or any(same_xray_settings(v,rec) for v in others)
+            if not already:choices[rec['uid']]=rec
+            items.append(dict(uid=rec['uid'],label=caption(rec),host=rec['host'],port=rec['port'],
+                              current=rec['uid']==row['uid'] or same_xray_settings(original,rec),
+                              already=already,copies=len(copies)))
+        require(items,'В подписке нет совместимых профилей для этого сервера.')
+        items.sort(key=lambda r:not r['current'])
+        return dict(token=ticket('locations',600,choices),items=items)
+    if op=='outbound_replace':
+        require(q['confirm'] is True,'Подтвердите замену профиля.')
+        node,tested,from_subscription=read('tested')
+        with lock:
+            require(st==N.settings() and not U.running() and not T.journal().exists(),
+                    'Настройки изменились. Проверьте подключение заново.')
+            if N.exit_off(st,n):
+                st['nodes'][str(n)]=node
+                st['rev']+=1
+                N.save(st)
+            else:put_imports(st,[(n,node)],tested=tested)
+            # A per-node repair cannot clear other members' refresh failures.
+            if from_subscription and T.import_members(st).get(key)=={str(n)}:
+                service_issue(key,stamp,time.monotonic_ns())
+        return dict(ok=True,rev=st['rev'],subscriptionIssue=service_issue(key,stamp))
+    from_subscription=op=='outbound_verify_profile'
+    if from_subscription:
+        choices=read('locations')
+        require(isinstance(q['uid'],str) and q['uid'] in choices,'Выберите свободную локацию из этой подписки.')
+        rec=choices[q['uid']]
+    else:rec=original
+    node=dict(row,ip=E.resolve_outbound(rec['host']),uid=rec['uid'])
+    if rec!=original:T.store_outbound(node,rec,url)
+    if node['imported']=='xray':
+        N.domain_binary(download=True)
+    else:
+        # A second WireGuard handshake with the same peer keys can move the
+        # remote endpoint before the administrator confirms the replacement.
+        def peer_keys(record):
+            cfg=record['config']
+            return cfg['interface']['PrivateKey'],cfg['peer']['PublicKey']
+        for slot,other in st['nodes'].items():
+            if other.get('imported')!='awg' or N.exit_off(st,slot):continue
+            active,_=T.open_outbound(other)
+            require(peer_keys(active)!=peer_keys(rec),
+                    'Эти ключи уже использует «'+other['name']+'». Сначала выключите этот сервер, чтобы проверка не прервала его соединение.')
+    tested=test_subscription(st,[(n,node)],check_dns=True)
+    address,dns_ok=tested[n]
+    require(st==N.settings(),'Настройки изменились. Проверьте подключение заново.')
+    return dict(token=ticket('tested',120,(node,tested,from_subscription)),label=caption(rec),
+                oldIp=row['ip'],ip=node['ip'],host=rec['host'],port=rec['port'],external=address,
+                dns=dns_ok,disabled=N.exit_off(st,n),same=node==row)
 
 def outbound(q):
     if q['op']!='outbound_refresh':return outbound_action(q)
@@ -1602,8 +1720,8 @@ def outbound_action(q):
         require(q.get('rev')==st['rev'] and not T.journal().exists(),'Обновите список серверов.')
     op=q['op']
     now=time.monotonic()
-    for key in list(_previews):
-        if _previews[key][0]<=now:_previews.pop(key)
+    expire_imports(now)
+    if op in I.OUTBOUND_REPAIR:return repair_subscription(q,st)
     if op=='outbound_path':
         require(type(q.get('id')) is int,'Выберите сервер.')
         key,group=next(((k,ids) for k,ids in T.import_members(st).items() if str(q['id']) in ids),(None,set()))
@@ -1683,12 +1801,18 @@ def outbound_action(q):
         if op=='outbound_add':_previews.pop(token,None)
         return result
 
+def expire_imports(now):
+    for cache in (_previews,_repairs):
+        for key in list(cache):
+            if cache[key][0]<=now:cache.pop(key)
+
 def refresh_subscriptions():
     path=ROOT/'subscription-checks.json'
     while True:
         time.sleep(60)
         if not busy.acquire(False):continue
         try:
+            expire_imports(time.monotonic())
             if U.running() or T.journal().exists():continue
             st=N.settings()
             try:due=json.loads(path.read_text())
@@ -2497,7 +2621,7 @@ def run(q):
             if roster and roster[0]==st['rev'] and time.monotonic()-roster[1]<35:
                 result['clientsAt'],result['clientStats']=N.client_stats(roster[2],result['observedAt'])
         return result
-    if op in I.KEENETIC_OPS or op in ('outbound_preview','outbound_lookup','outbound_path','outbound_add','outbound_refresh','xray_save','xray_remove','xray_link','xray_original','xray_pause','xray_resume','xray_test','xray_rotate','add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','update_check','update_install','addresses','domains','domain_preview','route_probe','settings_restore','restore'):
+    if op in I.KEENETIC_OPS or op in I.OUTBOUND_REPAIR or op in ('outbound_preview','outbound_lookup','outbound_path','outbound_add','outbound_refresh','xray_save','xray_remove','xray_link','xray_original','xray_pause','xray_resume','xray_test','xray_rotate','add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','update_check','update_install','addresses','domains','domain_preview','route_probe','settings_restore','restore'):
         reserve_operation(op)
         notify_routers=False
         try:

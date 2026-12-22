@@ -332,9 +332,10 @@ def transfer():
     if not authorized():return err('Нужен вход в панель.',401)
     q=request_object()
     if isinstance(q,dict) and q.get('op')=='domain_normalize':return normalize_draft(q)
-    if isinstance(q,dict) and q.get('op') in ('outbound_preview','outbound_add','outbound_refresh','outbound_path','outbound_lookup'):
+    if isinstance(q,dict) and isinstance(q.get('op'),str) and (q['op'] in ingress.OUTBOUND_REPAIR or
+            q['op'] in ('outbound_preview','outbound_add','outbound_refresh','outbound_path','outbound_lookup')):
         fields={'outbound_preview':{'source'},'outbound_add':{'token','items'},'outbound_refresh':{'id'},
-                'outbound_path':{'id','via'},'outbound_lookup':{'source'}}
+                'outbound_path':{'id','via'},'outbound_lookup':{'source'},**ingress.OUTBOUND_REPAIR}
         if q['op']=='outbound_preview' and 'via' in q:fields['outbound_preview'].add('via')
         if set(q)!={'op','rev'}|fields[q['op']]:return err('Проверьте параметры импорта.',400)
         if q['op']!='outbound_preview' and (request.content_length or 0)>65536:return err('Слишком большой запрос.',400)

@@ -835,6 +835,8 @@ html:has(#mpl-editor[open]){overflow:hidden}
 #mp-route-lab .mp-editor-cancel{color:var(--ac);background:var(--tint)}
 #mp-route-lab .mp-exit-radio{display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--edge);border-radius:10px;background:var(--sheet);cursor:pointer;overflow-wrap:anywhere}
 #mp-route-lab .mp-exit-radio strong{font-weight:620}
+#mp-route-lab .mp-location-list{max-height:min(360px,42vh);max-height:min(360px,42dvh);overflow-y:auto;overscroll-behavior:contain;font-size:13px}
+#mp-route-lab .mp-location-list .mp-exit-radio:has(:disabled){cursor:default;color:var(--soft)}
 #mp-route-lab .mp-exit-radio:has(:checked){background:var(--tint);border-color:var(--ac)}
 #mp-route-lab .mp-exit-radio input{flex:none;margin:0;width:17px;height:17px;min-height:17px;padding:0;accent-color:var(--ac)}
 @media(hover:hover){
