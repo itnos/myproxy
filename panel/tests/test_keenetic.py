@@ -265,7 +265,11 @@ class Transport(unittest.TestCase):
                 self.send_response(self.response)
                 self.send_header('Content-Type','application/json')
                 self.end_headers()
-                if self.response==200:self.wfile.write(self.data)
+                if self.response==200:
+                    try:self.wfile.write(self.data)
+                    except (BrokenPipeError,ConnectionResetError):
+                        # When testing the cap, the reader closes at limit+1.
+                        if len(self.data)<=4*1024*1024:raise
         with tempfile.TemporaryDirectory() as tmp:
             key,crt=Path(tmp)/'key',Path(tmp)/'crt'
             subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1',
@@ -298,6 +302,22 @@ class Transport(unittest.TestCase):
                         self.assertEqual(events,[('/rci/show/system',True),
                             ('/rci/tools/ping',True,'router.example.org:8443',data),
                             ('/rci/tools/ping',True,'GET')])
+                        # A single read contains both views. At the instant
+                        # of switching the running view includes both sets.
+                        suffix=('.'+'a'*63)*3+'.'+'b'*49+'.test'
+                        rows=[dict(address=f's{i:05d}'+suffix) for i in range(10000)]
+                        groups={f'd{i}':dict(include=rows[i:i+300]) for i in range(0,len(rows),300)}
+                        both={**groups,**{'new'+k:v for k,v in groups.items()}}
+                        Router.data=json.dumps([{'show':{view:{section:{tag:
+                            (both if view=='rc' else groups) if tag=='fqdn' else []}}}}
+                            for view,section,tag in I.KS_VIEW_PATHS]).encode()
+                        self.assertGreater(len(Router.data),4*1024*1024)
+                        rc,sc=I.keenetic_session(URL,token,lambda call,*_:I.ks_read(call))
+                        self.assertEqual((len(rc[0]),len(sc[0])),(68,34))
+                        self.assertEqual(sc[0]['d9900']['include'][-1],rows[-1])
+                        with self.assertRaises(I.Stop):I.keenetic_probe(URL,token)
+                        with patch.object(I,'KS_VIEW_BYTES',len(Router.data)-1),self.assertRaises(I.Stop):
+                            I.keenetic_session(URL,token,lambda call,*_:I.ks_read(call))
                         for code in (302,403,200):
                             Router.preflight=code
                             events.clear()

@@ -231,6 +231,148 @@ class Sync(unittest.TestCase):
                          ['object-group','dns-proxy','dns-proxy','object-group','system'])
         self.assertEqual(set(next(iter(self.router.managed().values()))),set(d['lists'][0]['domains']))
         self.check_foreign()
+    def large_policy(self,values):
+        group=dict(id='large',name='Large',subdomains=True,domains=values)
+        self.change(N.domain_settings(dict(enabled=True,default='client',unknown='block',
+            lists=[group],rules=[dict(list='large',client='',target='client')])))
+    def check_large(self,values):
+        self.check_foreign()
+        parts=self.router.managed()
+        self.assertFalse(self.sync()['pending'])
+        self.assertEqual(set(parts),set(self.sync()['parts']))
+        self.assertTrue(all(0<len(row)<=300 for row in parts.values()))
+        self.assertCountEqual([v for row in parts.values() for v in row],values)
+        self.assertFalse(self.preview()['changed'])
+    def test_large_preview_mode_and_background_replacement(self):
+        names=[f'd{i:05d}.example' for i in range(10000)]
+        for n,mixed,parts in ((9600,False,32),(9601,False,33),(9302,True,33),(10000,False,34),(10000,True,35)):
+            with self.subTest(total=n,mixed=mixed):
+                values=names[:n]
+                if mixed:values[-1]='8.8.8.8'
+                self.large_policy(values)
+                self.apply(auto=True)
+                self.assertEqual(len(self.sync()['parts']),parts)
+                self.check_large(values)
+                self.router.writes.clear()
+                alternate=self.preview()['alternate']
+                self.assertFalse(self.router.writes)
+                self.assertEqual(len(alternate['parts']),2*parts)
+                self.apply(auto=True,plan=alternate)
+                self.assertFalse(self.sync()['exclusive'])
+                self.check_large(values)
+                if n==10000:
+                    # Replacing even one row in each full part may require
+                    # staging all replacements before deleting the originals.
+                    remove={row[0] for row in self.router.managed().values() if len(row)==300}
+                    newer=[v for v in values if v not in remove]+['added.example']
+                    self.large_policy(newer)
+                    C.ks_tick({})
+                    self.check_large(newer)
+                    newer=['new'+v for v in names]
+                    self.large_policy(newer)
+                    C.ks_tick({})
+                    self.check_large(newer)
+                self.apply(clear=True)
+                self.assertEqual(self.router.rc,self.router.original)
+    def test_large_interrupted_mode_and_restored_journal(self):
+        entries=[f's{i:05d}.test' for i in range(9999)]+['1.1.1.1']
+        self.large_policy(entries)
+        self.apply(auto=True)
+        self.router.writes.clear()
+        # Lose a reply after all replacements exist and some routes are linked.
+        self.router.lose=39
+        lab.rejected(self.apply,auto=True,plan=self.preview()['alternate'])
+        self.router.lose=None
+        pending=self.sync()
+        self.assertTrue(pending['pending'])
+        self.assertEqual(len(pending['parts']),70)
+        self.assertIsNone(C.ks_due(N.settings(),{},0))
+        self.router.writes.clear()
+        for params in (dict(format='json'),dict(phrase=secrets.token_urlsafe(20))):
+            before=self.sync()
+            params['archive']=lab.request('export',**params)['archive']
+            self.assertEqual(T.read_archive(params)['keenetic'][self.ref]['sync'],before)
+            self.forget()
+            with patch.object(C,'ks_worker',side_effect=AssertionError('router accessed during restore')):
+                choice=dict(servers=[],rules=[],default=False,keenetic=[self.ref])
+                plan=lab.request('settings_plan',**params,selection=choice)
+                lab.request('settings_restore',**params,selection=choice,token=plan['token'],confirm=True)
+                self.assertEqual(self.sync(),dict(pending,hold=True))
+                self.assertIsNone(C.ks_due(N.settings(),{},0))
+        self.assertFalse(self.router.writes)
+        self.apply(auto=True)
+        self.assertFalse(self.sync()['exclusive'] or self.sync()['hold'])
+        self.check_large(entries)
+    def test_same_mode_recovery_keeps_one_copy_of_each_address(self):
+        names=[f'd{i:05d}.example' for i in range(400)]
+        self.large_policy(names)
+        self.apply(auto=True)
+        wanted=names[1:]+['new.example']
+        self.large_policy(wanted)
+        self.router.writes.clear()
+        self.router.lose=2  # old full group and replacements now overlap
+        lab.rejected(self.apply,auto=True)
+        self.router.lose=None
+        self.assertTrue(self.sync()['pending'])
+        self.apply(auto=True)
+        self.check_large(wanted)
+        self.assertEqual(len(self.sync()['parts']),2)
+    def test_retry_reuses_staged_partial_group(self):
+        names=[f'd{i:05d}.example' for i in range(700)]
+        self.large_policy(names)
+        self.apply(auto=True)
+        wanted=[v for i,v in enumerate(names) if i not in (0,300)]+['new.test','other.test']
+        self.large_policy(wanted)
+        self.router.writes.clear()
+        self.router.lose=5  # the two replacements already have routes
+        lab.rejected(self.apply,auto=True)
+        self.router.lose=None
+        plan=self.preview()
+        self.assertCountEqual([p['action'] for p in plan['parts']],['keep']*3+['remove']*2)
+        self.apply(auto=True,plan=plan)
+        self.check_large(wanted)
+        self.assertEqual(len(self.sync()['parts']),3)
+    def test_repeated_interruptions_preserve_recovery_and_manual_entries(self):
+        def names(prefix):return [f'{prefix}{i:05d}.example' for i in range(10000)]
+        self.large_policy(names('a'))
+        self.apply(auto=True)
+        for prefix,count in (('b',68),('c',102)):
+            self.large_policy(names(prefix))
+            self.router.writes.clear()
+            self.router.lose=34
+            lab.rejected(self.apply,auto=True)
+            self.router.lose=None
+            self.assertEqual(len(self.sync()['parts']),count)
+            self.assertTrue(self.sync()['pending'])
+        before=self.sync()
+        self.router.writes.clear()
+        self.large_policy(names('d'))
+        with self.assertRaisesRegex(I.JournalFull,'Верните последние'):
+            self.preview()
+        self.assertEqual(self.sync(),before)
+        self.assertTrue(self.preview(clear=True)['canApply'])
+        # The last attempted policy still fits. Only changing its route
+        # mode would need another 34 groups.
+        self.large_policy(names('c'))
+        plan=self.preview()
+        self.assertIsNone(plan['alternate'])
+        self.assertFalse(self.router.writes)
+        lab.rejected(self.apply,auto=True,plan=dict(plan,exclusive=not plan['exclusive']))
+        self.assertFalse(self.router.writes)
+        self.apply(auto=True,plan=plan)
+        self.check_large(names('c'))
+        self.assertTrue(self.preview()['alternate']['changed'])
+    def test_journal_budget_is_not_a_final_state_allowance(self):
+        self.apply()
+        state=self.sync()
+        def manifest(count,pending):
+            parts={f"mp-{state['scope']}-d{i:02d}":dict(hashes=['a'*64],index=f'{i:032x}',exclusive=True)
+                   for i in range(1,count+1)}
+            return dict(state,parts=parts,pending=pending)
+        I.ks_validate(manifest(64,''))
+        I.ks_validate(manifest(128,'b'*64))
+        for count,pending in ((65,''),(129,'b'*64),(65,'bad')):
+            with self.assertRaises(I.Stop):I.ks_validate(manifest(count,pending))
     def test_no_writes_on_drift(self):
         plan=self.preview()
         self.router.rc[0]['test']['description']='edited'

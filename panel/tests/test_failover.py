@@ -215,7 +215,7 @@ def priority():
         raw=N.domain_config(st,client)[0]
         with patch.object(N.R,'route',return_value=('en0','8.8.8.8')):xr=N.xray_config(st,auth,client)[0]
         for config in (raw,xr):
-            route=next(r for r in json.loads(config)['route']['rules'] if 'domain_suffix' in r)
+            route=next(r for r in json.loads(config)['route']['rules'] if 'rule_set' in r)
             assert route['action']==action and route.get('outbound')==('exit2' if action=='route' else None)
     compiled('reject')
     sample(1050);sample(1110);sample(1170)
@@ -350,7 +350,7 @@ def ordinary_gateways(root):
             xr=N.xray_config(snap,auth,peers)[0]
         for conf in (raw,xr):
             items=json.loads(conf)['route']['rules']
-            assert next(r for r in items if 'domain_suffix' in r)['outbound']=='exit3'
+            assert next(r for r in items if 'rule_set' in r)['outbound']=='exit3'
             assert any('domain_regex' in r and r['action']=='reject' for r in items)
         assert not N.xray_access(dict(isolated,rules={},default=None),auth,peers)
         config=dict(copy.deepcopy(st),rules={},default='1')

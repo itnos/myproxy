@@ -276,16 +276,22 @@ def policies():
                 for off in ((),('1',),('1','2')):
                     state['nodes']={k:dict(v,disabled=k in off) for k,v in st['nodes'].items()}
                     assert decisions(True)==decisions(False),(paused,target,off)
-        # Repeated domain matches must not eat into the panel's config
-        # budget. Even in fallback the shared plan must remain identical.
+        # List contents no longer consume the per-client label budget.
         common['target']='direct'
         state.update(nodes=st['nodes'],paused=[])
         peers={f'10.8.1.{n}':('CZ-Alex',f'{n:024x}') for n in range(1,151)}
         d['lists'][0]['domains']=[f'long-domain-{n}.example.org' for n in range(500)]
         plan=N.SwitchPlan(True)
         expanded=N.domain_config(state,peers,plan)
+        assert plan.metered and expanded[0].count('long-domain-499.example.org')==1
+        assert decisions(True)==decisions(False)
+        # Still fall back if the labels themselves exceed the guard.
+        d['lists']=[dict(id=str(i),name=str(i),domains=[f's{i}.test'],subdomains=True) for i in range(64)]
+        d['rules']=[dict(common,list=g['id']) for g in d['lists']]
+        plan=N.SwitchPlan(True)
+        expanded=N.domain_config(state,peers,plan)
         assert not plan.metered and expanded==N.domain_config(state,peers,N.SwitchPlan())
-    print('PASS metering preserves routing order in 30 configurations and falls back on large shared lists')
+    print('PASS metering preserves routing order and stays enabled on large shared lists')
 
 def concurrent(path):
     h=N.history=N.TrafficHistory(path)

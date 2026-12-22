@@ -1,6 +1,7 @@
 """Independent, fail-closed per-exit routing. No edits to Docker or Amnezia files."""
 import ipaddress as ip, json, os, re, sys, time, hashlib, subprocess
 from pathlib import Path
+from functools import lru_cache
 import collections,threading
 _http_worker=__name__=='__main__' and sys.argv[1:]==['http-ip']
 _probe_worker=__name__=='__main__' and sys.argv[1:]==['route-probe']
@@ -789,6 +790,8 @@ DIRECT=221  # Node IDs end at 220.
 DOMAIN_DEVICE='mpdomain'
 DOMAIN_MARK='0x4d50ff00'
 DOMAIN_VERSION='1.14.9'
+DOMAIN_ENTRIES=10_000
+ROUTE_RULE_BYTES=4_000_000
 DOMAIN_HASH={
     'x86_64':('amd64','24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33',
               '82b7f19e7e5b381d317d4396c1e5d7849ac123ba2719ca4feb9cf1a627befc0f'),
@@ -841,6 +844,10 @@ def domain_item(raw,subdomains):
         domain_check(subdomains,'Для *. включите поддомены или укажите точное имя.')
         value=value[2:]
     return domain_name(value)
+
+# Revalidation happens in the same control process on each routing pass.
+# Cache only immutable, bounded individual values, never a policy or a decision.
+_short_item=lru_cache(maxsize=DOMAIN_ENTRIES)(domain_item)
 
 def target_nodes(value):
     if not isinstance(value,str) or len(value)>145:return ()
@@ -1323,7 +1330,7 @@ def domain_settings(d):
                      all(domain_target(t) for t in mode.values()) and mode['uncertain']!='direct',
                      'Для неподтверждённых запросов выберите шлюз, страну или блокировку.')
     domain_check(len(d['lists'])<=64 and len(d['rules'])<=256,'Доступно до 64 списков и 256 правил.')
-    lists={};names=set();used=set()
+    lists={};names=set();used=set();count=0
     for group in d['lists']:
         domain_check(isinstance(group,dict) and set(group)=={'id','name','subdomains','domains'} and
                      isinstance(group['name'],str) and isinstance(group['id'],str) and
@@ -1334,13 +1341,20 @@ def domain_settings(d):
                      'Названия списков должны отличаться и занимать от 1 до 50 символов.')
         names.add(name.casefold())
         values=group['domains']
-        if isinstance(values,str):values=[x for x in re.split(r'[\s,;]+',values) if x]
-        domain_check(isinstance(values,list) and all(isinstance(x,str) for x in values))
-        # Keep the existing array in the saved settings and encrypted backups.
-        items=dict.fromkeys(domain_item(raw,group['subdomains']) for raw in values)
+        if isinstance(values,str):values=(m[0] for m in re.finditer(r'[^\s,;]+',values))
+        else:domain_check(isinstance(values,list))
+        # Normalise before counting. Different lists may intentionally overlap.
+        items={}
+        for raw in values:
+            domain_check(isinstance(raw,str))
+            validate=_short_item if len(raw)<=253 and raw.isascii() else domain_item
+            item=validate(raw,group['subdomains'])
+            if item in items:continue
+            count+=1
+            domain_check(count<=DOMAIN_ENTRIES,'Во всех списках вместе доступно до 10 000 записей.')
+            items[item]=None
         domain_check(items,'В списке «'+name+'» нет доменов или IP.')
         lists[group['id']]=dict(group,name=name,domains=list(items))
-    domain_check(sum(len(g['domains']) for g in lists.values())<=3000,'Во всех списках вместе доступно до 3000 записей.')
     for rule in d['rules']:
         domain_check(isinstance(rule,dict) and set(rule)-{'enabled'}=={'list','client','target'} and
                      type(rule.get('enabled',True)) is bool and
@@ -1350,9 +1364,9 @@ def domain_settings(d):
         key=(rule['list'],rule['client'])
         domain_check(key not in used,'Для этого клиента и списка уже есть правило. Измените его выход.')
         used.add(key)
-    result=dict(d,lists=list(lists.values()))
-    domain_check(len(json.dumps(result,ensure_ascii=False).encode())<=120000,'Сократите списки до 120 КБ.')
-    return result
+    # Names are at most 253 ASCII bytes after IDNA. The count, field lengths
+    # and rule limits already bound this document, including in backups.
+    return dict(d,lists=list(lists.values()))
 
 def separate_routes(d):
     """Present the effective v1.4.0–2 settings without changing stored data."""
@@ -1400,8 +1414,11 @@ def domain_decision(d,client,hostname,destination='',*,with_slot=False):
     addr=ip.IPv4Address(public_v4(address)) if address else None
     groups={g['id']:g for g in d['lists']}
     matches=domain_matchers(d)
+    seen=set()
     for rule in domain_order(d):
         if rule['client'] and rule['client']!=client:continue
+        if rule['list'] in seen:continue
+        seen.add(rule['list'])
         m=matches[rule['list']]
         if ((addr and any(addr in ip.IPv4Network(net) for net in m.get('ip_cidr',()))) or
             (name and (name in m.get('domain',()) or
@@ -1571,8 +1588,16 @@ def _domain_config(st,peers,plan):
     routes('dns',network=['tcp','udp'],port=53)
     rules.extend([dict(network='tcp',action='sniff',sniffer=['http','tls'],timeout='750ms'),
                   dict(network='udp',port=443,action='sniff',sniffer=['quic'],timeout='750ms')])
+    # One inline sing-box rule set per referenced list. Client scope, priority,
+    # failover and counters remain on the ordered rules that use it.
+    sets={}
     for rule in domain_order(d):
-        routes(rule['target'],rule['client'],site_key(rule),**matches[rule['list']])
+        key=rule['list']
+        tag='mp-list-'+key
+        before=len(rules)
+        routes(rule['target'],rule['client'],site_key(rule),rule_set=tag)
+        if len(rules)>before and key not in sets:
+            sets[key]=dict(type='inline',tag=tag,rules=[matches[key]])
     outs=[]
     # First consume all visible names. The HTTP sniffer strips numeric hosts,
     # so absence of a name is never itself proof of an IP.
@@ -1643,7 +1668,11 @@ def _domain_config(st,peers,plan):
     raw=json.dumps(conf,sort_keys=True,separators=(',',':'))
     if plan and plan.metered and expanded and len(raw)>1_500_000:
         raise DomainError('Слишком много меток учёта.')
-    domain_check(len(raw)<=4_000_000,'Эти списки повторяются в слишком многих правилах. Сократите их или задайте общее правило.')
+    # Bound rule expansion independently from the already bounded list data.
+    domain_check(len(raw)<=ROUTE_RULE_BYTES,'Слишком много сочетаний клиентов и правил. Объедините назначения.')
+    if sets:
+        conf['route']['rule_set']=list(sets.values())
+        raw=json.dumps(conf,sort_keys=True,separators=(',',':'))
     return raw,permitted,bool(guards) or DIRECT in exits or bool(permitted and d['confirmed']=='direct')
 
 def domain_binary(download=False):
@@ -1774,7 +1803,8 @@ def panel_routes(model,address,xray=False,plan=None):
         known={o['tag'] for o in model['outbounds']}
         extra.extend(v for k,v in plan.groups.items() if k not in known)
     candidate=dict(model,route=dict(model['route'],rules=rules),outbounds=[*model['outbounds'],*extra])
-    if len(json.dumps(candidate,separators=(',',':')))>4_000_000:
+    budget=dict(candidate,route={k:v for k,v in candidate['route'].items() if k!='rule_set'})
+    if len(json.dumps(budget,separators=(',',':')))>ROUTE_RULE_BYTES:
         print('MyProxy: для доступа к панели через VPN не хватает места в правилах',flush=True)
         return False
     model.update(candidate)
@@ -3196,7 +3226,7 @@ def probe_dns(host,binding):
     domain_check(bool(addresses))
     return addresses
 
-def probe_selection(exe,rules,identity,address,port,first):
+def probe_selection(exe,rules,identity,address,port,first,rule_sets=None):
     """Один запрос к копии загруженных правил. Все выходы ведут на локальные приёмники."""
     import contextlib,select,socket,tempfile
     def scope(rule):
@@ -3235,6 +3265,7 @@ def probe_selection(exe,rules,identity,address,port,first):
                    listen_port=entry[1],network='tcp',override_address=address,override_port=port)],
                    outbounds=[dict(type='direct',tag='local',bind_interface='lo' if sys.platform=='linux' else 'lo0')],
                    route=dict(rules=rewritten))
+        if rule_sets:model['route']['rule_set']=rule_sets
         with tempfile.TemporaryFile() as fp:
             fp.write(json.dumps(model,separators=(',',':')).encode());fp.seek(0)
             argv=[str(exe),'run','-c','stdin']
@@ -3292,7 +3323,7 @@ def probe_exchange(q):
         try:tls.do_handshake()
         except ssl.SSLWantReadError:pass
         first=outgoing.read()
-    tag=probe_selection(q['exe'],q['rules'],q['identity'],address,port,first)
+    tag=probe_selection(q['exe'],q['rules'],q['identity'],address,port,first,q.get('rule_sets'))
     selected=probe_target(tag,address,port,first)
     if selected is None:return dict(outcome='blocked',actual='block')
     domain_check(0<=selected<=DIRECT)

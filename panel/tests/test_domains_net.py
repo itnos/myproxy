@@ -391,6 +391,25 @@ try:
     received(1,2);received(2,1);received(2,'direct')
     assert amounts(2,2)==[0,0] and amounts(1,1)==[0,0] and amounts(4,'')==[0,0]
     print('PASS график по фактическим выходам Amnezia, правила сайта и прямой путь',flush=True)
+    # Same list id and same rules. Only the last record changes. The selector
+    # fast path must not keep a previous definition in a running sing-box.
+    def replace_last(name):
+        values=[f's{i:05d}.example.org' for i in range(9_997)]+[name]
+        groups=[dict(d['lists'][0],domains=values),*d['lists'][1:]]
+        N.apply(dict(st,domainRouting=dict(d,lists=groups)))
+    replace_last('example.com')
+    test(1,'example.com',il,True)
+    test(2,'example.com',cz,True)
+    test(1,'s09996.example.org',il)
+    replace_last('new.example')
+    test(1,'example.com',cz,True)
+    test(1,'new.example',il,True)
+    test(2,'new.example',cz)
+    test(4,'new.example',None)
+    N.apply(st)
+    test(1,'example.com',il)
+    test(1,'new.example',cz)
+    print('PASS 10 000 entries, same-id list edit, personal vs shared, pause and rollback',flush=True)
     import panel_https
     panel_https.amnezia(N.ROOT,st,cs,ns,wan,test)
     # При потере назначения не открываем путь по префиксу. Два других

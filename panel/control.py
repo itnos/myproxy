@@ -1522,7 +1522,8 @@ def probe_plan(st,peers,source,via):
             require(bindings.get(num)==(out.get('bind_interface'),out.get('inet4_bind_address'),out.get('routing_mark')),
                     'Не удалось подтвердить привязку выхода к интерфейсу.')
     # Процесс проверки не получает ключи или реквизиты подписок.
-    return ns,fresh,dict(rules=model['route']['rules'],identity=identity,bindings=bindings)
+    return ns,fresh,dict(rules=model['route']['rules'],rule_sets=model['route'].get('rule_set',[]),
+                         identity=identity,bindings=bindings)
 
 def probe_expected(st,ref,primary,host,address,scheme,gateway_key=None):
     d=N.separate_routes(st['domainRouting'])
@@ -1913,6 +1914,15 @@ resources=None
 def run(q):
     op=q['op']
     if op=='update_status':return dict(version=U.current(),update=U.status())
+    if op=='domain_normalize':
+        # Pure draft validation. It must never reserve the writer, resolve
+        # names on the network, save the configuration or trigger router sync.
+        require(set(q)=={'op','rev','domains','subdomains'} and type(q['domains']) is list
+                and type(q['subdomains']) is bool and len(q['domains'])<=N.DOMAIN_ENTRIES
+                and all(isinstance(v,str) for v in q['domains']),'Проверьте параметры списка.')
+        # One result per input, so the editor can reuse unchanged names and
+        # deduplicate them with the plain ASCII entries in their original order.
+        return dict(domains=[N.domain_item(v,q['subdomains']) for v in q['domains']])
     if op=='resources':
         require(set(q)=={'op','rev','period'} and q['period'] in ('now','hour','day') and
                 type(q['rev']) is int and q['rev']>=0,'Проверьте период статистики.')

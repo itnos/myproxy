@@ -265,6 +265,20 @@ def test(base):
     for n in (1,2):N.health.record(n,st['nodes'][str(n)],True)
     custom=dict(policy,lists=[dict(id='site',name='Site',domains=['example.org'],subdomains=True)],
                 rules=[dict(list='site',client='',target='chain:1,2@300')])
+    large=dict(custom,lists=[dict(custom['lists'][0],domains=[
+        *(f'd{i:05d}.test' for i in range(9_999)),'example.org'])],
+        rules=[*custom['rules'],dict(list='site',client='b'*24,target='block')])
+    raw,bindings=N.xray_config(dict(st,domainRouting=large),rows,peers)
+    assert raw.count('d09998.test')==1
+    N.nft(N.xray_guard(bindings))
+    server=start(base/'entry.json',raw)
+    for _ in range(40):
+        if request(1)=='1/1':break
+        time.sleep(.1)
+    else:raise AssertionError('VLESS did not use the shared rule')
+    assert request(2) is None and request(1)=='1/1'
+    stop(server)
+    print('PASS 10 000 names, VLESS shared exit and personal block',flush=True)
     st['domainRouting']=custom
     for disabled,want in (([],['1/1','1/2']),([1],['2/2','2/2']),([1,2],[None,None]),([],['1/1','1/2'])):
         for n in (1,2):st['nodes'][str(n)]['disabled']=n in disabled

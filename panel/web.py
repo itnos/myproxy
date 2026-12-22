@@ -84,6 +84,17 @@ def set_password(password):
     return db
 def err(text='Нет доступа.',code=403):
     return jsonify(error=text),code
+
+@app.errorhandler(413)
+def too_large(_):
+    return err('Размер запроса превышает 12 МиБ. Уменьшите объём данных.' if request.endpoint=='transfer'
+               else 'Запрос слишком большой. Уменьшите объём данных.',413)
+
+def normalize_draft(q):
+    if set(q)!={'op','rev','domains','subdomains'} or type(q['domains']) is not list or type(q['subdomains']) is not bool:
+        return err('Проверьте параметры списка.',400)
+    return send_control(q)
+
 def login_id():
     cookies=request.cookies.getlist(admin)
     if len(cookies)!=1 or not re.fullmatch('[a-zA-Z0-9_-]{48}',cookies[0]):return None
@@ -254,6 +265,7 @@ def manage():
             res[0].set_cookie('__Host-mp-show-login','1',max_age=45,secure=True,samesite='Strict',path='/')
         return res
     if isinstance(q,dict) and q.get('op')=='set_theme':return save_theme(q)
+    if isinstance(q,dict) and q.get('op')=='domain_normalize':return normalize_draft(q)
     if isinstance(q,dict) and q.get('op')=='resources':
         if set(q)!={'op','rev','period'} or q['period'] not in ('now','hour','day'):return err()
         return send_control(q)
@@ -317,6 +329,7 @@ def enroll():
 def transfer():
     if not authorized():return err('Нужен вход в панель.',401)
     q=request_object()
+    if isinstance(q,dict) and q.get('op')=='domain_normalize':return normalize_draft(q)
     if isinstance(q,dict) and q.get('op') in ('outbound_preview','outbound_add','outbound_refresh'):
         fields={'outbound_preview':{'source'},'outbound_add':{'token','items'},'outbound_refresh':{'id'}}
         if set(q)!={'op','rev'}|fields[q['op']]:return err('Проверьте параметры импорта.',400)
@@ -327,7 +340,7 @@ def transfer():
         # same session, origin and CSRF checks. Never forward arbitrary ops.
         keys={'op','rev','config'}|({'allowDirect'} if q['op']=='domains' else {'host','ref'})
         if q['op']=='domain_preview' and 'destination' in q:keys.add('destination')
-        if set(q)!=keys or (request.content_length or 0)>512000:return err('Проверьте размер списков.',400)
+        if set(q)!=keys:return err('Проверьте параметры маршрутизации.',400)
         return send_control(q)
     if not isinstance(q,dict) or q.get('op') not in ('export','preview','restore','clients_preview','clients_restore',
                                                     'settings_preview','settings_plan','settings_restore','settings_reset',
@@ -381,7 +394,9 @@ def send_control(q):
             s.connect(SOCKET)
             s.sendall(json.dumps(q,ensure_ascii=False).encode()+b'\n')
             for field in ('password','credential','keyPass','source'):q.pop(field,None)
-            with s.makefile('rb') as stream: answer=json.loads(stream.readline(13*1024*1024 if q['op'] in ('export','restore','preview','clients_preview') else 500000))
+            # A dashboard load and a successful policy save both return the lists.
+            bulk=q['op'] in ('state','domains','domain_normalize','export','restore','preview','clients_preview')
+            with s.makefile('rb') as stream: answer=json.loads(stream.readline(13*1024*1024 if bulk else 500000))
         # Router-wide counts are for the local diagnostic tool only.
         if q['op'] in ('keenetic_test','keenetic_store'):
             answer.pop('lists',None)

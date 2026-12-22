@@ -118,13 +118,18 @@
 	}
 	class MissingReply extends Error {}
 	class RouteConflict extends Error {}
+	const transferTooLarge='Размер запроса превышает 12 МиБ. Уменьшите объём данных.'
 	async function api(data,path='/api/manage',signal){
-		const r=await fetch(path,{signal,method:'POST',mode:'same-origin',referrerPolicy:'strict-origin',redirect:'error',headers:{'Content-Type':'application/json','X-MP':'1'},body:JSON.stringify({...data,rev:db?.rev})})
+		const body=JSON.stringify({...data,rev:db?.rev})
+		if(path==='/api/transfer'&&body.length>4*1024*1024&&new Blob([body]).size>12*1024*1024)throw Error(transferTooLarge)
+		const r=await fetch(path,{signal,method:'POST',mode:'same-origin',referrerPolicy:'strict-origin',redirect:'error',headers:{'Content-Type':'application/json','X-MP':'1'},body})
 			.catch(e=>{
 				if(signal?.aborted)throw e
 				throw new MissingReply('Связь с панелью прервалась.')
 			})
 		if(r.status===401){unsaved=null;location.replace('/#login');throw Error('Войдите снова.')}
+		// nginx can reject the body before the panel can return JSON.
+		if(r.status===413)throw Error(path==='/api/transfer'?transferTooLarge:'Запрос слишком большой. Уменьшите объём данных.')
 		if(r.status===429)throw Error('Слишком много запросов. Повторите чуть позже.')
 		const ResponseError=r.ok||r.status>=500?MissingReply:Error
 		if(!r.headers.get('Content-Type')?.includes('application/json'))throw new ResponseError('Служба недоступна. Проверьте состояние ещё раз.')
@@ -2816,6 +2821,10 @@
 			const exclusive=!clear&&setting('Эксклюзивный маршрут',base.exclusive,
 				'С галочкой Keenetic направляет трафик к адресам из списков MyProxy только через VPN «'+base.title+'». Если VPN отключится, эти адреса станут недоступны.',
 				'Без галочки при сбое VPN трафик может пойти напрямую через провайдера.')
+			if(!clear&&base.alternate===null){
+				exclusive.disabled=true
+				body.append(txt('Сначала завершите прерванную синхронизацию. Затем можно будет изменить режим маршрута.','mp-info'))
+			}
 			const auto=!clear&&setting('Автосинхронизация',state.auto,
 				'Как только вы сохраните списки или правила, MyProxy обновит свои списки и маршруты на Keenetic.',
 				'При первой синхронизации MyProxy попросит Keenetic определить IP всех доменов. Дальше проверяются только новые имена. Карточку можно закрыть. Если после повторной проверки IP в списке Keenetic не появился, домен попадёт в счётчик «без адреса».',
@@ -2837,7 +2846,7 @@
 			},clear?'Удаляю списки и маршруты…':'Запускаю синхронизацию…'),'mp-mainbtn'+(clear?' mp-danger-fill':''))
 			function refresh(){
 				if(!clear){
-					plan=exclusive.checked===base.exclusive?base:{...base,...base.alternate}
+					plan=exclusive.checked===base.exclusive||!base.alternate?base:{...base,...base.alternate}
 					summary()
 				}
 				warning.hidden=!plan.changed&&!auto.checked
@@ -3087,6 +3096,7 @@
 		const clients=routeClients.map(c=>[c.ref,c.name+' · '+c.address+(c.paused||(!c.serverId&&!unavailable(c))?' · заблокирован':!c.serverId?' · нет обычного выхода':'')])
 		const outputsFor=t=>t&&!serverIds(t).length&&!targets.some(([k])=>t===k)?[...targets,[t,routeLabel(t)]]:targets
 		const group=id=>d.lists.find(g=>g.id===id)
+		const listLimit=10_000, entryCount=n=>n.toLocaleString('ru-RU')
 		const isIP=v=>/^(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:\/(?:[0-9]|[12][0-9]|3[0-2]))?$/.test(v)
 		const clientLabel=ref=>!ref?'Все клиенты':clients.find(([id])=>id===ref)?.[1]||'Нет клиента · правило не действует'
 		// A committed active direct route already required explicit approval on
@@ -3129,39 +3139,114 @@
 			const name=input('Название списка',g?.name||'','text',50)
 			name.placeholder='Microsoft'
 			const raw=control('Домены, IPv4 или подсети',make('textarea','mp-domains'))
-			raw.value=g?.domains.join('\n')||''
+			const original=g?.domains.join('\n')||''
+			raw.value=original
 			raw.placeholder='microsoft.com\n1.1.1.1\n1.0.0.0/24'
-			raw.rows=7;raw.maxLength=120000;raw.spellcheck=false;raw.autocapitalize='none';raw.autocomplete='off'
-			const count=txt('')
-			fields.append(count)
-			const tokens=()=>[...new Set(raw.value.trim().toLowerCase().split(/[\s,;]+/).filter(Boolean).map(v=>isIP(v)?v.replace(/\/32$/,''):v.replace(/\.$/,'')))]
+			// maxlength silently truncates a pasted list, sometimes in the middle of a name.
+			raw.rows=7;raw.spellcheck=false;raw.autocapitalize='none';raw.autocomplete='off'
+			const count=make('span')
+			const help=bt('',()=>{
+				const box=make('div','mp-ip-body')
+				box.append(make('p','','Разделяйте адреса переносами строк, пробелами, запятыми или точками с запятой.'),
+					make('p','','Домен, IPv4 или подсеть занимают по одной записи. Повторы внутри списка убираются. В разных списках один и тот же адрес учитывается в каждом.'),
+					make('p','','Одним списком могут пользоваться несколько правил. Число клиентов на лимит записей не влияет.'))
+				showHelp('Как считаются записи',box)
+			},'mp-ip-question')
+			help.append(make('span','','?'))
+			help.setAttribute('aria-label','Как считаются записи')
+			help.setAttribute('aria-haspopup','dialog')
+			fields.append(row(count,help))
+			const other=d.lists.reduce((sum,v)=>sum+(v===g?0:v.domains.length),0)
 			const sub=toggle('Включать поддомены','Для microsoft.com подойдут и login.microsoft.com, и a.b.microsoft.com.',g?.subdomains??true)
-			const changed=()=>name.value!==(g?.name||'')||raw.value!==(g?.domains.join('\n')||'')||sub.checked!==(g?.subdomains??true)
+			const tokens=()=>[...new Set(raw.value.trim().toLowerCase().split(/[\s,;]+/).filter(Boolean).map(v=>isIP(v)?v.replace(/\/32$/,''):v.replace(/\.$/,'')))]
+			const changed=()=>name.value!==(g?.name||'')||raw.value!==original||sub.checked!==(g?.subdomains??true)
 			unsaved=()=>dirty()||changed()
 			el('back').onclick=()=>{if(!changed()||confirm('Выйти без сохранения изменений списка?'))home()}
 			const ipHint=txt('Правило охватит все сайты на этом IP или в подсети. Для одного адреса укажите, например, 1.1.1.1 без маски.','mp-readout')
 			fields.append(ipHint)
-			raw.oninput=()=>{
+			function showCount(here){
+				count.textContent='В списке — '+entryCount(here)+' · Всего — '+entryCount(other+here)+' из '+entryCount(listLimit)
+				count.className=other+here>listLimit?'mp-error':'mp-info'
+			}
+			// Use the routing engine's IDNA normalisation for both the counter
+			// and the draft. A browser may encode the same name differently.
+			let draft,timer
+			function finishCount(item){
+				item.domains=item.names.size?[...new Set(item.entries.map(v=>item.names.get(v)??v))]:item.entries
+				if(item===draft)showCount(item.domains.length)
+				return item.domains
+			}
+			async function resolveNames(item){
+				// Recheck only new IDNs and wildcards. The transfer endpoint is
+				// rate limited and is also used to save the entire policy.
+				const missing=item.special.filter(v=>!item.names.has(v))
+				for(let start=0;start<missing.length;start+=listLimit){
+					const batch=missing.slice(start,start+listLimit)
+					const data={op:'domain_normalize',domains:batch,subdomains:item.subdomains}
+					const path=new Blob([JSON.stringify(data)]).size<12000?'/api/manage':'/api/transfer'
+					const result=await api(data,path,item.request.signal)
+					if(!Array.isArray(result.domains)||result.domains.length!==batch.length)
+						throw new MissingReply('Ответ панели получен не полностью.')
+					batch.forEach((v,i)=>item.names.set(v,result.domains[i]))
+				}
+				return finishCount(item)
+			}
+			async function normalize(item){
+				if(item.domains)return item.domains
+				item.pending??=resolveNames(item)
+				try{
+					return await item.pending
+				}catch(e){
+					if(item===draft&&raw.isConnected){
+						count.textContent=e.message
+						count.className='mp-error'
+					}
+					throw e
+				}finally{item.pending=null}
+			}
+			raw.oninput=sub.onchange=()=>{
+				clearTimeout(timer)
+				draft?.request.abort()
 				const entries=tokens(),addresses=entries.filter(isIP).length
-				count.textContent='Записей — '+entries.length+'. Вставьте список через пробел, запятую или с новой строки. Повторы уберём.'
+				const special=entries.filter(v=>/[^\x00-\x7f]/.test(v)||v.startsWith('*.'))
+				const names=new Map()
+				// Changing the mode does not change the spelling. Reject disabled
+				// wildcards locally, even if they were valid in the previous mode.
+				for(const v of special)if(draft?.names.has(v))names.set(v,draft.names.get(v))
+				const item=draft={entries,special,names,subdomains:sub.checked,request:new AbortController()}
 				sub.parentElement.hidden=!!addresses&&addresses===entries.length
 				ipHint.hidden=!addresses
+				if(!item.subdomains&&special.some(v=>v.startsWith('*.'))){
+					count.textContent='Для *. включите поддомены или укажите точное имя.'
+					count.className='mp-error'
+					return
+				}
+				if(names.size===special.length)return finishCount(item)
+				count.textContent='Считаю записи…'
+				count.className='mp-info'
+				timer=setTimeout(()=>{
+					if(raw.isConnected&&item===draft)normalize(item).catch(()=>{}) // reported in the counter
+				},500)
 			}
 			raw.oninput()
 			const used=d.rules.filter(r=>r.list===g?.id).length
 			if(used)detail('Изменения затронут все правила с этим списком. Их сейчас '+used+'.')
-			main(g?'Готово':'Добавить список',()=>{
-				const label=name.value.trim(),domains=tokens()
-				if(!label||!domains.length)return notice('error','Укажите название и хотя бы один домен, IPv4 или подсеть.')
+			main(g?'Готово':'Добавить список',()=>task(async()=>{
+				const label=name.value.trim(),item=draft
+				if(!label||!item.entries.length)return notice('error','Укажите название и хотя бы один домен, IPv4 или подсеть.')
 				if(d.lists.some(v=>v!==g&&v.name.toLowerCase()===label.toLowerCase()))return notice('error','Такой список уже есть.')
-				const bad=domains.find(v=>!isIP(v)&&(!v.includes('.')||/[:\/?#@\\]/.test(v)||(!sub.checked&&v.startsWith('*.'))))
+				const bad=item.entries.find(v=>!isIP(v)&&(!v.includes('.')||/[:\/?#@\\]/.test(v)||(!item.subdomains&&v.startsWith('*.'))))
 				if(bad)return notice('error','Проверьте «'+bad.slice(0,60)+'». Нужен домен, публичный IPv4 или подсеть IPv4 без https://, порта и пути.')
+				clearTimeout(timer)
+				const domains=await normalize(item)
+				if(item!==draft||!raw.isConnected)return
+				if(other+domains.length>listLimit)return notice('error','Во всех списках вместе доступно до '+entryCount(listLimit)+' записей.')
 				const id=g?.id||crypto.randomUUID().replaceAll('-','')
-				const entry={id,name:label,domains,subdomains:sub.checked}
+				const entry={id,name:label,domains,subdomains:item.subdomains}
 				if(g)Object.assign(g,entry)
 				else d.lists.push(entry)
 				home()
-			})
+			}))
 			if(g&&!used)fields.append(bt('Удалить список',()=>{d.lists=d.lists.filter(x=>x!==g);home()},'mp-danger'))
 			if(used)detail('Для удаления списка сначала удалите или переназначьте связанные правила.')
 		}

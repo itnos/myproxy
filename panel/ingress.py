@@ -583,7 +583,9 @@ def keenetic_session(url,token,operation):
                     expect(r.status!=403,'Роутер запретил чтение. Проверьте права токена и удалённый доступ.')
                     expect(r.status==200 and r.getheader('Content-Encoding','identity').lower()=='identity',
                            'Не удалось прочитать настройки Keenetic. Проверьте адрес и права токена.')
-                    limit=32768 if ping else 4*1024*1024
+                    # A full read includes both running and saved groups. During
+                    # replacement the running view can also include the old set.
+                    limit=32768 if ping else (KS_VIEW_BYTES if query==KS_VIEW_QUERY else 4*1024*1024)
                     data=r.read(limit+1)
                     expect(len(data)<=limit and r.length in (None,0),'Получен слишком большой или неполный ответ Keenetic.')
                     return json.loads(data)
@@ -598,10 +600,20 @@ def keenetic_session(url,token,operation):
 # Sync is deliberately separate from a connection check. Only the worker has
 # network access. The browser never supplies router commands, addresses or IDs.
 KS_LIMIT=300
+KS_SAVED_PARTS=64
+# Record old and new IDs until routes have been checked and saved. Only
+# an outstanding operation may use the extra slots, including on restore.
+KS_JOURNAL_PARTS=2*KS_SAVED_PARTS
+KS_VIEW_BYTES=12*1024*1024
+KS_VIEW_PATHS=[(view,section,tag) for view in ('rc','sc') for section,tag in
+               (('object-group','fqdn'),('dns-proxy','route'),('ip','policy'))]
+KS_VIEW_QUERY=[{'show':{view:{section:{tag:{}}}}} for view,section,tag in KS_VIEW_PATHS]
 KS_DNS_BATCH=3
 KS_BAD='Проверьте данные синхронизации Keenetic.'
 KS_CHANGED='Списки или маршруты изменились. Нужна повторная проверка.'
 KS_MANUAL='Список или маршрут MyProxy изменён вручную. Сверьте его в Keenetic. Перезапись остановлена.'
+
+class JournalFull(Stop):pass
 
 def ks_hash(value):
     return hashlib.sha256(json.dumps(value,sort_keys=True,separators=(',',':')).encode()).hexdigest()
@@ -614,8 +626,10 @@ def ks_validate(state):
     scope=state['scope']
     expect(valid('[0-9a-f]{16}',scope) and valid('Wireguard[0-9]{1,3}',state['interface']) and
            type(state['auto']) is type(state['hold']) is type(state.get('exclusive',True)) is bool and type(state['updated']) is int and
-           0<=state['updated']<10**11 and type(state['parts']) is dict and len(state['parts'])<=64 and
+           0<=state['updated']<10**11 and type(state['parts']) is dict and
            (not state['pending'] or valid('[a-f0-9]{64}',state['pending'])) and type(state['pending']) is str,KS_BAD)
+    expect(len(state['parts'])<=(KS_JOURNAL_PARTS if state['pending'] else KS_SAVED_PARTS),
+           'Слишком много списков в плане синхронизации Keenetic. Проверьте незавершённые изменения.')
     names=set()
     for k,v in state['parts'].items():
         expect(valid('mp-'+scope+'-[div][0-9]{2,6}',k) and type(v) is dict and
@@ -640,13 +654,11 @@ def ks_label(key):return ('MyProxyIP ' if key[20]=='v' else 'MyProxy ')+key[21:]
 
 def ks_read(call):
     """Read running and startup views, including references in other policies."""
-    paths=[(view,section,tag) for view in ('rc','sc') for section,tag in
-           (('object-group','fqdn'),('dns-proxy','route'),('ip','policy'))]
-    reply=call([{'show':{view:{section:{tag:{}}}}} for view,section,tag in paths])
+    reply=call(KS_VIEW_QUERY)
     msg='Keenetic не вернул полные списки и маршруты. Запись остановлена.'
-    expect(type(reply) is list and len(reply)==len(paths),msg)
+    expect(type(reply) is list and len(reply)==len(KS_VIEW_PATHS),msg)
     values=[]
-    for row,path in zip(reply,paths):
+    for row,path in zip(reply,KS_VIEW_PATHS):
         for key in ('show',*path):
             expect(isinstance(row,dict) and not row.get('error') and row.get('status')!='error' and key in row,msg)
             row=row[key]
@@ -736,6 +748,15 @@ def ks_split(wanted,old):
     # Keep stable slots and order. Do not temporarily exceed the editor limit.
     n=(len(wanted)+KS_LIMIT-1)//KS_LIMIT
     retained={k:[v for v in rows if v in wanted] for k,rows in old.items()}
+    # After a lost reply, an old group and its replacement can both contain
+    # the same addresses. Prefer groups that need no removals, then the
+    # largest ones. Assign each address to just one verified group.
+    occupied=set()
+    for k in sorted(old,key=lambda k:(len(retained[k])!=len(old[k]),-len(retained[k]),k)):
+        retained[k]=[v for v in retained[k] if v not in occupied]
+        occupied.update(retained[k])
+    # A fully duplicated slot must not displace an already staged group.
+    # Only selected slots contribute to coverage. Reassign any other rows.
     keys=sorted(old,key=lambda k:(-len(retained[k]),k))[:n]
     occupied={v for k in keys for v in retained[k]}
     rest=sorted(wanted-occupied)
@@ -915,6 +936,8 @@ def ks_plan(job,pair,interface,title):
                 no+=1
             desired[key]=values
             reserved.add(no)
+    # Check the final size before the first write, even if it fits the journal.
+    expect(len(desired)<=KS_SAVED_PARTS,'Слишком много списков для синхронизации с Keenetic.')
     adding,linking,trimming,unlinking,removing=[],[],[],[],[]
     pending={}
     parts=[]
@@ -946,6 +969,9 @@ def ks_plan(job,pair,interface,title):
         item['hashes']=list(dict.fromkeys(v['hashes']+item['hashes']))
     foreign=ks_parts(pair[0],pending,interface)[0]
     expect(ks_parts(pair[1],pending,interface)[0]==foreign,KS_CHANGED)
+    if len(pending)>KS_JOURNAL_PARTS:
+        raise JournalFull('Несколько замен прервались. Верните последние отправленные списки и завершите синхронизацию. '
+                          'Крайний вариант — «Удалить с Keenetic списки и маршруты MyProxy» и повторная синхронизация.')
     journal=ks_validate(dict(sync,pending=foreign,parts=pending,exclusive=exclusive))
     ticket=ks_hash([job['ref'],job['rev'],job['url'],job['address'],job['peer'],job['server'],job['sources'],
                     job['clear'],job['sync'],interface,exclusive,desired,pair])
@@ -976,8 +1002,12 @@ def ks_sync(call,job):
     report,journal,old,desired,steps=ks_plan(job,pair,interface,title)
     if not job.get('ticket'):
         if job.get('alternatives') and not job['clear']:
-            alternate=ks_plan(dict(job,exclusive=not report['exclusive']),pair,interface,title)[0]
-            report['alternate']={k:alternate[k] for k in ('parts','ticket','changed','exclusive')}
+            try:alternate=ks_plan(dict(job,exclusive=not report['exclusive']),pair,interface,title)[0]
+            except JournalFull:
+                # An optional change of mode must not block finishing a valid
+                # interrupted plan. Ownership and drift errors still abort.
+                report['alternate']=None
+            else:report['alternate']={k:alternate[k] for k in ('parts','ticket','changed','exclusive')}
         return dict(report=report,journal=journal)
     expect(report['canApply'] and job['ticket']==report['ticket'],KS_CHANGED)
     old_keys=set(old)

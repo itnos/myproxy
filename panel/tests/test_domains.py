@@ -1,5 +1,5 @@
 """Offline domain rule, session, lifecycle and restore tests. No download or system changes."""
-import json,os,secrets,sys,tempfile
+import io,json,os,secrets,sys,tempfile
 from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
@@ -10,6 +10,106 @@ def reject(fn,*args):
     try:fn(*args)
     except (N.DomainError,C.Reject):return
     raise AssertionError('Expected rejection')
+
+def draft_checks():
+    names=['пример.рф','xn--e1afmkfd.xn--p1ai','*.ПРИМЕР.РФ.','faß.de','fass.de',
+           '1.1.1.1/32','1.1.1.1','1.0.0.0/24']
+    expected=['xn--e1afmkfd.xn--p1ai']*3+['fass.de']*2+['1.1.1.1']*2+['1.0.0.0/24']
+    q=dict(op='domain_normalize',rev=1,subdomains=True,domains=names)
+    with C.busy,patch.object(N,'settings',side_effect=AssertionError('draft accessed state')), \
+            patch.object(N,'save',side_effect=AssertionError('draft saved')):
+        assert C.run(q)==dict(domains=expected)
+        reject(C.run,dict(q,subdomains=False))
+        reject(C.run,dict(q,subdomains=1))
+        reject(C.run,dict(q,domains='site.test'))
+        reject(C.run,dict(q,domains=[None]))
+        reject(C.run,dict(q,domains=['example.org']*10_001))
+        reject(C.run,dict(q,domains=['*.1.1.1.1']))
+        reject(C.run,dict(q,apply=True))
+        assert C.run(dict(q,domains=['*.example.org']))['domains']==['example.org']
+        reject(C.run,dict(q,domains=['*.example.org'],subdomains=False))
+        for sub in (True,False):
+            for wildcard in ('＊.example.org','*。example.org','＊。example.org'):
+                reject(C.run,dict(q,domains=[wildcard],subdomains=sub))
+    first=dict(id='a',name='Alias',subdomains=True,domains=names[:3])
+    second=dict(id='b',name='Other',subdomains=True,domains=[f's{i}.test' for i in range(9999)])
+    config=dict(lists=[first,second],enabled=False,default='block',unknown='block',rules=[])
+    mixed=N.domain_settings(dict(config,lists=[dict(first,domains=names)]))
+    assert mixed['lists'][0]['domains']==list(dict.fromkeys(expected))
+    assert [len(g['domains']) for g in N.domain_settings(config)['lists']]==[1,9999]
+    second['domains'].append('extra.test')
+    reject(N.domain_settings,config)
+    client=W.app.test_client()
+    for path in ('/api/manage','/api/transfer'):
+        def post(data,origin=W.ORIGIN):
+            return client.post(path,base_url=W.ORIGIN,headers={'Origin':origin,'X-MP':'1'},json=data)
+        assert post(q).status_code==401
+        with patch.object(W,'authorized',return_value=True),patch.object(W,'send_control',side_effect=C.run) as call:
+            assert post(q,'https://example.org').status_code==403
+            assert post(dict(q,config={})).status_code==400
+            assert post(dict(q,subdomains=1)).status_code==400
+            assert post(dict(q,domains='invalid')).status_code==400
+            assert not call.called
+            assert post(q).get_json()==dict(domains=expected)
+            call.reset_mock()
+            over=post(dict(q,domains=['a'*(12*1024*1024 if path.endswith('transfer') else 12288)]))
+            assert over.status_code==413 and not call.called
+            assert ('12 МиБ' in over.get_json()['error'])==path.endswith('transfer')
+    print('PASS draft IDNA, wildcard and IP normalisation, aggregate limit, authorization, 413')
+
+def large_lists(st):
+    # Repeating the list for each recipient would exceed the old JSON budget.
+    suffix='.'+'a'*42+'.'+'b'*38+'.example.org'
+    names=[f's{i:05d}'+suffix for i in range(9_998)]
+    values=[*names,'1.1.1.1','1.0.0.0/24']
+    group=dict(id='big',name='Large',subdomains=True,domains=values)
+    peers={f'10.8.1.{i}':('CZ-Client',f'{i:024x}') for i in range(1,22)}
+    rules=[dict(list='big',target='node:1',client='')]
+    rules.extend(dict(list='big',target='node:2',client=f'{i:024x}') for i in range(1,21))
+    policy=dict(enabled=True,default='block',unknown='block',lists=[group],rules=rules)
+    assert N.domain_settings(dict(policy,lists=[dict(group,domains=[
+        *values,'*.'+names[-1].upper()+'.','1.1.1.1/32'])]))==policy
+    extra=dict(group,id='more',name='More',domains=[names[-1]])
+    over=dict(policy,lists=[group,extra])
+    reject(N.domain_settings,over)
+    reject(N.domain_settings,dict(policy,lists=[dict(group,domains=[*values,'extra.test'])]))
+    state=dict(st,domainRouting=policy)
+    plan=N.SwitchPlan(True)
+    raw,allowed,_=N.domain_config(state,peers,plan)
+    assert plan.metered and len(allowed)==21
+    model=json.loads(plan.compile(raw))
+    assert N.panel_routes(model,'8.8.4.4',plan=plan)
+    assert json.dumps(model).count(names[-1])==1
+    raw=N.domain_config(state,peers)[0]
+    route=json.loads(raw)['route']
+    assert route['rule_set']==[dict(tag='mp-list-big',type='inline',rules=[
+        dict(domain_suffix=names,ip_cidr=['1.1.1.1/32','1.0.0.0/24'])])]
+    refs=[r for r in route['rules'] if 'rule_set' in r]
+    assert len(refs)==21 and all(r['rule_set']=='mp-list-big' for r in refs)
+    assert [r['outbound'] for r in refs]==['exit2']*20+['exit1']
+    assert raw.count(names[-1])==1 and len(raw)<len(json.dumps(values))+20_000
+    assert 'rule_set' not in json.loads(N.domain_config(dict(state,domainRouting=dict(policy,
+        rules=[dict(r,enabled=False) for r in rules])),peers)[0])['route']
+    binary=os.environ.get('MYPROXY_TEST_SING_BOX')
+    if binary:
+        import subprocess
+        exe=Path(binary).resolve()
+        subprocess.run([str(exe),'check','-c','stdin'],input=raw.encode(),check=True,timeout=20)
+        for i,host,address,want in [(1,'sub.'+names[-1],'8.8.8.8','exit2'),
+                                   (21,names[0],'8.8.8.8','exit1'),
+                                   (1,'other.test','1.0.0.9','exit2'),
+                                   (21,'other.test','1.1.1.1','exit1'),
+                                   (1,'other.test','1.0.1.0','block'),
+                                   (1,'not'+names[-1],'8.8.8.8','block')]:
+            first=('HEAD / HTTP/1.1\r\nHost: '+host+'\r\nConnection: close\r\n\r\n').encode()
+            assert N.probe_selection(exe,route['rules'],f'10.8.1.{i}/32',address,80,first,route['rule_set'])==want
+        exact=dict(policy,lists=[dict(group,subdomains=False)])
+        route=json.loads(N.domain_config(dict(st,domainRouting=exact),peers)[0])['route']
+        for host,want in [(names[0],'exit2'),('sub.'+names[0],'block')]:
+            first=('HEAD / HTTP/1.1\r\nHost: '+host+'\r\nConnection: close\r\n\r\n').encode()
+            assert N.probe_selection(exe,route['rules'],'10.8.1.1/32','8.8.8.8',80,first,route['rule_set'])==want
+    print('PASS 10 000 mixed records, 21 references, single definition, panel and metering',len(raw),'bytes')
+    return policy
 
 def rule_recipients(st,peers,one,two):
     shared=dict(list='site',client='',target='node:2')
@@ -22,7 +122,9 @@ def rule_recipients(st,peers,one,two):
         assert N.domain_decision(d,one,'www.example.org')==('node:1','Example')
         assert N.domain_decision(d,two,'www.example.org')==('node:2','Example')
         raw=N.domain_config(dict(st,domainRouting=d),peers)[0]
-        routed=[v for v in json.loads(raw)['route']['rules'] if 'domain_suffix' in v]
+        route=json.loads(raw)['route']
+        assert route['rule_set']==[dict(type='inline',tag='mp-list-site',rules=[dict(domain_suffix=['example.org'])])]
+        routed=[v for v in route['rules'] if v.get('rule_set')=='mp-list-site']
         assert routed[0]['source_ip_cidr']==['10.8.1.1/32']
         assert [v['outbound'] for v in routed]==['exit1','exit2']
         for duplicate in (shared,personal):
@@ -83,10 +185,12 @@ def ip_lists(d,one,two,st,peers):
     raw,_,_=N.domain_config(dict(st,domainRouting=config),peers)
     rules=json.loads(raw)['route']['rules']
     assert rules[0]['port']==53
-    r=next(r for r in rules if 'ip_cidr' in r)
+    sets={v['tag']:v['rules'] for v in json.loads(raw)['route']['rule_set']}
+    r=next(r for r in rules if r.get('rule_set')=='mp-list-a')
     assert r['source_ip_cidr']==['10.8.1.1/32'] and r['outbound']=='exit2'
-    assert r['ip_cidr']==['1.1.1.1/32','1.0.0.0/24'] and r['domain_suffix']==['microsoft.com']
-    assert all('domain' not in r and 'domain_suffix' not in r for r in rules if r.get('ip_cidr')==['1.0.0.10/32'])
+    assert sets['mp-list-a']==[dict(ip_cidr=['1.1.1.1/32','1.0.0.0/24'],domain_suffix=['microsoft.com'])]
+    assert sets['mp-list-ip']==[dict(ip_cidr=['1.0.0.10/32'])]
+    assert sets['mp-list-b']==[dict(domain=['only.example'])]
     return dict(config,unknown='node:2')
 
 def http_policy(mixed,st,peers,one,two):
@@ -220,7 +324,7 @@ def panel_access(st,peers,one,two):
         assert exact==dict(network='tcp',port=443,ip_cidr=[address+'/32'])
         assert match=={k:v for k,v in rules[i+1].items() if k not in ('action','outbound')}
         assert rules[i+1]['action']=='route' and 'port' not in match
-    assert next(i for i,r in enumerate(rules) if r.get('domain_suffix') and r['action']=='reject')<next(
+    assert next(i for i,r in enumerate(rules) if r.get('rule_set')=='mp-list-site' and r['action']=='reject')<next(
         i for i,r in enumerate(rules) if r.get('outbound')=='panel')
     for disabled in (dict(st,paused=[one,two]),dict(st,nodes={'1':dict(disabled=True),'2':{}})):
         assert all(v is None for v in N.assignments(disabled,peers).values())
@@ -247,11 +351,11 @@ def route_checks(st,peers,one,two):
     # Включается на стенде. Копия sing-box соединяется только с локальными приёмниками.
     binary=os.environ.get('MYPROXY_TEST_SING_BOX')
     if binary:
-        rules=json.loads(N.domain_config(state,peers)[0])['route']['rules']
+        route=json.loads(N.domain_config(state,peers)[0])['route']
         for source,host,expected in [('10.8.1.1',q['host'],2),('10.8.1.2',q['host'],1),
                                      ('10.8.1.1','other.org',None),('10.8.1.1','8.8.8.8',N.DIRECT)]:
             first=('HEAD / HTTP/1.1\r\nHost: '+host+'\r\nConnection: close\r\n\r\n').encode()
-            tag=N.probe_selection(Path(binary).resolve(),rules,source+'/32','8.8.8.8',80,first)
+            tag=N.probe_selection(Path(binary).resolve(),route['rules'],source+'/32','8.8.8.8',80,first,route['rule_set'])
             assert N.probe_target(tag,'8.8.8.8',80,first)==expected
     web=W.app.test_client()
     def check(body,origin=W.ORIGIN):
@@ -306,6 +410,7 @@ def route_checks(st,peers,one,two):
             result=C.run(q)
             assert result['outcome']==want and result['saved']['target']=='node:2'
             assert 'config' not in result and call.call_args.kwargs['identity']=='10.8.1.1/32'
+            assert call.call_args.kwargs['rule_sets']==json.loads(raw)['route']['rule_set']
         call.side_effect=[{}]
         assert C.run(q)['issue']=='dns'
         call.side_effect=[dns,dict(outcome='blocked',actual='block')]
@@ -323,6 +428,7 @@ def route_checks(st,peers,one,two):
     print('PASS сверка маршрута, права, DNS, блокировка, смена ревизии и отсутствие ложного подтверждения')
 
 def main():
+    draft_checks()
     one,two,blocked='a'*24,'b'*24,'c'*24
     peers={'10.8.1.1':('CZ-Alex',one),'10.8.1.2':('CZ-Test',two),'10.8.1.3':('ZZ-New',blocked)}
     st=dict(nodes={'1':{},'2':{}},routingVersion=2,rules=dict(CZ='1',IL='2'),default='1',rev=9)
@@ -361,8 +467,7 @@ def main():
     reject(N.domain_settings,dict(d,rules=d['rules']*2))
     reject(N.domain_settings,dict(d,rules=[dict(d['rules'][0],target='shell')]))
     reject(N.domain_settings,dict(d,rules=[dict(d['rules'][0],list='x')]))
-    big=dict(d,lists=[dict(d['lists'][0],domains=[str(i)+'.example.org' for i in range(2000)])],rules=d['rules'][:1])
-    assert len(N.domain_settings(big)['lists'][0]['domains'])==2000
+    big=large_lists(st)
     on=dict(d,enabled=True)
     raw,allowed,direct=N.domain_config(dict(st,domainRouting=on),peers)
     assert direct and set(allowed)=={'10.8.1.1','10.8.1.2'}
@@ -372,7 +477,7 @@ def main():
     raw,allowed,direct=N.domain_config(dict(st,nodes={'1':{}},domainRouting=dict(on,default='direct'),paused=[two]),peers)
     assert list(allowed)==['10.8.1.1']
     rules=json.loads(raw)['route']['rules']
-    assert next(r for r in rules if 'domain_suffix' in r)['action']=='reject'
+    assert next(r for r in rules if r.get('rule_set')=='mp-list-a')['action']=='reject'
     assert rules[-1]==dict(action='reject',method='drop')
     with tempfile.TemporaryDirectory() as root:
         N.ROOT=Path(root);N.CONF=N.ROOT/'routes.json'
@@ -425,6 +530,12 @@ def main():
             assert view==dict(target='node:1',name=None,confirmed='direct',saved=dict(target='block',name=None,confirmed='block'))
             assert N.settings()['domainRouting']==on
             assert C.run(dict(actual,config=dict(revised,unknown='direct')))['target']=='direct'
+            before=N.CONF.read_bytes()
+            apply.reset_mock();fetch.reset_mock()
+            group=big['lists'][0]
+            over=dict(big,lists=[dict(group,domains=[*group['domains'],'extra.test'])])
+            reject(C.run,dict(q,rev=11,config=over))
+            assert N.CONF.read_bytes()==before and not apply.called and not fetch.called
             print('PASS saved vs draft comparison, disabled status and unchanged files')
         with patch.object(N,'B',Path(root)),patch.object(N,'cmd') as fake,patch.object(N.os,'uname') as machine:
             machine.return_value.machine='x86_64'
@@ -444,6 +555,16 @@ def main():
         assert request(p).status_code==200
         assert request(dict(p,destination='1.1.1.1')).status_code==200
         assert request(dict(q,destination='1.1.1.1')).status_code==400
+    # Exercise the response framing too. A truncated successful save made the
+    # panel report a failure, and a truncated state prevented the next login.
+    with patch.object(W,'authorized',return_value=True),patch.object(W.socket,'socket') as socket:
+        conn=socket.return_value.__enter__.return_value
+        for op,field in [('domains','config'),('state','domainRouting')]:
+            reply=json.dumps({field:big}).encode()+b'\n'
+            conn.makefile.return_value=io.BytesIO(reply)
+            if op=='domains':response=request(dict(q,config=big))
+            else:response=client.post('/api/manage',json=dict(op=op),base_url=W.ORIGIN,headers={'Origin':W.ORIGIN,'X-MP':'1'})
+            assert response.status_code==200 and response.get_json()[field]==big
     import test_settings
     with tempfile.TemporaryDirectory() as root:
         original,events,_,_=test_settings.fixture(Path(root))

@@ -139,7 +139,7 @@ def api(root):
     rows=T.open_xray(st);saved=link(a)
     model=json.loads(N.xray_config(st,rows)[0])
     assert len(model['inbounds'][0]['users'])==2
-    rules=[r for r in model['route']['rules'] if r.get('domain_suffix')]
+    rules=[r for r in model['route']['rules'] if r.get('rule_set')=='mp-list-test']
     assert rules[0]['auth_user']==[a] and rules[0]['outbound']=='exit3'
     assert rules[1]['auth_user']==sorted(rows) and rules[1]['outbound']=='exit1'
     for ref,code in [(cz,'3'),(il,'1')]:
@@ -157,7 +157,7 @@ def api(root):
             (N.domain_config(sample,N.read_peers())[0],'source_ip_cidr',addr+'/32','10.8.1.1/32'),
             (N.xray_config(sample,rows)[0],'auth_user',a,b)
         ]:
-            matches=[r for r in json.loads(raw)['route']['rules'] if r.get('domain_suffix')]
+            matches=[r for r in json.loads(raw)['route']['rules'] if r.get('rule_set')=='mp-list-test']
             assert matches[0][field]==[left] and matches[0]['outbound']=='exit3'
             assert matches[1][field]==[right] and matches[1]['outbound']=='exit'+str(server)
             assert all(r['action']=='reject' for r in matches[2:]) and len(matches)>2
@@ -183,7 +183,7 @@ def api(root):
     def routed():
         now=N.settings()
         cfg=json.loads(N.xray_config(now,T.open_xray(now))[0])
-        return [r for r in cfg['route']['rules'] if r.get('domain_suffix')]
+        return [r for r in cfg['route']['rules'] if r.get('rule_set')=='mp-list-test']
     assert routed()[0]['auth_user']==sorted([a,other])
     assert len(N.settings()['domainRouting']['rules'])==2
     assert link(other)!=link(a)
