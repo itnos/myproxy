@@ -232,6 +232,28 @@ def test(base):
     clock[0]=6
     record([1,2]);stage(['1/1','2/2'])
     original=st
+    with patch.object(N,'health',N.ExitHealth()):
+        for n in (1,2):N.health.record(n,st['nodes'][str(n)],True)
+        shared=dict(list='web',client='',target='node:2')
+        isolated=dict(policy,default='node:2',unknown='block',
+                      lists=[dict(id='web',name='Web',subdomains=True,domains=['example.org'])],rules=[shared])
+        st=N.with_skip_common(dict(original,domainRouting=isolated),'CZ',True)
+        stage(['1/1','2/2'])
+        isolated['rules']=[shared,dict(shared,client='a'*24)]
+        stage(['2/1','2/2'])
+        # Проверка DNS на первом сервере не проходит, а HTTP работает.
+        # Вне группы резерв запрещён, внутри неё меняется только DNS.
+        with patch.object(N,'dns_health',N.ExitHealth(lambda:0)),patch.object(N,'_applied',{}):
+            record([2])
+            st=N.with_skip_common(dict(original,domainRouting=dict(policy,dns={'mode':'auto'})),'CZ',True)
+            stage([None,'2/2'])
+            st=dict(st,rules={'CZ':'chain:1,2','IL':'2'})
+            stage(['1/2','2/2'])
+            record([1,2])
+            stage(['1/1','2/2'])
+            print('PASS Xray, изоляция и резерв DNS без смены сервера HTTP',flush=True)
+        st=original
+    print('PASS Xray, выход без общих правил и персональное исключение при прежнем DNS',flush=True)
     st=N.with_exit(N.with_exit(st,'a'*24,'IL'),'b'*24,'CZ')
     stage(['2/2','1/1'],'2/2')
     st=N.with_exit(N.with_exit(st,'a'*24,None),'b'*24,None)

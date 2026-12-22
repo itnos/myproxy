@@ -186,6 +186,46 @@
 		editor.scrollTop=0
 		return editorFields
 	}
+	function detailDialog(closeLabel){
+		const dialog=make('dialog','mp-sync-detail')
+		const heading=make('div','mp-editor-head')
+		const title=make('h2'),close=bt('',()=>dialog.close(),'mp-editor-icon')
+		close.append(icon('close'))
+		close.setAttribute('aria-label',closeLabel)
+		title.id='mpl-sync-detail-title'
+		dialog.setAttribute('aria-labelledby',title.id)
+		heading.append(title,close)
+		dialog.append(heading)
+		dialog.addEventListener('close',()=>dialog.remove())
+		dialog.onclick=e=>{
+			if(e.target!==dialog)return
+			const r=dialog.getBoundingClientRect()
+			if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)dialog.close()
+		}
+		root.append(dialog)
+		return {dialog,title}
+	}
+	function optionHelp(label,...paragraphs){
+		const help=bt('',()=>{
+			const {dialog,title}=detailDialog('Закрыть подсказку')
+			dialog.classList.add('mp-sync-help')
+			title.textContent=label
+			for(const text of paragraphs)dialog.append(make('p','',text))
+			dialog.showModal()
+		},'mp-ip-question')
+		help.type='button'
+		help.setAttribute('aria-label','Подсказка · '+label)
+		help.setAttribute('aria-haspopup','dialog')
+		help.append(make('span','','?'))
+		return help
+	}
+	function optionWithHelp(parent,label,enabled,...paragraphs){
+		const line=make('div')
+		const box=toggle(label,'',enabled,line)
+		line.append(optionHelp(label,...paragraphs))
+		parent.append(line)
+		return box
+	}
 	function editorButtons(save,back){
 		const group=make('div','mp-editor-buttons')
 		group.append(bt(back?'Назад':'Отмена',back||closeEditor,'mp-editor-cancel'),save)
@@ -261,6 +301,8 @@
 	}
 	const exits=()=>Object.entries(db.exitProfiles)
 	const exitName=id=>id===''?'По умолчанию':db.exitProfiles[id]?.name||'Выход не найден'
+	const skipCommon=(id,state=db)=>state.skipCommonRules?.includes(id)??false
+	const exitPolicy=id=>skipCommon(id)?' · Без общих правил':''
 	const exitTarget=id=>id===''?db.default:db.rules[id]
 	const sourceLabel=c=>c.manual?'Вручную':c.exitId?'По префиксу '+db.exitProfiles[c.exitId].prefix+'-':'Автоматически'
 	// Пример для ещё не сохранённого имени. Текущие назначения приходят от службы.
@@ -297,6 +339,7 @@
 			if(!id)name.append(icon('pin'))
 			name.append(make('strong','',exitName(id)))
 			if(profile.prefix)name.append(make('small','mp-prefix-code',profile.prefix+'-'))
+			if(skipCommon(id))name.append(make('small','mp-prefix-code','Без общих правил'))
 			const path=make('span','mp-exit-path'),key=exitTarget(id)
 			const current=currentGateway(key,id),ids=gatewayIds(key)
 			for(const sid of ids){
@@ -1549,9 +1592,18 @@
 				{id:ids.length?Number(ids[0]):null,confirm:confirmations[ids[0]]||null}
 		}}
 	}
+	function commonRulesOption(body,id){
+		const options=make('div','mp-sync-options')
+		body.append(options)
+		return optionWithHelp(options,'Не использовать общие правила',skipCommon(id),
+			'Для каждого клиента этого выхода действуют только его персональные правила для сайтов и IP. Общие правила, включая блокировки, не учитываются.',
+			'Остальной трафик идёт через этот выход даже в режиме «Напрямую». Для резерва DNS можно использовать только серверы этого выхода. Если ни один из них не отвечает, сайты по имени могут не открыться.',
+			'Настройка действует для Amnezia и Xray. Списки на Keenetic остаются прежними.')
+	}
 	function editDefault(){
 		const body=openEditor('Выход по умолчанию','Для клиентов без подходящего префикса и тех, кому этот выход назначен вручную.')
 		const selection=gatewayEditor(db.default,true,update)
+		const skip=commonRulesOption(body,'')
 		const affected=defaultClients()
 		const preview=txt('','mp-info')
 		preview.setAttribute('role','status')
@@ -1562,7 +1614,7 @@
 			preview.classList.toggle('mp-block',!selection.value())
 		}
 		update()
-		editorButtons(bt('Сохранить и применить',()=>applyEditor({op:'default',...selection.request()},'Выход по умолчанию сохранён.'),'mp-mainbtn'))
+		editorButtons(bt('Сохранить и применить',()=>applyEditor({op:'default',skipCommonRules:skip.checked,...selection.request()},'Выход по умолчанию сохранён.'),'mp-mainbtn'))
 	}
 	function editExit(id=null,server=null){
 		const old=db.exitProfiles[id]
@@ -1583,11 +1635,12 @@
 		const example=make('small','mp-mini')
 		example.id='mpl-exit-example'
 		code.parentElement.append(example)
+		const skip=commonRulesOption(body,id)
 		const hint=txt('','mp-info')
 		hint.setAttribute('role','status')
 		let affected=[]
 		const save=bt('Сохранить и применить',()=>{
-			applyEditor({op:'exit_save',exitId:id,name:name.value.trim(),prefix:prefix(code.value),affected,...selection.request()},'Выход сохранён.')
+			applyEditor({op:'exit_save',exitId:id,name:name.value.trim(),prefix:prefix(code.value),skipCommonRules:skip.checked,affected,...selection.request()},'Выход сохранён.')
 		},'mp-mainbtn')
 		function show(){
 			const p=prefix(code.value)
@@ -1689,7 +1742,8 @@
 			note.hidden=save.disabled
 			const message=choice===null?'При смене имени выход определится заново.':choice===''?
 				'Общий выход сохранится даже при совпадении префикса.':'Выбранный выход важнее префикса и сохранится при смене имени.'
-			note.textContent=message+(c.paused?' Пауза и правила для сайтов сохранятся.':' Правила для сайтов сохранятся.')
+			note.textContent=message+(c.paused?' Пауза сохранится.':'')+(skipCommon(choice??c.autoExit)?
+				' Для сайтов действуют только персональные правила.':' Правила для сайтов сохранятся.')
 		}
 		function radio(key,name,description){
 			const label=make('label','mp-exit-radio')
@@ -1703,9 +1757,9 @@
 		const automatic=c.autoExit,code=db.exitProfiles[automatic]?.prefix
 		const label=exitName(automatic),server=exitServerName(automatic)
 		const suffix=label===server||label.endsWith(' · '+server)?'':' · '+server
-		radio(null,'Автоматически',(code?'Префикс '+code+'- → ':'')+label+suffix)
+		radio(null,'Автоматически',(code?'Префикс '+code+'- → ':'')+label+suffix+exitPolicy(automatic))
 		options.append(make('div','mp-editor-label','Назначить вручную'))
-		for(const [id,name] of exitOptions())radio(id,name,exitServerName(id))
+		for(const [id,name] of exitOptions())radio(id,name,exitServerName(id)+exitPolicy(id))
 		body.append(options,note)
 		if(db.domainRouting?.enabled)body.append(txt('При смене выхода соединения других клиентов могут ненадолго прерваться.'))
 		editorButtons(save)
@@ -2304,7 +2358,7 @@
 			const id=manual?(c?c.exitId:choice.value):autoExit(name.value)
 			const dest=gatewayLabel(exitTarget(id))
 			if(choice)choice.options[0].textContent='Автоматически · '+exitName(autoExit(name.value))
-			view.textContent=!name.value.trim()?'Укажите имя, чтобы увидеть маршрут.':(c?.paused?'На паузе. После включения · ':'')+(manual?'Вручную · ':'Автоматически · ')+exitName(id)+' → '+dest
+			view.textContent=!name.value.trim()?'Укажите имя, чтобы увидеть маршрут.':(c?.paused?'На паузе. После включения · ':'')+(manual?'Вручную · ':'Автоматически · ')+exitName(id)+' → '+dest+exitPolicy(id)
 			view.classList.toggle('mp-block',!!name.value.trim()&&dest==='Блокировка')
 		}
 		name.oninput=show;show()
@@ -2574,39 +2628,6 @@
 			followDns()
 		}
 		const open=()=>openEditor('Роутер Keenetic',c.name+' · '+c.address)
-		function syncDialog(closeLabel){
-			const dialog=make('dialog','mp-sync-detail')
-			const heading=make('div','mp-editor-head')
-			const title=make('h2'),close=bt('',()=>dialog.close(),'mp-editor-icon')
-			close.append(icon('close'))
-			close.setAttribute('aria-label',closeLabel)
-			title.id='mpl-sync-detail-title'
-			dialog.setAttribute('aria-labelledby',title.id)
-			heading.append(title,close)
-			dialog.append(heading)
-			dialog.addEventListener('close',()=>dialog.remove())
-			dialog.onclick=e=>{
-				if(e.target!==dialog)return
-				const r=dialog.getBoundingClientRect()
-				if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)dialog.close()
-			}
-			root.append(dialog)
-			return {dialog,title}
-		}
-		function syncHelp(label,...paragraphs){
-			const help=bt('',()=>{
-				const {dialog,title}=syncDialog('Закрыть подсказку')
-				dialog.classList.add('mp-sync-help')
-				title.textContent=label
-				for(const text of paragraphs)dialog.append(make('p','',text))
-				dialog.showModal()
-			},'mp-ip-question')
-			help.type='button'
-			help.setAttribute('aria-label','Подсказка · '+label)
-			help.setAttribute('aria-haspopup','dialog')
-			help.append(make('span','','?'))
-			return help
-		}
 		const removeLists='Удалить с Keenetic списки и маршруты MyProxy'
 		const removeToken='Удалить токен из MyProxy'
 		function routerMenu(body,details,status){
@@ -2623,7 +2644,7 @@
 				const line=make('div','mp-router-row')
 				const button=bt('',fn,'mp-router-action')
 				button.append(icon(glyph),make('span','',title))
-				line.append(button,syncHelp(title,...help))
+				line.append(button,optionHelp(title,...help))
 				menu.append(line)
 				return button
 			}
@@ -2722,7 +2743,7 @@
 			const entries=n=>n+' '+(n%10===1&&n%100!==11?'запись':n%10>=2&&n%10<=4&&(n%100<12||n%100>14)?'записи':'записей')
 			const actions={create:'Создать',update:'Обновить',remove:'Удалить',keep:'Без изменений'}
 			function details(source){
-				const {dialog,title}=syncDialog('Закрыть список')
+				const {dialog,title}=detailDialog('Закрыть список')
 				const subtitle=make('div','mp-info'),list=make('div','mp-sync-list'),footer=make('div','mp-sync-footer')
 				list.tabIndex=0
 				list.setAttribute('role','region')
@@ -2812,11 +2833,7 @@
 			const options=make('div','mp-sync-options')
 			if(!clear)body.append(options)
 			function setting(label,enabled,...paragraphs){
-				const line=make('div')
-				const box=toggle(label,'',enabled,line)
-				line.append(syncHelp(label,...paragraphs))
-				options.append(line)
-				return box
+				return optionWithHelp(options,label,enabled,...paragraphs)
 			}
 			const exclusive=!clear&&setting('Эксклюзивный маршрут',base.exclusive,
 				'С галочкой Keenetic направляет трафик к адресам из списков MyProxy только через VPN «'+base.title+'». Если VPN отключится, эти адреса станут недоступны.',
@@ -2921,7 +2938,7 @@
 		}
 		fields.lastElementChild.textContent+='\nВсего · ↓ '+traffic(c.downloadBytes)+' · ↑ '+traffic(c.uploadBytes)
 		fields.lastElementChild.style.whiteSpace='pre-line'
-		option('Основной выход',exitName(c.exitId)+' · '+sourceLabel(c),()=>chooseExit(c))
+		option('Основной выход',exitName(c.exitId)+' · '+sourceLabel(c)+exitPolicy(c.exitId),()=>chooseExit(c))
 		clientUsage(c)
 		option('Скачать конфиг','Для AmneziaVPN или роутера. Адрес и порт берутся из настроек.',()=>clientConfig(c))
 		keeneticOption(c)
@@ -3084,7 +3101,9 @@
 			row('Остальные сайты','Когда домен виден',policy.default)
 			body.append(list)
 		}
-		body.append(txt('Ручной выбор действует там, где используется основной выход клиента. Отдельные правила сайтов и блокировки сохраняются.','mp-editor-note'))
+		body.append(txt(db.skipCommonRules?.length?
+			'Для выходов с отметкой «Без общих правил» действуют только персональные правила клиентов.':
+			'Ручной выбор действует там, где используется основной выход клиента. Отдельные правила сайтов и блокировки сохраняются.','mp-editor-note'))
 		editorButtons(bt('Открыть маршрутизацию',()=>domainEditor({fromDashboard:true}),'mp-mainbtn'))
 	}
 	function domainEditor({saved='',showDns=false,fromDashboard=false,resume}={}){
@@ -3271,7 +3290,8 @@
 			help.append(make('summary','','Зачем это нужно?'),
 				txt('DNS находит IP сайта по его имени. Если DNS не отвечает, сайты могут не открываться даже при работающем VPN.'),
 				example,
-				txt('Одна настройка для всех клиентов. Резерв DNS меняет только путь запроса адреса. Сам сайт открывается по своим правилам. При изменении правил сайтов дублировать их здесь не нужно.'),
+				txt('Резерв DNS меняет только путь запроса адреса. Сам сайт открывается по своим правилам.'),
+				txt('Для выхода с отметкой «Без общих правил» в резерв DNS попадают только серверы этого выхода. Вручную можно выбрать часть из них. Если в списке нет подходящего резерва, DNS останется только на активном сервере.'),
 				behavior,
 				txt('Если все разрешённые выходы недоступны, запросы DNS блокируются. Напрямую с вашего сервера они не отправляются.'),
 				txt('Настройка действует для обычного DNS на порту 53 и для поиска адресов в Xray. На защищённый DNS в браузере или приложении (DoH и DoT) она не влияет.'))
@@ -3375,7 +3395,7 @@
 		// Only refresh a stale revision if the policy and the choices shown to
 		// the user still match. Traffic counters and router check times can vary.
 		function routeInputs(state){
-			return [state.domainRouting,state.default,state.rules,state.exitProfiles,state.clientExits,
+			return [state.domainRouting,state.default,state.rules,state.exitProfiles,state.clientExits,state.skipCommonRules,
 				state.dnsOrder,state.endpoint?.ip,
 				Object.entries(state.nodes).map(([id,n])=>[id,n.name,n.ip,n.uid,n.disabled]),
 				state.clients.map(c=>[c.ref,c.name,c.address,c.paused,c.exitId,c.manual])]
@@ -3617,11 +3637,16 @@
 				overlap.hidden=peers.length<2||!refs.includes(editing[0]?.client)
 				remove.hidden=!editing.length
 				remove.textContent=editing.length>1?'Удалить правила для '+editing.length+' клиентов':'Удалить правило'
+				const notices=[]
+				if(editing.length===1&&refs.length&&!refs.includes(editing[0].client))
+					notices.push('Это заменит правило для «'+clientLabel(editing[0].client)+'».')
+				if(!personal){
+					if(db.skipCommonRules?.length)notices.push('Правило не действует на выходах с отметкой «Без общих правил».')
+					if([...busy.values()].some(ruleOn))notices.push('Персональные правила клиентов сохраняют приоритет.')
+				}else if(!notices.length&&refs.length>1)notices.push('У каждого будет своё правило. Их можно менять отдельно.')
 				scope.textContent=full?'У всех клиентов уже есть персональные правила для этого списка. Нажмите на имя, чтобы посмотреть правило.':
 					refs.length>room?'Лимит — 256 правил. Можно добавить ещё '+room+'.':
-					editing.length===1&&refs.length&&!refs.includes(editing[0].client)?'Это заменит правило для «'+clientLabel(editing[0].client)+'».':
-					!personal&&[...busy.values()].some(ruleOn)?'У клиентов с включённым персональным правилом сохранится свой выход.':
-					personal&&refs.length>1?'У каждого будет своё правило. Их можно менять отдельно.':''
+					notices.join(' ')
 				scope.hidden=!scope.textContent
 				if(baseline!==undefined){
 					status.textContent=signature()!==baseline?'Изменения не сохранены.':''
@@ -3752,7 +3777,7 @@
 					columns.append(box)
 				}
 				const label=t=>t==='block'?'Блокировка':routeLabel(t)
-				const reference=r.saved?.name?'Список «'+r.saved.name+'»':isIP(r.host)?'Выход для IP':'Нет подходящего правила'
+				const reference=r.saved?.name?'Список «'+r.saved.name+'»':r.saved?.skipCommonRules?'Выход без общих правил':isIP(r.host)?'Выход для IP':'Нет подходящего правила'
 				column('По сохранённым правилам',target?label(r.saved.unavailable||target):'Нет данных',r.issue==='dns'?'Только по имени, IP неизвестен':target?reference:'')
 				column(different?'Выбор маршрутизатора':'Фактически',ok||different?label(r.actual):'Не подтверждено',
 					blocked?'Запрос остановлен':matched?'Ответ сайта · HTTP '+r.status:r.selected==='block'?'Соединение заблокировано':
@@ -3831,7 +3856,7 @@
 					const box=make('div','mp-route-result')
 					box.append(make('strong','',title))
 					const guarded=checkEch(policy)&&!info.off
-					const list=info.name?'Список «'+info.name+'»':''
+					const list=info.name?'Список «'+info.name+'»':info.skipCommonRules?'Выход без общих правил':''
 					function route(parent,target,chain,source='',proto=scheme){
 						const prefix=source?source+' → ':''
 						if(!guarded||target!=='direct'||proto==='http'){
@@ -4070,7 +4095,7 @@
 				block.setAttribute('aria-label',title)
 				const bar=make('div','mp-route-tools')
 				const heading=make('h3','',title)
-				if(!personal)heading.append(make('small','','Для всех клиентов'))
+				if(!personal)heading.append(make('small','',db.skipCommonRules?.length?'Для выходов с общими правилами':'Для всех клиентов'))
 				bar.append(heading)
 				if(!body.childElementCount)bar.append(add)
 				const grid=make('div','mp-rules')
@@ -4246,7 +4271,8 @@
 				unnamed.querySelector('#mp-route-unknown option[value=direct]').textContent=guarded?'Напрямую с проверкой ECH':'Напрямую с вашего сервера'
 				risk.textContent=safeIp?'HTTPS по IP без видимого имени пойдёт через основной шлюз клиента. Другие запросы могут выйти напрямую.':
 					'Напрямую пойдут и сайты без видимого домена. Они увидят IP вашего сервера.'
-				fallback.caption.textContent='Домен виден · '+short(d.default)+(guarded&&d.default==='direct'?' без ECH':'')+
+				fallback.caption.textContent=(db.skipCommonRules?.length?'Для выходов с общими правилами\n':'')+
+					'Домен виден · '+short(d.default)+(guarded&&d.default==='direct'?' без ECH':'')+
 					'\nHTTP по IP · '+short(d.confirmed)+'\n'+(safeIp?'HTTPS по IP · основной шлюз клиента\nПрочее · '+short(d.unknown):'HTTPS по IP и прочее · '+short(d.unknown))
 				refreshDns()
 				risk.hidden=d.unknown!=='direct'
@@ -4656,7 +4682,7 @@
 			const label=item=>item.name+(item.prefix?' · '+item.prefix+'-':'')
 			const name=same?label(prev):prev&&label(prev)!==label(v)?label(prev)+' → '+label(v):label(v)
 			const item=choice('rules',p,name,'',same?'same':old?'replace':'add',!old)
-			routes.push({...item,serverId,old})
+			routes.push({...item,serverId,old,id:p})
 		}
 		if(Object.keys(info.assignments||{}).length){
 			fields.append(make('h2','mp-divider','Основные выходы клиентов'))
@@ -4687,8 +4713,9 @@
 			resume=resumeChoice(info.routing,!!selected.resumeRouting)
 		}
 		fields.append(make('h2','mp-divider','Выход по умолчанию'))
-		const item=choice('default',null,'Выход по умолчанию','',db.default===info.default?'same':'replace',empty)
-		routes.push({...item,serverId:info.default,old:db.default})
+		const sameDefault=db.default===info.default&&skipCommon('')===skipCommon('',info)
+		const item=choice('default',null,'Выход по умолчанию','',sameDefault?'same':'replace',empty)
+		routes.push({...item,serverId:info.default,old:db.default,id:''})
 		const hint=txt('','mp-readout')
 		const submit=bt('Проверить выбор',()=>task(async()=>{
 			const selection={servers:[],rules:[],assignments:[],default:false}
@@ -4706,7 +4733,7 @@
 				if(!domains.checked)resume.checked=false
 			}
 			let missing=false
-			for(const {box,note,serverId,old} of routes){
+			for(const {box,note,serverId,old,id} of routes){
 				const absent=[]
 				const names=gatewayIds(serverId).map(id=>{
 					const saved=info.servers.find(s=>s.key===id)
@@ -4714,8 +4741,9 @@
 					if(!to)absent.push(saved?.name||id)
 					return to?serverWithStatus(to):'Нет сервера'
 				})
-				const destination=serverId?names.join(' → ')+waitLabel(serverId):'Блокировка'
-				const before=old===undefined||gatewayLabel(old)===destination?'':gatewayLabel(old)+' → '
+				const destination=(serverId?names.join(' → ')+waitLabel(serverId):'Блокировка')+(skipCommon(id,info)?' · Без общих правил':'')
+				const was=gatewayLabel(old)+exitPolicy(id)
+				const before=old===undefined||was===destination?'':was+' → '
 				note.textContent=before+destination+(absent.length?' · Отметьте «'+absent.join('», «')+'»':'')
 				note.classList.toggle('mp-block',!!absent.length&&box.checked)
 				if(absent.length&&box.checked)missing=true
@@ -4829,15 +4857,15 @@
 				confirm=input('Введите IP нового входа '+info.target)
 			}else{
 				summary('Адрес для выбранных устройств · '+info.target+':'+info.port)
+				const label=(id,separator=' · ')=>exitName(id)+separator+gatewayLabel(exitTarget(id))+exitPolicy(id)
 				for(const profile of picked){
 					if(!profile.chooseExit){
 						const id=profile.exitId??autoExit(profile.name)
-						detail(profile.name+' · '+(profile.exitId===undefined?'Автоматически · ':'')+exitName(id)+' → '+gatewayLabel(exitTarget(id)))
+						detail(profile.name+' · '+(profile.exitId===undefined?'Автоматически · ':'')+label(id,' → '))
 						continue
 					}
 					summary(profile.name+' · В копии — '+profile.savedExit)
 					detail('Выход изменился или удалён. Выберите маршрут только для этого клиента. Остальные назначения сохранятся.')
-					const label=id=>exitName(id)+' · '+gatewayLabel(exitTarget(id))
 					const items=[['choose','Выберите выход'],['auto','Автоматически · '+label(autoExit(profile.name))],
 						...exitOptions().map(([id])=>[id,label(id)])]
 					decisions.set(profile.id,select('Выход для '+profile.name,items,'choose'))

@@ -348,6 +348,8 @@ def ks_status(st,ref):
     return status
 
 def ks_sources(st,ref):
+    # Keenetic выбирает трафик для входа в VPN. Режим выхода применяется
+    # только после входа на сервер и не удаляет общие списки с роутера.
     if not N.domain_enabled(st):return []
     d=N.domain_settings(st['domainRouting'])
     groups={x['id']:x for x in d['lists']}
@@ -987,7 +989,8 @@ def gateway_status(result,st):
             if not N.configured(st,key):
                 dns[p]=None
                 continue
-            dns[p]=N.applied_dns(st,ids[0] if n is None else int(n),p)
+            primary=int(n) if n is not None else (None if N.skip_common(st,p) else ids[0])
+            dns[p]=N.applied_dns(st,primary,p)
             if len(ids)>1 and legacy.setdefault(key,dns[p])!=dns[p]:legacy[key]=None
 
 def server_status(st,only=None,*,routes=None):
@@ -1163,7 +1166,7 @@ def selected_gateway(q,st,*,default=False,existing=None):
         require('delay' not in q and 'confirmations' not in q and 'id' in q,error)
         if default and q['id'] is None:return None
         n=selected_server(q,st)
-        if default:probe(n,st)
+        if default and existing!=str(n):probe(n,st)
         return str(n)
     ids=q['servers']
     wait=q.get('delay')
@@ -1232,6 +1235,7 @@ def edit_exit(q,st):
             # Удаляется и префикс. Явно сохраняем согласованную замену у всех владельцев.
             pins.update(dict.fromkeys(used,replacement))
         if used or removed:fresh['clientExits']=pins
+        fresh=N.with_skip_common(fresh,key,False)
         del profiles[key],fresh['rules'][key]
     else:
         p=q.get('prefix')
@@ -1240,12 +1244,14 @@ def edit_exit(q,st):
             require(p!=(P.pending() or {}).get('prefix'),'Префикс зарезервирован в открытом приглашении.')
         profiles[key]=dict(name=q.get('name'),prefix=p)
         fresh['rules'][key]=selected_gateway(q,st,existing=st['rules'].get(key))
+        fresh=N.with_skip_common(fresh,key,q.get('skipCommonRules',N.skip_common(st,key)))
         N.check_exits(fresh)
         if p!=old.get('prefix',''):
             changed=sorted(ref for name,ref in N.read_peers().values()
                            if N.client_exit(name,st,ref)!=N.client_exit(name,fresh,ref))
             require(q.get('affected')==changed,'Состав клиентов изменился. Обновите данные и проверьте назначения.')
-        if not creating and old['prefix']==p and fresh['rules']==st['rules']:
+        if (not creating and old['prefix']==p and fresh['rules']==st['rules']
+                and N.skip_common(st,key)==N.skip_common(fresh,key)):
             fresh['rev']+=1
             N.save(fresh)
             return dict(ok=True,exitId=key)
@@ -1525,17 +1531,18 @@ def probe_plan(st,peers,source,via):
     return ns,fresh,dict(rules=model['route']['rules'],rule_sets=model['route'].get('rule_set',[]),
                          identity=identity,bindings=bindings)
 
-def probe_expected(st,ref,primary,host,address,scheme,gateway_key=None):
+def probe_expected(st,ref,primary,host,address,scheme,gateway_key=None,*,skip_shared=False):
     d=N.separate_routes(st['domainRouting'])
     literal=N.is_ipv4_item(host)
-    target,name,slot=N.domain_decision(d,ref,host,'' if literal else address,with_slot=True)
-    if literal and not name and scheme=='http':target,slot=d['confirmed'],'confirmed'
+    target,name,slot=N.domain_decision(d,ref,host,'' if literal else address,with_slot=True,skip_shared=skip_shared)
+    if literal and not name and scheme=='http' and not skip_shared:target,slot=d['confirmed'],'confirmed'
     n=N.route_node(st,target,primary,slot)
     if literal and scheme=='https' and d.get('ech',True) and n==N.DIRECT:
         target='client'
         n=N.route_node(st,target,primary)
     choice=dict(target='block' if n is None else 'direct' if n==N.DIRECT else 'node:'+str(n),
                 name=name,chain=target if target.startswith('chain:') else None)
+    if skip_shared and name is None:choice['skipCommonRules']=True
     if target=='client' and len(N.gateway_ids(gateway_key))>1:choice['chain']=gateway_key
     if n is None and target!='block':
         # Запрет из-за отсутствия доступного выхода не подтверждает работу сервера.
@@ -1570,7 +1577,10 @@ def route_probe(q):
         require(ref not in st.get('paused',()) and N.configured(st,gateway_key),
                 'Клиент на паузе или у него нет маршрута. Запрос не отправлялся.')
         ns,fresh,plan=probe_plan(st,peers,source,via)
-        dns=N.applied_dns(st,N.dns_primary(st,peers[source][0],primary,ref),N.client_exit(peers[source][0],st,ref))
+        exit_id=N.client_exit(peers[source][0],st,ref)
+        dns=N.applied_dns(st,N.dns_primary(st,peers[source][0],primary,ref),exit_id)
+    def expected(address):
+        return probe_expected(st,ref,primary,host,address,scheme,gateway_key,skip_shared=N.skip_common(st,exit_id))
     def unchanged():
         require(N.settings()['rev']==st['rev'] and fresh() and not U.running()
                 and not T.journal().exists(),'Во время проверки маршруты изменились. Запустите проверку ещё раз.')
@@ -1582,7 +1592,7 @@ def route_probe(q):
         addresses=answer.get('addresses')
         if not addresses:
             with lock:unchanged()
-            return dict(result,outcome='unconfirmed',issue='dns',saved=probe_expected(st,ref,primary,host,'',scheme,gateway_key))
+            return dict(result,outcome='unconfirmed',issue='dns',saved=expected(''))
     local=E._local_ips()
     if ns:
         local.update(ip.ip_address(a['local']) for dev in json.loads(cmd(*ns,'ip','-j','-4','addr',timeout=3))
@@ -1593,7 +1603,7 @@ def route_probe(q):
         require(E._public(addr) and addr not in local,'Проверка адресов самой панели и серверов VPN недоступна.')
     require(not destination or destination in addresses,'Указанный IPv4 отсутствует в ответе DNS. Очистите поле IP для проверки по адресу из DNS.')
     address=destination or addresses[0]
-    saved=probe_expected(st,ref,primary,host,address,scheme,gateway_key)
+    saved=expected(address)
     result.update(address=address,saved=saved)
     exe=N.domain_binary()
     with lock:unchanged()
@@ -1630,7 +1640,9 @@ def domains(q):
             require(item and isinstance(q.get('host'),str),'Выберите клиента и укажите домен или IPv4.')
             key=N.classify(item[0],st,ref)
             if not N.configured(st,key) or ref in st.get('paused',[]):return dict(target='block',blocked=True)
-            primary=N.gateway(N.snapshot(st),key,N.client_exit(item[0],st,ref))
+            exit_id=N.client_exit(item[0],st,ref)
+            skip_shared=N.skip_common(st,exit_id)
+            primary=N.gateway(N.snapshot(st),key,exit_id)
             group=len(N.gateway_ids(key))>1
             snap=None
             def resolve(t,slot=None):
@@ -1643,13 +1655,15 @@ def domains(q):
             def preview(config):
                 nonlocal snap
                 snap=N.snapshot(dict(st,domainRouting=dict(config,enabled=True)))
-                choice,name,slot=N.domain_decision(config,ref,q['host'],q.get('destination',''),with_slot=True)
+                choice,name,slot=N.domain_decision(config,ref,q['host'],q.get('destination',''),with_slot=True,
+                                                   skip_shared=skip_shared)
                 result=dict(target=resolve(choice,slot),name=name)
+                if skip_shared and name is None:result['skipCommonRules']=True
                 if group and (choice=='direct' or N.direct_reserve(choice) or N.is_ipv4_item(q['host'].strip())):
                     result['gateway']=resolve('client')
                 if choice.startswith("chain:"):result['chain']=choice
                 elif choice=='client' and group:result['chain']=key
-                if name is None and N.is_ipv4_item(q['host'].strip()):
+                if name is None and not skip_shared and N.is_ipv4_item(q['host'].strip()):
                     t=N.separate_routes(config)['confirmed']
                     result['confirmed']=resolve(t,'confirmed')
                     if t.startswith("chain:"):result['confirmedChain']=t
@@ -2004,7 +2018,8 @@ def run(q):
         require(q.get('rev')==st['rev'],'Конфигурация уже изменилась. Обновите страницу.')
         if op in ('exit_save','exit_delete','exit_cleanup','client_exit'):return edit_exit(q,st)
         if op in ('rule','delete'):
-            require('exitProfiles' not in st and not st.get('clientExits'),'Обновите страницу и откройте раздел «Выходы».')
+            require('exitProfiles' not in st and not st.get('clientExits') and not st.get('skipCommonRules'),
+                    'Обновите страницу и откройте раздел «Выходы».')
         if op in T.CLIENT_OPS:return T.manage_client(q,st,sys.modules[__name__])
         if op=='invite':
             return P.invite(q,st,sys.modules[__name__])
@@ -2025,7 +2040,10 @@ def run(q):
         elif op=='default':
             repair=st['default'] is not None and not N.configured(st,st['default'])
             if repair:N.check_exits(st)
-            st['default']=selected_gateway(q,st,default=True)
+            st=N.with_skip_common(st,'',q.get('skipCommonRules',N.skip_common(st,'')))
+            # Смена режима общих правил не требует рабочего туннеля.
+            # При смене самого назначения все проверки сохраняются.
+            st['default']=selected_gateway(q,st,default=True,existing=st['default'])
             return dict(ok=True,warning=update(st,repair=repair))
         elif op=='rule':
             p=prefix(q.get('prefix'))

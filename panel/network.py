@@ -116,7 +116,7 @@ def gateways(st):
 
 def settings():
     # Миграция в памяти. Файл заменяется атомарно при следующем сохранении.
-    return server_routes(json.loads(CONF.read_text()))
+    return clean_local_exits(server_routes(json.loads(CONF.read_text())))
 def save(st):
     need(not {'_healthy','_suspended','_dnsClosed'}.intersection(st),'Runtime snapshot')
     put(CONF,json.dumps(st,ensure_ascii=False,sort_keys=True)+'\n')
@@ -243,6 +243,34 @@ def exit_profiles(st):
 def prefix_index(st):
     return {v['prefix']:k for k,v in exit_profiles(st).items() if v['prefix']}
 
+def skip_common(st,key):
+    # Идентификатор выхода стабилен при смене имени, префикса и серверов.
+    # Пустая строка обозначает «По умолчанию».
+    return key in st.get('skipCommonRules',())
+
+def clean_local_exits(st):
+    # После отката старая версия могла удалить выход, не зная про его
+    # отметку. Исправляем только местные данные. Архивы проверяем строго.
+    keys=st.get('skipCommonRules')
+    if not isinstance(keys,list) or not keys:return st
+    rules=st.get('rules',{})
+    kept=[k for k in keys if not isinstance(k,str) or not k or k in rules]
+    if len(kept)==len(keys):return st
+    fresh=dict(st)
+    if kept:fresh['skipCommonRules']=kept
+    else:del fresh['skipCommonRules']
+    return fresh
+
+def with_skip_common(st,key,enabled):
+    domain_check(type(enabled) is bool and key in destinations(st),'Проверьте режим общих правил выхода.')
+    keys=set(st.get('skipCommonRules',()))
+    if enabled:keys.add(key)
+    else:keys.discard(key)
+    fresh=dict(st)
+    if keys:fresh['skipCommonRules']=sorted(keys)
+    else:fresh.pop('skipCommonRules',None)
+    return fresh
+
 def check_exits(st):
     rules=st.get('rules',{})
     profiles=exit_profiles(st)
@@ -261,6 +289,9 @@ def check_exits(st):
         domain_check(isinstance(p,str) and (not p or re.fullmatch('[A-Z][A-Z0-9]{1,9}',p)),'Проверьте префикс выхода.')
         domain_check(not p or p not in prefixes,'Этот префикс уже используется другим выходом.')
         prefixes.add(p)
+    skipped=st.get('skipCommonRules',[])
+    domain_check(type(skipped) is list and all(isinstance(k,str) and (k=='' or k in rules) for k in skipped)
+                 and len(skipped)==len(set(skipped)),'Проверьте выходы без общих правил.')
     pins=st.get('clientExits',{})
     domain_check(isinstance(pins,dict) and all(isinstance(ref,str) and re.fullmatch('[0-9a-f]{24}',ref)
                  and isinstance(key,str) for ref,key in pins.items()),'Проверьте ключи назначений клиентов.')
@@ -908,7 +939,7 @@ def isolate_missing(st):
 def runtime_routes(st):
     # Только рабочий снимок для монитора, отката и исправления назначений.
     # Не записывать временные блокировки в постоянные настройки.
-    st=isolate_missing(st)
+    st=isolate_missing(clean_local_exits(st))
     suspended={p for p,k in destinations(st).items() if (p or k is not None) and not configured(st,k)}
     missing={n for n in referenced_nodes(st) if str(n) not in st['nodes']}
     if not (suspended or missing):return st
@@ -1106,19 +1137,30 @@ def dns_probe(n):
 def dns_key(primary,policy):
     return ('dns',primary)
 
+def dns_candidates(st,primary,prefix,policy):
+    # Сначала действующий сервер. Резерв сохраняет общий порядок DNS
+    # (авто или ручной), но не может выйти за границы отмеченного выхода.
+    order=(primary,*(n for n in policy['servers'] if n!=primary)) if policy else (primary,)
+    if not skip_common(st,prefix):return order
+    allowed=gateway_ids(destinations(st).get(prefix))
+    if primary not in allowed:return ()
+    return tuple(n for n in order if n in allowed)
+
 def applied_dns(st,primary,prefix=None):
     if primary is None or st.get('_dnsClosed'):return None
     policy=dns_policy(st)
     key=('resolver',prefix) if prefix is not None else dns_key(primary,policy)
     n=_applied.get(key) if policy else primary
+    if skip_common(st,prefix) and n not in dns_candidates(st,primary,prefix,policy):return None
     return None if exit_off(st,n) else n
 
 def dns_node(st,primary,prefix=None):
     if st.get('_dnsClosed') or type(primary) is not int or not 0<=primary<=220:return None
     policy=dns_policy(st)
+    order=dns_candidates(st,primary,prefix,policy)
+    if not order:return None
     if not policy:
         return None if exit_off(st,primary) or primary in st.get('_healthy',{}).get('unusable',()) else primary
-    order=(primary,*(n for n in policy['servers'] if n!=primary))
     if any(type(n) is not int or not 0<=n<=220 or str(n) not in st['nodes'] for n in order):return None
     live=snapshot(st)['_healthy']['dns']
     key=('resolver',prefix) if prefix is not None else dns_key(primary,policy)
@@ -1185,7 +1227,7 @@ def routing_health(st):
     policy=dns_policy(st)
     if policy:
         for p,n in live['assigned'].items():
-            primary=n if n is not None else gateway_ids(destinations(st)[p])[0]
+            primary=n if n is not None or skip_common(st,p) else gateway_ids(destinations(st)[p])[0]
             chosen[('resolver',p)]=dns_node(st,primary,p)
     return chosen
 
@@ -1401,7 +1443,7 @@ def domain_matchers(d):
         result[group['id']]=match
     return result
 
-def domain_decision(d,client,hostname,destination='',*,with_slot=False):
+def domain_decision(d,client,hostname,destination='',*,with_slot=False,skip_shared=False):
     def result(t,label,slot):return (t,label,slot) if with_slot else (t,label)
     # No external DNS lookup: the browser may be using a different resolver.
     name=hostname.strip()
@@ -1416,6 +1458,7 @@ def domain_decision(d,client,hostname,destination='',*,with_slot=False):
     matches=domain_matchers(d)
     seen=set()
     for rule in domain_order(d):
+        if skip_shared and not rule['client']:continue
         if rule['client'] and rule['client']!=client:continue
         if rule['list'] in seen:continue
         seen.add(rule['list'])
@@ -1424,6 +1467,7 @@ def domain_decision(d,client,hostname,destination='',*,with_slot=False):
             (name and (name in m.get('domain',()) or
                        any(name==v or name.endswith('.'+v) for v in m.get('domain_suffix',()))))):
             return result(rule['target'],groups[rule['list']]['name'],site_key(rule))
+    if skip_shared:return result('client',None,None)
     slot='default' if name else 'unknown'
     return result(separate_routes(d)[slot],None,slot)
 
@@ -1452,7 +1496,7 @@ def route_node(st,target,client,slot=None):
 def dns_primary(st,name,primary,ref=None):
     # При полном отказе группы у DNS остаётся собственный резерв.
     # Без политики DNS недоступный шлюз использовать нельзя.
-    if primary is None and dns_policy(st):
+    if primary is None and dns_policy(st) and not skip_common(st,client_exit(name,st,ref)):
         key=classify(name,st,ref)
         if configured(st,key):return gateway_ids(key)[0]
     return primary
@@ -1490,7 +1534,9 @@ class SwitchPlan:
             slot=('base',prefix)
         elif target=='dns':
             policy=dns_policy(st)
-            ids=(*primary,*(policy['servers'] if policy else ()))
+            # Любой сервер группы может стать основным без перезапуска.
+            # Посторонние серверы недоступны даже селектору такого выхода.
+            ids=(*primary,*(policy['servers'] if policy and not skip_common(st,prefix) else ()))
             slot=('resolver',prefix)
         else:
             ids=target_nodes(target)
@@ -1544,14 +1590,21 @@ def _domain_config(st,peers,plan):
     # исключают клиента целиком, как и до появления резервов.
     permitted={str(ip.IPv4Address(a)):n for a,n in choices.items() if n is not None or
                (peers[a][1] not in st.get('paused',()) and configured(st,classify(peers[a][0],st,peers[a][1])))}
+    # Персональные правила и DNS сохраняют владельца. Остальные пути,
+    # включая HTTP с числовым Host и трафик без имени, разделены по выходам.
+    shared={};dedicated={}
+    for addr,n in permitted.items():
+        name,ref=peers[addr]
+        group=dedicated if skip_common(st,client_exit(name,st,ref)) else shared
+        group[addr]=n
     exits=set();rules=[];guards=set()
     guard=d['enabled'] and d.get('ech',True)
     reject=dict(action='reject',method='drop')
     expanded=0
-    def routes(target,who='',slot=None,**match):
+    def routes(target,who='',slot=None,*,audience=permitted,**match):
         nonlocal expanded
         sources={}
-        for addr,client in permitted.items():
+        for addr,client in audience.items():
             if who and peers[addr][1]!=who:continue
             n=dns_node(st,dns_primary(st,peers[addr][0],client,peers[addr][1]),client_exit(peers[addr][0],st,peers[addr][1])) if target=='dns' else route_node(st,target,client,slot)
             if n==DIRECT and guard:
@@ -1595,20 +1648,22 @@ def _domain_config(st,peers,plan):
         key=rule['list']
         tag='mp-list-'+key
         before=len(rules)
-        routes(rule['target'],rule['client'],site_key(rule),rule_set=tag)
+        routes(rule['target'],rule['client'],site_key(rule),
+               audience=permitted if rule['client'] else shared,rule_set=tag)
         if len(rules)>before and key not in sets:
             sets[key]=dict(type='inline',tag=tag,rules=[matches[key]])
     outs=[]
     # First consume all visible names. The HTTP sniffer strips numeric hosts,
     # so absence of a name is never itself proof of an IP.
-    routes(d['default'],slot='default',domain_regex=['.+'])
+    if dedicated:routes('client',audience=dedicated)
+    routes(d['default'],slot='default',audience=shared,domain_regex=['.+'])
     # Одинаковые списки после редактирования могут пока использовать
     # разные выходы. Учитываем решения обоих назначений по отдельности.
     sites=st['_healthy']['sites']
     if (d['confirmed']!=d['unknown'] or sites.get('confirmed')!=sites.get('unknown')
             or plan and len(target_nodes(d['confirmed']))>1):
         groups={}
-        for addr,client in permitted.items():
+        for addr,client in shared.items():
             pair=tuple(route_node(st,d[k],client,k) for k in ('confirmed','unknown'))
             if pair[0]==pair[1] and not plan:continue
             ident=plan.owner(peers[addr][1]) if plan else ''
@@ -1645,7 +1700,7 @@ def _domain_config(st,peers,plan):
         for tag in sorted(plan.http if plan else groups):
             outs.append(dict(type='socks',tag=tag,server='127.0.0.1',server_port=1,
                              version='5',username=tag,password='pending',network='tcp'))
-    routes(d['unknown'],slot='unknown')
+    routes(d['unknown'],slot='unknown',audience=shared)
     rules.append(reject)
     if plan:
         if plan.metered and len(plan.guards)+len(plan.http)>1200:raise DomainError('Слишком много меток учёта.')
@@ -1673,7 +1728,7 @@ def _domain_config(st,peers,plan):
     if sets:
         conf['route']['rule_set']=list(sets.values())
         raw=json.dumps(conf,sort_keys=True,separators=(',',':'))
-    return raw,permitted,bool(guards) or DIRECT in exits or bool(permitted and d['confirmed']=='direct')
+    return raw,permitted,bool(guards) or DIRECT in exits or bool(shared and d['confirmed']=='direct')
 
 def domain_binary(download=False):
     import tarfile,tempfile

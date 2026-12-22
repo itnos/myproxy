@@ -391,6 +391,28 @@ try:
     received(1,2);received(2,1);received(2,'direct')
     assert amounts(2,2)==[0,0] and amounts(1,1)==[0,0] and amounts(4,'')==[0,0]
     print('PASS график по фактическим выходам Amnezia, правила сайта и прямой путь',flush=True)
+    # Общее правило и прямой путь не должны захватить выход CZ.
+    # Личное исключение клиента 1 и общий маршрут другого выхода остаются.
+    scoped=N.with_skip_common(st,'CZ',True)
+    scoped=N.with_exit(scoped,'3'*24,'IL')
+    scoped['domainRouting']=dict(d,default='direct',confirmed='direct',unknown='block',
+                                 rules=[rule('service','node:2'),*d['rules'][1:]])
+    N.apply(scoped)
+    test(1,'example.com',il,True)
+    test(2,'example.com',cz,True)
+    test(2,'local.example',cz)
+    test(2,'gone.example',cz)
+    test(2,'unlisted.example',cz,True)
+    test(2,'1.1.1.2',cz)
+    test(2,'1.1.1.2',cz,True)
+    test(3,'local.example',entry)
+    test(3,'gone.example',None)
+    test(4,'example.com',None)
+    N.apply(N.with_skip_common(scoped,'CZ',False))
+    test(2,'example.com',il,True)
+    test(2,'local.example',entry)
+    N.apply(st)
+    print('PASS Amnezia, выход без общих правил, персональное исключение и обратное переключение',flush=True)
     # Same list id and same rules. Only the last record changes. The selector
     # fast path must not keep a previous definition in a running sing-box.
     def replace_last(name):
@@ -702,6 +724,21 @@ try:
     auto['dns']=dict(mode='auto')
     dns_state['dnsOrder']=[1,3,2]
     dns_after(0,{1:'DE',2:'IL',3:None,4:None})
+    # DNS на 1 не отвечает, но HTTPS работает. Сервер 3 раньше 2 в
+    # общей очереди. Изолированному выходу разрешены только 1 и 2.
+    unrestricted=dns_state
+    for n in (1,2):N.health.record(n,dns_state['nodes'][str(n)],True)
+    dns_state=N.with_skip_common(dict(dns_state,rules={'CZ':'chain:1,2','IL':'1'}),'CZ',True)
+    dns_after(0,{1:'IL',2:'DE',3:None,4:None})
+    test(1,'unlisted.example',cz,True)
+    dns_state['domainRouting']=dict(auto,dns=dict(servers=[3],delay=60))
+    dns_after(0,{1:None,2:'DE'})
+    test(1,'unlisted.example',cz,True)
+    dns_state['domainRouting']=dict(auto,dns=dict(servers=[3,2],delay=60))
+    dns_after(0,{1:'IL',2:'DE'})
+    dns_state=unrestricted
+    dns_after(0,{1:'DE',2:'IL'})
+    print('PASS Amnezia, резерв DNS внутри выхода и общая очередь через тот же основной сервер',flush=True)
     del dns_state['nodes']['3']
     dns_state['dnsOrder'].remove(3)
     dns_samples.pop(3)

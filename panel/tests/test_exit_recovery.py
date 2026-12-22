@@ -19,8 +19,8 @@ def client_return(files,active,plain):
     for c in (one,two):request('client_exit',exitId=key,**c)
     request('client_pause',**one)
     backup=archive(plain)
-    def edit(ids=(3,1),delay=60):
-        request('exit_save',exitId=key,name='Офис',prefix='',servers=list(ids),delay=delay)
+    def edit(ids=(3,1),delay=60,skip=False):
+        request('exit_save',exitId=key,name='Офис',prefix='',servers=list(ids),delay=delay,skipCommonRules=skip)
     edit()
     def remove():request('client_delete',**one,confirm=one['previous'])
     remove()
@@ -28,8 +28,8 @@ def client_return(files,active,plain):
     ref=one['ref']
     assert N.settings()['clientExits'][ref]==key and ref in N.settings()['paused']
     remove()
-    for change in ('порог','порядок','выключен','нет выхода'):
-        edit([1,3] if change=='порядок' else [3,1],180 if change=='порог' else 60)
+    for change in ('общие правила','порог','порядок','выключен','нет выхода'):
+        edit([1,3] if change=='порядок' else [3,1],180 if change=='порог' else 60,change=='общие правила')
         if change=='выключен':
             st=N.settings()
             st['nodes']['1']['disabled']=True
@@ -44,14 +44,50 @@ def client_return(files,active,plain):
             refused(request,'clients_restore',clients=[ref],token=info['token'],confirm=True,
                     exitChoices=bad,**backup)
         assert before==N.settings() and one['address'] not in N.read_peers()
-        pick={'порог':key,'порядок':'','выключен':'CZ','нет выхода':None}[change]
+        pick={'общие правила':key,'порог':key,'порядок':'','выключен':'CZ','нет выхода':None}[change]
         request('clients_restore',clients=[ref],token=info['token'],confirm=True,exitChoices={ref:pick},**backup)
         fresh=N.settings()
         assert fresh['clientExits'].get(ref)==pick and ref in fresh['paused']
         assert fresh['clientExits'][two['ref']]==before['clientExits'][two['ref']]
-        for field in ('exitProfiles','rules','default','nodes'):assert before[field]==fresh[field]
+        for field in ('exitProfiles','rules','default','nodes','skipCommonRules'):assert before.get(field)==fresh.get(field)
+        if change=='общие правила':
+            assert 'Без общих правил' not in row['savedExit'] and N.skip_common(fresh,key)
+            marked=archive(plain)
+            remove()
+            edit()
+            row=next(c for c in request('clients_preview',**marked)['profiles'] if c['id']==ref)
+            assert row['chooseExit'] and 'Без общих правил' in row['savedExit']
+            restore_client(marked,one,exitChoices={ref:key})
+            assert not N.skip_common(N.settings(),key)
         remove()
     print('PASS возврат после переименования, явный выбор при смене порога, порядка, отключении и удалении выхода')
+
+def after_downgrade(files,active):
+    # 1.6.29 могла удалить выход, оставив неизвестное ей поле в routes.json.
+    st=N.settings()
+    gone='e0123456789abcdef'
+    for keep in ([],['','CZ']):
+        stale=dict(st,skipCommonRules=[gone,*keep])
+        N.save(stale)
+        local=N.settings()
+        assert local.get('skipCommonRules',[])==keep and bool(keep)==('skipCommonRules' in local)
+        assert N.runtime_routes(stale)==local and stale['skipCommonRules']==[gone,*keep]
+        N.check_targets(local)
+        assert json.loads(N.CONF.read_text())==stale
+        backup=archive()
+        assert T.read_archive(backup)['routes'].get('skipCommonRules',[])==keep
+        request('exit_save',exitId='CZ',name='Чехия',prefix='CZ',id=3)
+        assert json.loads(N.CONF.read_text()).get('skipCommonRules',[])==keep
+        # Во входящей копии чужие идентификаторы по-прежнему запрещены.
+        refused(N.check_exits,stale)
+        old=json.loads(backup['archive'])
+        old['routes']['skipCommonRules']=[gone,*keep]
+        del old['sha256']
+        old['sha256']=T.snapshot_hash(old)
+        backup['archive']=json.dumps(old)
+        assert T.read_archive(backup)['routes']['skipCommonRules']==[gone,*keep]
+        refused(request,'clients_preview',**backup)
+    print('PASS после отката убирается только отметка удалённого выхода, старый файл меняется при сохранении')
 
 def automatic(files,active,plain):
     who=client(1)
@@ -287,7 +323,7 @@ def several(files,active):
     print('PASS разные решения при возврате двух клиентов, отказ при неполном выборе и устаревшем подтверждении')
 
 if __name__=='__main__':
-    for fn in (broken,rollback,old_names,repeated_server,derived_label,outside,stale_only,several,automatic,client_return):
+    for fn in (broken,rollback,old_names,repeated_server,derived_label,outside,stale_only,several,after_downgrade,automatic,client_return):
         for arg in (([True],[False]) if fn in (automatic,client_return) else ([],)):
             with tempfile.TemporaryDirectory() as tmp,patch.object(N,'health',N.ExitHealth()),patch.object(N,'dns_health',N.ExitHealth()),patch.object(N,'_applied',{}):
                 files,active,_=lab.load_lab(Path(tmp))

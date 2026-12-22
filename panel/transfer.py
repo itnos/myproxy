@@ -87,6 +87,9 @@ def overview(data):
                if isinstance(v['clientId'],str)}
         result['Ручные назначения']=[{'Клиент':users.get(ref) or ref,'Выход':profiles[k]['name'] if k else 'По умолчанию'}
                                       for ref,k in st.get('clientExits',{}).items()]
+    if st.get('skipCommonRules'):
+        profiles=N.exit_profiles(st)
+        result['Выходы без общих правил']=[profiles[k]['name'] if k else 'По умолчанию' for k in st['skipCommonRules']]
     if data.get('keenetic'):
         names={N._ref(v['clientId']):v['userData'].get('clientName') for v in json.loads(data['amnezia'][FILES[1]])}
         result['Доступ Keenetic']=[]
@@ -666,6 +669,7 @@ def restore_clients(q,data,st):
         key=pins[ref]
         label=N.exit_profiles(source)[key]['name'] if key else 'По умолчанию'
         profile['savedExit']=label+' · '+gateway_label(source,N.destinations(source)[key])
+        if N.skip_common(source,key):profile['savedExit']+=' · Без общих правил'
         if binding_matches(st,source,key,options,()):
             profile['exitId']=key
         else:
@@ -845,6 +849,7 @@ def route_plan(data,st,c,*,local):
         fresh['rules'][key]=destination(val)
     if 'exitProfiles' in old:fresh['exitProfiles']=copy.deepcopy(old['exitProfiles'])
     if 'clientExits' in old:fresh['clientExits']=old['clientExits'].copy()
+    if old.get('skipCommonRules'):fresh['skipCommonRules']=old['skipCommonRules'].copy()
     if 'domainRouting' in old:
         # An archive cannot silently enable direct traffic.
         routes=copy.deepcopy(N.domain_settings(old['domainRouting']))
@@ -986,6 +991,7 @@ def binding_matches(fresh,source,key,options,servers):
     # Ручная привязка хранит идентификатор, название и префикс на неё не влияют.
     target=N.destinations(source)[key]
     return (key in N.destinations(fresh) and N.destinations(fresh)[key]==target and
+            N.skip_common(fresh,key)==N.skip_common(source,key) and
             all(k in fresh['nodes'] and k in options and (k in servers or options[k]['action'] in ('same','metadata','access'))
                 for k in map(str,N.gateway_ids(target))))
 
@@ -1022,7 +1028,8 @@ def restored_profiles(st,source):
 
 def same_exits(st,source):
     before,after=N.exit_profiles(st),restored_profiles(st,source)
-    return {k for k,v in source['rules'].items() if st['rules'].get(k)==v and before.get(k)==after[k]}
+    return {k for k,v in source['rules'].items() if st['rules'].get(k)==v and before.get(k)==after[k]
+            and N.skip_common(st,k)==N.skip_common(source,k)}
 
 def server_metadata_only(selection,options):
     keys=selection['servers']
@@ -1077,13 +1084,13 @@ def merge_selection(selection,st,source,options,links,c,bindings=None,routers=No
         order.extend(n for n in N.dns_order(source) if str(n) in servers and str(n) not in keep)
         if 'dnsOrder' in source or 'dnsOrder' in st or order!=N.dns_order(fresh):
             fresh['dnsOrder']=order
-    def destination_label(state,key):
+    def destination_label(state,key,exit_id):
         if state is fresh:
             for n in N.gateway_ids(key):
                 k=str(n)
                 check(k in fresh['nodes'] and (k in servers or options[k]['action'] in ('same','metadata','access')),
                       'Выберите также сервер «'+source['nodes'][k]['name']+'» из копии.')
-        return gateway_label(state,key)
+        return gateway_label(state,key)+(' · Без общих правил' if N.skip_common(state,exit_id) else '')
     routes=[]
     if selection.get('domains'):
         check('domainRouting' in source,'В этой копии нет списков доменов.')
@@ -1114,13 +1121,16 @@ def merge_selection(selection,st,source,options,links,c,bindings=None,routers=No
         check(key not in same,'Этот выход уже настроен.')
         def describe(item):
             return item['name']+(' · '+item['prefix']+'-' if item['prefix'] else '')
-        previous=describe(before[key])+' · '+destination_label(st,st['rules'][key]) if key in before else 'Нет выхода'
-        routes.append(['Выход',previous,describe(after[key])+' · '+destination_label(fresh,code)])
+        previous=describe(before[key])+' · '+destination_label(st,st['rules'][key],key) if key in before else 'Нет выхода'
         fresh['rules'][key]=code
+        fresh=N.with_skip_common(fresh,key,N.skip_common(source,key))
+        routes.append(['Выход',previous,describe(after[key])+' · '+destination_label(fresh,code,key)])
         if 'exitProfiles' in fresh:fresh['exitProfiles'][key]=after[key].copy()
     if selection['default']:
-        check(st['default']!=source['default'],'Выход по умолчанию уже совпадает.')
-        routes.append(['Выход по умолчанию',destination_label(st,st['default']),destination_label(fresh,source['default'])])
+        check(st['default']!=source['default'] or N.skip_common(st,'')!=N.skip_common(source,''),
+              'Выход по умолчанию уже совпадает.')
+        fresh=N.with_skip_common(fresh,'',N.skip_common(source,''))
+        routes.append(['Выход по умолчанию',destination_label(st,st['default'],''),destination_label(fresh,source['default'],'')])
         fresh['default']=source['default']
     check(len(fresh['nodes'])<=32 and len(fresh['rules'])<=128,'Превышен лимит серверов или выходов.')
     for ref in owners:
@@ -1191,7 +1201,8 @@ def settings(q,st,c):
         return dict(origin=P.gateway(),time=data['time'],clients=count,servers=list(options.values()),
                     xrayCount=len(data.get('xray',{})),theme=data.get('theme'),keenetic=routers,
                     exitProfiles=restored_profiles(st,fresh),sameExits=sorted(same_exits(st,fresh)),assignments=bindings,
-                    rules=fresh['rules'],default=fresh['default'],routing=routing_info(data['routes']),
+                    rules=fresh['rules'],default=fresh['default'],skipCommonRules=fresh.get('skipCommonRules',[]),
+                    routing=routing_info(data['routes']),
                     domains=len(fresh['domainRouting']['lists']) if 'domainRouting' in fresh else None)
     selected=q.get('selection')
     check(isinstance(selected,dict) and (selected.get('domains') is True or
