@@ -103,6 +103,13 @@ def overview(data):
                 row['Списки MyProxy']=[I.ks_label(k) for k in sync['parts']]
             result['Доступ Keenetic'].append(row)
     if 'theme' in data:result['Тема панели']=THEME_NAMES[data['theme']]
+    if 'telegram' in data:
+        tg=data['telegram']
+        def servers(field,automatic):
+            return automatic if tg[field] is None else [st['nodes'][str(n)]['name'] for n in tg[field]]
+        result['Уведомления в Telegram']={'Включены':tg['enabled'],'ID чата':tg['chat'],
+            'Наблюдение':servers('watch','Все включённые'),'Отправка':servers('via','Автоматически'),
+            'Сбой, мин':tg['down'],'Восстановление, мин':tg['up'],'Токен':'telegram → token'}
     if data.get('outbounds'):
         result['Импортированные выходы']={st['nodes'][k]['name']:'outbounds → '+k for k in data['outbounds']}
     if 'domainRouting' not in st and not data.get('xray'):return result
@@ -158,15 +165,16 @@ def unpack(text,legacy=False):
     try:
         doc=json.loads(text,object_pairs_hook=unique)
         if not isinstance(doc,dict):raise ValueError()
-        if legacy and 'format' not in doc and not {'ssh','theme','keenetic'}.intersection(doc):return doc
+        if legacy and 'format' not in doc and not {'ssh','theme','keenetic','telegram'}.intersection(doc):return doc
         expected=doc.pop('sha256',None)
         if not isinstance(expected,str) or not re.fullmatch('[a-f0-9]{64}',expected):raise ValueError()
         if doc.get('format')!=JSON_FORMAT or type(doc.get('version')) is not int or doc['version']!=1:raise ValueError()
-        if set(doc)-{'xray','outbounds','theme','keenetic'}!={'format','overview','version','time','gateway','published','routes','peers','amnezia','ssh'}:raise ValueError()
+        if set(doc)-{'xray','outbounds','theme','keenetic','telegram'}!={'format','overview','version','time','gateway','published','routes','peers','amnezia','ssh'}:raise ValueError()
         if 'theme' in doc and not valid_theme(doc['theme']):raise ValueError()
         if not all(isinstance(doc[k],dict) for k in ('routes','peers','amnezia','overview','ssh')):raise ValueError()
         if not hmac.compare_digest(expected,snapshot_hash(doc)):raise ValueError()
-        if 'keenetic' in doc['routes']:raise ValueError()
+        if {'keenetic','telegram'}.intersection(doc['routes']):raise ValueError()
+        if 'telegram' in doc:validate_telegram(doc['telegram'],doc['routes'])
         if 'keenetic' in doc:validate_keenetic_copy(doc)
         del doc['format'],doc['overview']
         return doc
@@ -235,6 +243,73 @@ def open_ssh(node):
     except Exception:
         raise P.PairError('Не удалось открыть доступ SSH для '+node['name']+'. Сохраните его заново или удалите запись SSH.') from None
 
+
+TELEGRAM_FIELDS=('enabled','chat','watch','via','down','up')
+def validate_telegram(item,st):
+    check(type(item) is dict and set(item)==set(TELEGRAM_FIELDS)|{'token'} and type(item['enabled']) is bool,
+          'Проверьте настройки Telegram.')
+    check(isinstance(item['chat'],str) and re.fullmatch(r'-?[1-9][0-9]{0,18}',item['chat']),
+          'Укажите числовой ID чата Telegram. Для группы сохраните знак минус.')
+    check(isinstance(item['token'],str) and re.fullmatch(r'[1-9][0-9]{0,18}:[A-Za-z0-9_-]{20,128}',item['token']),
+          'Проверьте токен бота из @BotFather.')
+    check(all(type(item[k]) is int and 1<=item[k]<=30 for k in ('down','up')),
+          'Укажите задержки от 1 до 30 минут.')
+    for k in ('watch','via'):
+        ids=item[k]
+        if ids is None:continue
+        check(type(ids) is list and len(ids)<=32 and all(type(n) is int and 0<=n<=220 and
+              str(n) in st['nodes'] for n in ids) and len(set(ids))==len(ids),'Проверьте выбранные серверы Telegram.')
+        check(ids or not item['enabled'],'Выберите серверы для наблюдения.' if k=='watch' else 'Выберите серверы для отправки.')
+    return item
+
+def telegram_key(create=False):
+    path=N.ROOT/'telegram-vault.key'
+    error='Не удалось открыть хранилище Telegram. Проверьте ключ и права на файл.'
+    if create and not path.exists() and not path.is_symlink():
+        N.put(path,AESGCM.generate_key(bit_length=256),0o600)
+    check(not path.is_symlink() and path.is_file() and not path.stat().st_mode&0o077,error)
+    key=path.read_bytes()
+    check(len(key)==32,error)
+    return AESGCM(key)
+
+def telegram_context(item):
+    return ('MyProxy-Telegram-1/'+item['chat']+'/'+item['epoch']).encode()
+
+def open_telegram(st):
+    try:
+        item=st['telegram']
+        raw=base64.b64decode(item['box'],validate=True)
+        token=telegram_key().decrypt(raw[:12],raw[12:],telegram_context(item)).decode()
+        return validate_telegram(dict({k:item[k] for k in TELEGRAM_FIELDS},token=token),st)
+    except Exception:
+        raise P.PairError('Не удалось прочитать настройки Telegram. Проверьте хранилище или замените токен.') from None
+
+def store_telegram(st,item,*,restoring=False):
+    validate_telegram(item,st)
+    previous=st.get('telegram')
+    record={k:item[k] for k in TELEGRAM_FIELDS}
+    if restoring:
+        # Never send to an archived recipient until the administrator enables delivery.
+        record['enabled']=False
+    elif previous and previous['enabled']==item['enabled'] and previous['chat']==item['chat']:
+        try:
+            if hmac.compare_digest(open_telegram(st)['token'],item['token']):
+                st['telegram']=dict(record,box=previous['box'],epoch=previous['epoch'])
+                return
+        except P.PairError:pass
+    record['epoch']=secrets.token_hex(16)
+    nonce=os.urandom(12)
+    encrypted=telegram_key(True).encrypt(nonce,item['token'].encode(),telegram_context(record))
+    st['telegram']=dict(record,box=base64.b64encode(nonce+encrypted).decode())
+
+def telegram_removed(st,removed):
+    # Never let a reused slot inherit an explicit selection, even if it was the last one.
+    record=st.get('telegram')
+    if not record:return
+    for k in ('watch','via'):
+        if record[k] is not None:
+            record[k]=[n for n in record[k] if str(n) not in removed]
+            if not record[k]:record['enabled']=False
 
 def keenetic_key(create=False):
     key=N.ROOT/'keenetic-vault.key'
@@ -404,6 +479,7 @@ def serial(st):
     # Список сверяем с профилями именно этой копии, без изменения живых настроек.
     pins=routes.setdefault('clientExits',{})
     routers=routes.pop('keenetic',{})
+    if routes.pop('telegram',None):data['telegram']=open_telegram(st)
     if pins or routers:
         saved=profile_parts(data['amnezia'])[1]
         routes['clientExits']={ref:k for ref,k in pins.items() if ref in saved}
@@ -703,6 +779,7 @@ def global_ip(value,v):
     check(a.version==v and a.is_global and not a.is_multicast and '%' not in str(a),'Некорректный IP в архиве.')
     return str(a)
 def plan(data,st,c):
+    check(not st.get('telegram'),'На этом входе настроен Telegram. Перед переездом сохраните копию и удалите настройки уведомлений.')
     check(not st.get('keenetic'),'На этом входе есть сохранённый доступ к Keenetic. Перед переездом сохраните копию и уберите привязки роутеров.')
     check(not st.get('xray') and not st['nodes'] and not st['rules'] and not st['default'] and not P.pending() and not N.LEG.exists(),'Перенос доступен на новом входе без подключённых выходов и приглашений.')
     check(data['version']==1,'Неизвестная версия архива.')
@@ -738,6 +815,7 @@ def plan(data,st,c):
         summary['routing']['enabled']=N.domain_enabled(data['routes'])
     summary['sshCount']=len(data.get('ssh',{}))
     summary['keeneticCount']=len(data.get('keenetic',{}))
+    if 'telegram' in data:summary['telegram']=True
     summary['xrayCount']=len(data.get('xray',{}))
     if 'theme' in data:summary['theme']=data['theme']
     return summary,links,current,files,fresh
@@ -1038,7 +1116,8 @@ def server_metadata_only(selection,options):
 
 def merge_selection(selection,st,source,options,links,c,bindings=None,routers=None):
     check(isinstance(selection,dict) and {'servers','rules','default'}<=set(selection)<=
-          {'servers','rules','default','domains','resumeRouting','allowDirect','xray','theme','assignments','keenetic'} and
+          {'servers','rules','default','domains','resumeRouting','allowDirect','xray','theme','assignments','keenetic','telegram'} and
+          type(selection.get('telegram',False)) is bool and
           type(selection.get('theme',False)) is bool and
           type(selection.get('xray',False)) is bool and
           type(selection.get('domains',False)) is bool and
@@ -1053,6 +1132,7 @@ def merge_selection(selection,st,source,options,links,c,bindings=None,routers=No
     owners=chosen('assignments',bindings or {}) if 'assignments' in selection else []
     devices=chosen('keenetic',routers or {}) if 'keenetic' in selection else []
     if not (owners or servers or rules or selection['default'] or selection.get('domains') or selection.get('xray')):
+        if selection.get('telegram'):return copy.deepcopy(st),[],set(),dict(servers=[],routes=[],affected=[],telegramOnly=True)
         if devices:return copy.deepcopy(st),[],set(),dict(servers=[],routes=[],affected=[],keeneticOnly=True)
         check(selection.get('theme'),'Выберите хотя бы один пункт.')
         return st,[],set(),dict(servers=[],routes=[],affected=[],themeOnly=True)
@@ -1063,6 +1143,7 @@ def merge_selection(selection,st,source,options,links,c,bindings=None,routers=No
         check(opt['action']!='same','Этот сервер уже настроен.')
         removed.update(opt['conflicts'])
     for key in removed:del fresh['nodes'][key]
+    telegram_removed(fresh,removed)
     keep=set(fresh['nodes'])
     changed=[]
     for key in servers:
@@ -1199,7 +1280,7 @@ def settings(q,st,c):
         # Из копии возвращаем только доступные назначения текущих клиентов.
         count=sum(line.strip()=='[Peer]' for line in data['amnezia'][FILES[0]].splitlines())
         return dict(origin=P.gateway(),time=data['time'],clients=count,servers=list(options.values()),
-                    xrayCount=len(data.get('xray',{})),theme=data.get('theme'),keenetic=routers,
+                    xrayCount=len(data.get('xray',{})),theme=data.get('theme'),keenetic=routers,telegram='telegram' in data,
                     exitProfiles=restored_profiles(st,fresh),sameExits=sorted(same_exits(st,fresh)),assignments=bindings,
                     rules=fresh['rules'],default=fresh['default'],skipCommonRules=fresh.get('skipCommonRules',[]),
                     routing=routing_info(data['routes']),
@@ -1209,6 +1290,14 @@ def settings(q,st,c):
           not ('resumeRouting' in selected or 'allowDirect' in selected)),'Выберите списки и правила из копии.')
     resume_routing(selected,data,fresh)
     merged,prepared,keep,review=merge_selection(selected,st,fresh,options,links,c,bindings,routers)
+    if selected.get('telegram'):
+        check('telegram' in data,'В этой копии нет настроек Telegram.')
+        for field in ('watch','via'):
+            for n in data['telegram'][field] or []:
+                key=str(n)
+                check(key in merged['nodes'] and (key in selected['servers'] or options[key]['action'] in ('same','metadata','access')),
+                      'Для Telegram выберите также сервер «'+fresh['nodes'][key]['name']+'» из копии.')
+        review['telegram']=True
     if selected.get('keenetic'):
         review['keenetic']=[routers[ref] for ref in selected['keenetic']]
     if selected.get('domains') and merged.get('domainRouting')!=st.get('domainRouting'):
@@ -1234,10 +1323,11 @@ def settings(q,st,c):
     if review.get('themeOnly'):return dict(ok=True,themeOnly=True,theme=review['theme'])
     if selected.get('resumeRouting'):ensure_router()
     if selected.get('keenetic'):restore_keenetic(data,merged,set(selected['keenetic']))
+    if selected.get('telegram'):store_telegram(merged,data['telegram'],restoring=True)
     if selected.get('xray'):restore_xray(data,merged)
     restore_ssh(data,merged,selected['servers'])
     restore_outbounds(data,merged,selected['servers'])
-    if review.get('keeneticOnly') or server_metadata_only(selected,options):
+    if review.get('telegramOnly') or review.get('keeneticOnly') or server_metadata_only(selected,options):
         merged['rev']+=1
         N.save(merged)
         result=dict(ok=True)
@@ -1255,7 +1345,7 @@ def transfer(q,st,c):
         address,port,count=conf_info(x['amnezia'])
         archive=plain_copy(x) if fmt=='json' else seal(x,q['phrase'])
         return dict(archive=archive,format=fmt,routing=routing_info(x['routes']),clients=count,port=N.OUTSIDE or port,
-                    sshCount=len(x.get('ssh',{})),keeneticCount=len(x.get('keenetic',{})))
+                    sshCount=len(x.get('ssh',{})),keeneticCount=len(x.get('keenetic',{})),telegram='telegram' in x)
     data=read_archive(q)
     if q['op'] in ('clients_preview','clients_restore'):return restore_clients(q,data,st)
     summary,links,previous,files,fresh=plan(data,st,c)
@@ -1283,6 +1373,14 @@ def transfer(q,st,c):
     restore_xray(data,fresh)
     restore_ssh(data,fresh,data.get('ssh',{}))
     restore_outbounds(data,fresh,data.get('outbounds',{}))
+    if 'telegram' in data:
+        item=copy.deepcopy(data['telegram'])
+        # Only the original awg-link can move to another slot during migration.
+        if '0' in data['routes']['nodes']:
+            new,=set(fresh['nodes'])-set(data['routes']['nodes'])
+            for field in ('watch','via'):
+                if item[field] is not None:item[field]=[n or int(new) for n in item[field]]
+        store_telegram(fresh,item,restoring=True)
     N.nft(N.host_block(paths,inside))
     N.nft(N.classifier({}),ns)
     made=[];changed=False;forwarded=False

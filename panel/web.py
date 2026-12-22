@@ -255,7 +255,7 @@ def manage():
     active=authorized(touch=False)
     q=request_object() if active else None
     # A visible dashboard must still time out when the administrator is away.
-    poll=isinstance(q,dict) and (q.get('op') in ('server_status','keenetic_progress','traffic','resources') or
+    poll=isinstance(q,dict) and (q.get('op') in ('server_status','keenetic_progress','traffic','resources','telegram_result') or
                                  (q.get('op')=='state' and q.get('background') is True))
     if not active or (not poll and not authorized()):
         res=err('Сеанс завершён. Войдите снова.',401)
@@ -265,6 +265,10 @@ def manage():
             res[0].set_cookie('__Host-mp-show-login','1',max_age=45,secure=True,samesite='Strict',path='/')
         return res
     if isinstance(q,dict) and q.get('op')=='set_theme':return save_theme(q)
+    if isinstance(q,dict) and q.get('op') in ('telegram_save','telegram_test','telegram_result','telegram_delete'):
+        field={'telegram_result':'id','telegram_delete':'confirm'}.get(q['op'],'config')
+        if set(q)!={'op','rev',field}:return err('Проверьте параметры уведомлений Telegram.',400)
+        return send_control(q)
     if isinstance(q,dict) and q.get('op')=='domain_normalize':return normalize_draft(q)
     if isinstance(q,dict) and q.get('op')=='resources':
         if set(q)!={'op','rev','period'} or q['period'] not in ('now','hour','day'):return err()

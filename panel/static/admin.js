@@ -279,6 +279,7 @@
 		const client=db.clients.find(c=>c.ref===saved.ref)
 		switch(saved.page){
 			case 'settings':transfer();break
+			case 'telegram':telegramSettings();break
 			case 'addresses':addresses();break
 			case 'prefix':prefixSettings();break
 			case 'client':if(!client)return;clientCard(client);break
@@ -1829,6 +1830,10 @@
 			dest.onchange()
 			if(used)detail('Выберите замену или сначала удалите связанные выходы на главной странице.')
 		}
+		const telegramLists=[db.telegram?.watch,db.telegram?.via].filter(ids=>ids?.includes(Number(id)))
+		if(telegramLists.length)detail(db.telegram.enabled&&telegramLists.some(ids=>ids.length===1)?
+			'Уведомления в Telegram выключатся. Вы удаляете последний выбранный сервер наблюдения или отправки.':
+			'Сервер также исчезнет из выбранных серверов Telegram.')
 		if(s.imported)detail('Конфиг этого выхода будет удалён из MyProxy.'+(s.subscription?' Остальные серверы подписки сохранятся.':''))
 		else detail('Будут удалены локальный туннель и его ключи.'+(s.ssh?' Сохранённый доступ SSH тоже удалится.':'')+' Выходной VPS и подключения других входов сохранятся.')
 		if(s.cleanup){
@@ -4565,6 +4570,169 @@
 		fields.append(section)
 	}
 
+	function telegramSettings(message=''){
+		screen('Уведомления в Telegram','Настройки',true,{page:'telegram'})
+		const saved=db.telegram
+		const options=make('div','mp-sync-options mp-tg-enable')
+		const enabled=optionWithHelp(options,'Включить уведомления',!!saved?.enabled,
+			'Бот сообщит о длительном сбое и о восстановлении связи. Если сервер выключили вручную, сообщений не будет.',
+			'События за 30 секунд объединяются. Если отправить сообщение сразу не удалось, MyProxy повторит попытку через минуту. Когда связь уже восстановилась, придёт одна сводка.')
+		fields.append(options)
+		if(message)fields.append(txt(message,'mp-ready'))
+		if(saved?.enabled&&saved.error)fields.append(txt(saved.error+(saved.retry?' Следующая попытка после '+serverStamp(saved.retry)+'.':saved.retry===null?' После проверки сохраните настройки заново.':''),'mp-readout mp-block'))
+		else if(saved?.enabled&&(saved.pending||saved.last))detail(saved.pending?'Ожидают отправки · '+saved.pending:'Последняя отправка · '+serverStamp(saved.last))
+		function group(parent,label,...help){
+			const box=make('div','mp-tg-field')
+			const heading=make('div','mp-tg-label')
+			heading.append(make('span','',label),optionHelp(label,...help))
+			box.append(heading)
+			parent.append(box)
+			return box
+		}
+		function entry(label,type,max,value,placeholder,...help){
+			const box=group(fields,label,...help)
+			const field=make('input')
+			field.setAttribute('aria-label',label)
+			field.type=type;field.value=value;field.maxLength=max;field.placeholder=placeholder
+			field.autocomplete=type==='password'?'new-password':'off'
+			field.autocapitalize='none';field.spellcheck=false
+			box.append(field)
+			return field
+		}
+		const token=entry('Токен бота','password',148,'',saved?'Токен сохранён':'Токен от @BotFather',
+			'Откройте @BotFather в Telegram, отправьте /newbot и скопируйте токен созданного бота. Для существующего бота используйте /mybots.',
+			'Для замены вставьте новый токен. Чтобы оставить прежний, оставьте поле пустым. В открытой резервной копии JSON токен будет виден целиком.')
+		const chat=entry('ID чата','text',20,saved?.chat||'','Личный чат или группа',
+			'Для личных сообщений откройте своего бота и нажмите «Запустить». Для группы добавьте в неё бота и разрешите ему отправлять сообщения.',
+			'Введите числовой идентификатор чата. У группы он отрицательный, сохраните знак минус. Перед включением отправьте пробное сообщение.')
+		const ids=db.dnsOrder||Object.keys(db.nodes).map(Number)
+		function picker(field,label,all,...help){
+			const box=group(fields,label,...help)
+			const mode=make('select')
+			mode.setAttribute('aria-label',label)
+			mode.add(new Option(all,'all'))
+			mode.add(new Option('Выбранные серверы','selected'))
+			const initial=saved?.[field]
+			mode.value=Array.isArray(initial)?'selected':'all'
+			const selected=[...(initial||[])]
+			const list=make('div','mp-tg-list')
+			const warning=txt('','mp-info mp-block')
+			box.append(mode,list,warning)
+			function render(focus){
+				const chosen=mode.value==='selected'
+				list.hidden=!chosen
+				list.replaceChildren()
+				if(chosen){
+					const order=field==='via'?[...selected,...ids.filter(id=>!selected.includes(id))]:ids
+					for(const id of order){
+						const node=db.nodes[id],index=selected.indexOf(id)
+						const line=make('div','mp-tg-server')
+						const name=(field==='via'&&index>=0?(index+1)+'. ':'')+node.name
+						const check=toggle(name,node.disabled?'Выключен':'',index>=0,line)
+						check.dataset.id=String(id)
+						check.setAttribute('aria-label',node.name)
+						check.onchange=()=>{
+							if(check.checked)selected.push(id)
+							else selected.splice(index,1)
+							render(id)
+						}
+						if(field==='via'&&index>=0&&selected.length>1){
+							for(const [text,glyph,move] of [['Выше','↑',-1],['Ниже','↓',1]]){
+								const b=bt(glyph,()=>{
+									selected.splice(index,1)
+									selected.splice(index+move,0,id)
+									render(id)
+								},'mp-switch')
+								b.setAttribute('aria-label',text+' · '+node.name)
+								b.disabled=index+move<0||index+move>=selected.length
+								line.append(b)
+							}
+						}
+						list.append(line)
+					}
+				}
+				const candidates=chosen?selected:ids
+				warning.textContent=!ids.length?'Сначала добавьте сервер.':!candidates.length?'Выберите хотя бы один сервер.':
+					candidates.every(n=>db.nodes[n].disabled)?'Все серверы выключены.':''
+				warning.hidden=!warning.textContent
+				if(focus!==undefined)list.querySelector('[data-id="'+focus+'"]')?.focus()
+			}
+			mode.onchange=()=>render()
+			render()
+			return ()=>mode.value==='selected'?[...selected]:null
+		}
+		const watch=picker('watch','За какими серверами наблюдать','Все включённые серверы',
+			'В режиме «Все включённые серверы» новые серверы попадают под наблюдение автоматически. В выборочном режиме бот сообщает только об отмеченных серверах.',
+			'Используются обычные проверки доступности MyProxy. Выбор серверов для доставки задаётся отдельно.')
+		const via=picker('via','Отправлять через','Автоматически',
+			'При каждой отправке MyProxy по очереди пробует включённые серверы до первого подтверждения Telegram. В автоматическом режиме используется порядок добавления серверов.',
+			'В выборочном режиме отметьте нужные серверы и задайте порядок стрелками. Если доступен только один путь и он оборвётся, уведомление придёт после восстановления связи. Прямой отправки с входного сервера нет.')
+		const times=make('div','mp-tg-times')
+		fields.append(times)
+		function minutes(label,key,help){
+			const list=make('select')
+			list.setAttribute('aria-label',label)
+			for(let i=1;i<=30;i++)list.add(new Option(i+' мин',i))
+			list.value=String(saved?.[key]||2)
+			group(times,label,help).append(list)
+			return list
+		}
+		const down=minutes('Сообщить о сбое через','down','Отсчёт начинается с первой неудачной проверки. Если связь вернулась раньше, бот ничего не отправит. Пока сбой продолжается, повторных сообщений не будет.')
+		const up=minutes('О восстановлении через','up','Бот дождётся устойчивой связи и укажет время восстановления по первой успешной проверке. Если связь снова пропадёт, отсчёт начнётся заново.')
+		const config=()=>({enabled:enabled.checked,token:token.value.trim(),chat:chat.value.trim(),watch:watch(),via:via(),down:Number(down.value),up:Number(up.value)})
+		const initial=JSON.stringify(config())
+		unsaved=()=>initial!==JSON.stringify(config())
+		const result=txt('','mp-info')
+		result.hidden=true
+		result.setAttribute('role','status')
+		const test=bt('Отправить пробное сообщение',async()=>{
+			if(test.disabled||loading)return
+			test.disabled=true
+			result.className='mp-info'
+			result.hidden=false
+			result.textContent='Отправляю…'
+			try{
+				const {id}=await api({op:'telegram_test',config:config()})
+				while(result.isConnected){
+					await new Promise(resolve=>setTimeout(resolve,900))
+					if(!result.isConnected)return
+					const {result:reply}=await api({op:'telegram_result',id})
+					if(!reply)continue
+					if(reply.error)throw Error(reply.error+(reply.retry?' Повторите через '+reply.retry+' с.':''))
+					result.className='mp-ready'
+					result.textContent='Telegram принял сообщение через «'+reply.server+'».'
+					break
+				}
+			}catch(e){result.className='mp-info mp-block';result.textContent=e.message}
+			finally{test.disabled=false}
+		},'mp-switch')
+		const testRow=make('div','mp-tg-label mp-tg-test')
+		testRow.append(test,optionHelp('Пробное сообщение','Отправляет одно сообщение с текущими параметрами формы даже при выключенных уведомлениях. Настройки не сохраняются.'))
+		fields.append(testRow,result)
+		function save(data,text){
+			task(async()=>{
+				const response=await api(data)
+				db.rev=response.rev
+				db.telegram=response.telegram
+				telegramSettings(text)
+			},'Сохраняю…')
+		}
+		main('Сохранить',()=>save({op:'telegram_save',config:config()},enabled.checked?'Уведомления включены.':'Настройки сохранены. Уведомления выключены.'))
+		if(saved){
+			const label='Удалить настройки Telegram'
+			const remove=bt(label,()=>{
+				const {dialog,title}=detailDialog('Отмена')
+				title.textContent=label+'?'
+				dialog.append(txt('MyProxy удалит токен, ID чата и очередь сообщений. Бот и переписка в Telegram сохранятся.'),
+					row(bt('Отмена',()=>dialog.close()),bt('Удалить',()=>{dialog.close();save({op:'telegram_delete',confirm:true},'Настройки Telegram удалены.')},'mp-danger-fill')))
+				dialog.showModal()
+			},'mp-action mp-risk')
+			const line=make('div','mp-tg-label')
+			line.append(remove,optionHelp(label,'Отключает уведомления и удаляет сохранённые параметры из MyProxy. Чтобы просто приостановить отправку, выключите уведомления и сохраните настройки.'))
+			fields.append(line)
+		}
+	}
+
 	function transfer(){
 		screen('Настройки',location.hostname,false,{page:'settings'})
 		themeSettings()
@@ -4576,17 +4744,18 @@
 		if(absent.length)option('Назначения без клиента','Проверить и удалить устаревшие привязки · '+absent.length,()=>cleanupExits(absent))
 		option('Подписки Xray',db.xray?.some(s=>!xrayOwner(s))?'Есть подписки без привязки. Выберите клиента.':db.xray?.length?'Сохранено — '+db.xray.length+' · ссылки и доступ клиентов':'Для Happ и других приложений с поддержкой полного JSON Xray.',xrayList)
 		option('Домен и порт',db.endpoint?'VPN · '+db.endpoint.host+':'+db.endpoint.port+' · панель по '+(db.endpoint.site||'IP'):'Адреса панели и VPN.',addresses)
+		option('Уведомления в Telegram',db.telegram?.enabled?(db.telegram.error||'Включены · '+(db.telegram.watch?'выбрано серверов — '+db.telegram.watch.length:'все включённые серверы')):'Выключены',()=>telegramSettings())
 		option('Скачать резервную копию','Маршруты, подписки Xray, клиенты и ключи. С паролем или в открытом JSON.',()=>migration('export'))
 		option('Восстановить клиентов Amnezia','Вернуть выбранные профили из копии. Уже подключённые устройства сохранятся.',()=>migration('clients'))
 		if(db.nodes['0'])detail('У вас старый туннель awg-link. Для этой установки доступен перенос на новый сервер.')
 		else{
-			option('Восстановить настройки','Выбрать тему панели, серверы, выходы, назначения клиентов и правила сайтов из копии. Клиенты Amnezia сохранятся.',()=>migration('settings'))
-			if(n||db.pending||Object.keys(db.rules).length||db.domainRouting||db.xray?.length)
+			option('Восстановить настройки','Выбрать тему панели, Telegram, серверы, выходы, назначения клиентов и правила сайтов из копии. Клиенты Amnezia сохранятся.',()=>migration('settings'))
+			if(n||db.pending||Object.keys(db.rules).length||db.domainRouting||db.xray?.length||db.telegram)
 				option('Очистить настройки MyProxy','Отключить выходы, удалить подписки Xray, доступы Keenetic, назначения клиентов и списки доменов и IP. Интернет через VPN перестанет работать.',resetSettings,true)
 			else detail('Серверов и выходов пока нет. Для возврата маршрутов выберите «Восстановить настройки».')
 		}
 		fields.append(make('h2','mp-divider','Переезд на другой сервер'))
-		if(n||db.pending||db.clients.length>1||db.xray?.length)detail('Чтобы перенести и клиентов Amnezia, откройте «Настройки» на новом сервере сразу после установки MyProxy.')
+		if(n||db.pending||db.clients.length>1||db.xray?.length||db.telegram)detail('Чтобы перенести и клиентов Amnezia, откройте «Настройки» на новом сервере сразу после установки MyProxy.')
 		else option('Перенести вместе с клиентами','Для чистой установки. Перенесутся маршруты и только отмеченные профили. Тестовый профиль заменится.',()=>migration('move'))
 	}
 	function resetSettings(){
@@ -4595,6 +4764,7 @@
 		summary((names.length?'Отключатся '+names.join(', ')+'. ':'')+'Будет удалено выходов — '+Object.keys(db.rules).length+'.')
 		detail('Панель удалит импортированные выходы и ссылки подписок, ключи Xray, сохранённые доступы SSH, местные ключи туннелей, правила и списки доменов и IP. Выход по умолчанию снова будет заблокирован.'+(db.pending?' Открытое приглашение будет отменено.':'')+' Клиенты Amnezia, пароль администратора и настройки на выходных серверах сохранятся.')
 		if(db.clients.some(c=>c.keenetic))detail('Сохранённые доступы Keenetic будут удалены из MyProxy. На самих роутерах токены останутся действующими.')
+		if(db.telegram)detail('Токен бота и настройки уведомлений Telegram будут удалены из MyProxy.')
 		fields.append(txt('Интернет через VPN будет заблокирован до настройки маршрутов. Если вы открыли панель через этот VPN, заранее проверьте доступ к ней по IP вне VPN.','mp-readout mp-block'))
 		detail('Для возврата настроек понадобится копия MyProxy. Для файла .mpbackup сохраните и пароль архива.')
 		fields.append(bt('Сначала проверить копию',()=>migration('settings')))
@@ -4662,6 +4832,7 @@
 			const current=document.documentElement.dataset.theme,same=current===info.theme
 			choice('theme',null,'Тема панели',(same?'':themeNames.get(current)+' → ')+themeNames.get(info.theme),same?'same':'replace')
 		}
+		if(info.telegram)choice('telegram',null,'Уведомления в Telegram','Токен бота, ID чата, серверы и задержки. После восстановления проверьте чат и включите отправку.',db.telegram?'replace':'add',!db.telegram)
 		fields.append(make('h2','mp-divider','Серверы · '+info.servers.length+(info.routing?.serversOff?' · выключено '+info.routing.serversOff:'')))
 		for(const node of info.servers){
 			const text=[serverCountry(node),node.ip,node.disabled?'выключен в копии':'включён в копии'].filter(Boolean)
@@ -4773,6 +4944,7 @@
 			fields.append(d)
 		}
 		if(plan.theme)pair('Тема панели',themeNames.get(plan.theme))
+		if(plan.telegram)pair('Уведомления в Telegram','Вернутся настройки и токен из копии. Отправку нужно включить вручную.')
 		if(plan.keeneticHold)pair('Синхронизация Keenetic','Автосинхронизация приостановится, пока вы не проверите списки в карточке клиента.')
 		for(const [name,url,exists] of plan.keenetic||[]){
 			pair('Keenetic · '+name,url+' · '+(exists?'Заменится сохранённый токен.':'Токен будет восстановлен.')+' Чтобы возобновить автосинхронизацию, подтвердите настройки в карточке клиента.')
@@ -4788,10 +4960,11 @@
 			fields.append(txt(change.before+' → '+change.after+
 				(change.rules.length?'. Изменится выход для '+change.rules.join(', ')+'.':''),'mp-readout mp-block'))
 		}
-		if(!plan.themeOnly&&!plan.keeneticOnly)detail('Текущие клиенты Amnezia и пароль панели сохранятся. Соединения на изменённых маршрутах могут прерваться. После восстановления проверьте связь с выходами.')
+		if(!plan.themeOnly&&!plan.keeneticOnly&&!plan.telegramOnly)detail('Текущие клиенты Amnezia и пароль панели сохранятся. Соединения на изменённых маршрутах могут прерваться. После восстановления проверьте связь с выходами.')
 		main('Восстановить выбранное',()=>task(async()=>{
 			const result=await send('settings_restore',{selection,token:plan.token,confirm:true})
 			await finishRestore(result,plan.themeOnly?'Тема панели восстановлена.':
+				plan.telegramOnly?'Настройки восстановлены. Проверьте получателя и включите уведомления в Telegram.':
 				plan.keeneticOnly?'Доступы Keenetic восстановлены. Проверьте подключение в карточке клиента.':
 				'Выбранные настройки восстановлены. '+(selection.domains?'Маршрутизация по доменам и IP '+(selection.resumeRouting?'включена. ':'выключена. '):'')+'Проверьте связь с выходами.')
 		},'Восстанавливаю выбранные настройки…'))
@@ -4838,6 +5011,7 @@
 				if(info.routing?.serversOff)detail('В копии выключено серверов — '+info.routing.serversOff+'. Они останутся выключенными.')
 				if(info.xrayCount)detail('Подписок Xray — '+info.xrayCount+'. При смене адреса панели добавьте в приложение ссылки с новым адресом.')
 				if(info.sshCount)detail('Сохранённых доступов SSH — '+info.sshCount+'. Переключение выходов на новый вход подтверждается отдельно.')
+				if(info.telegram)detail('Перенесутся настройки Telegram и токен бота. На новом сервере проверьте получателя и включите уведомления.')
 				if(info.routing?.lists!==undefined){
 					detail(ruleTotals(info.routing)+(info.routing.enabled?'.':'. В копии маршрутизация выключена.'))
 					resume=resumeChoice(info.routing)
@@ -4945,6 +5119,7 @@
 				note.textContent=plain?'В JSON видны конфиги выходов, ссылки подписок, ключи Xray, пароли и закрытые ключи SSH, ключи Amnezia и туннелей. Получив файл, другой человек может войти на ваши серверы. Не пересылайте его.':
 					(count?'В копию войдут данные для входа по SSH. Серверов — '+count+'. ':'Сохранённых подключений SSH нет. ')+'Храните пароль архива отдельно от файла.'
 				note.textContent+=plain?' Сохранённые токены Keenetic будут видны целиком и дадут доступ к роутерам.':' Сохранённые токены Keenetic войдут в зашифрованную копию.'
+				if(db.telegram)note.textContent+=plain?' Токен бота Telegram тоже будет виден целиком.':' В копию войдут настройки и токен бота Telegram.'
 				submit.textContent=plain?'Скачать открытый JSON':'Создать и скачать'
 			}
 		}
@@ -4992,6 +5167,7 @@
 				}
 				detail('Серверов с сохранённым доступом SSH — '+info.sshCount+'.')
 				if(info.keeneticCount)detail('Роутеров Keenetic с токеном — '+info.keeneticCount+'.'+(plain?' Полные токены находятся в разделе keenetic, поле token.':''))
+				if(info.telegram)detail('Настройки Telegram сохранены.'+(plain?' Полный токен бота находится в разделе telegram, поле token.':''))
 				if(plain)fields.append(txt('В начале файла есть сводка overview. В разделе ssh поле secret содержит пароль или закрытый ключ. Не пересылайте этот файл.','mp-backup-warning'))
 				else detail('Для восстановления понадобится пароль архива.')
 				if(!db.nodes['0'])main('Проверить копию',()=>migration('settings'))

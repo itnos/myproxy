@@ -1,5 +1,5 @@
 #!/bin/bash
-# MyProxy v1.6.30. Parse the whole function before running anything.
+# MyProxy v1.6.31. Parse the whole function before running anything.
 myproxy_setup() (
   set -euo pipefail
   umask 077
@@ -39,11 +39,11 @@ mp_done() {
   printf 'MyProxy · %s за %02d:%02d\n' "$1" "$((elapsed/60))" "$((elapsed%60))"
 }
   trap 'mp_stop_timer' EXIT
-  local file=install.sh expected='a87ad01541cfaa30440b632bdccd2a75609f00e3e45fe2c44a592ce990dfd5c5' url tmp
+  local file=install.sh expected='958dcd80bc25b7c257f1c6e442c7af142fe605e08512811af0fc2ce4b1acfd54' url tmp
   if [[ "$#" -gt 0 && "$1" == --exit ]]; then
     shift
     file=install-exit.sh
-    expected='b6542b97e919aa54d58642d5b956a2575412897761d617bf0a9b4810fa6c28c2'
+    expected='d2d92569cbef788a8c3ff9674935b6a62664c2615cf631c35bf8b4c7790503f2'
   fi
   if [[ "$#" -eq 0 || "$1" != --check ]]; then
     export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -102,7 +102,7 @@ def update(ref):
             return
         time.sleep(1)
     sys.exit('Не удалось подтвердить результат. Проверьте журнал myproxy-update.')
-try:update('v1.6.30')
+try:update('v1.6.31')
 except U.UpdateError as exc:sys.exit(str(exc))
 except (OSError,KeyError,TypeError,ValueError):
     sys.exit('Не удалось подтвердить обновление. Проверьте службы myproxy-control и myproxy-update и установленную версию.')
@@ -130,10 +130,10 @@ fi
       apt-get -y --no-remove --no-install-recommends install wget ca-certificates
     fi
   fi
-  url="https://raw.githubusercontent.com/itnos/myproxy/v1.6.30/$file"
+  url="https://raw.githubusercontent.com/itnos/myproxy/v1.6.31/$file"
   tmp=$(mktemp -d)
   trap 'mp_stop_timer; rm -rf -- "$tmp"' EXIT
-  mp_stage 'v1.6.30 · Загружаю и проверяю установщик'
+  mp_stage 'v1.6.31 · Загружаю и проверяю установщик'
   if command -v wget >/dev/null; then
     wget --https-only -nv -T 30 -t 3 -O "$tmp/run.sh" "$url" || {
       echo 'Не удалось скачать установщик с GitHub. Проверьте интернет на сервере и повторите запуск.' >&2

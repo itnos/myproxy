@@ -1024,6 +1024,7 @@ def server_status(st,only=None,*,routes=None):
 
 def public(st):
     out=json.loads(json.dumps(st))
+    if 'telegram' in out:out['telegram']=telegram.public(st)
     routers=out.pop('keenetic',{})
     out.pop('xray',None)
     try:
@@ -1294,6 +1295,7 @@ def remove_node(q,st,n):
         cmd('systemctl','disable','--now','awg-link.service')
         for file in ('private','link.conf','shared'):(LEG.parent/file).unlink(missing_ok=True)
     del st['nodes'][str(n)]
+    T.telegram_removed(st,{str(n)})
     if 'dnsOrder' in st:st['dnsOrder']=N.dns_order(st)
     st['rev']+=1
     N.save(st)
@@ -1726,6 +1728,296 @@ def reserve_operation(op):
         finally:_domain_waiter.release()
     if not busy.acquire(False):raise Reject('Уже выполняется другая операция. Повторите чуть позже.')
 
+# Telegram consumes existing health samples. Neither a test nor a retry changes
+# policy, triggers a probe, or uses the entry server's default route.
+TG_HOST='api.telegram.org'
+TG_NETWORK='Не удалось отправить сообщение через выбранные серверы.'
+TG_RATE='Telegram ограничил частоту отправки.'
+TG_CONFIG='Проверьте настройки бота и чата Telegram.'
+TG_CANCEL='Настройки изменились. Повторите проверку.'
+_tg_test_lock=threading.Lock()
+_tg_test=None
+
+def telegram_servers(st,item,field):
+    ids=item[field] if item[field] is not None else N.dns_order(st)
+    return [n for n in ids if type(n) is int and 0<=n<=220 and str(n) in st['nodes'] and not N.exit_off(st,n)]
+
+def telegram_current(st,current,ids):
+    # Check the identity and administrator's switch again just before sending.
+    # The last reachability verdict never removes a transport candidate.
+    for n in ids:
+        key=str(n)
+        node=current['nodes'].get(key)
+        if not node or N.exit_off(current,n) or N._identity(n,node)!=N._identity(n,st['nodes'][key]):return False
+    return True
+
+def telegram_post(n,item,text,valid):
+    import ssl,http.client
+    require(type(n) is int and 0<=n<=220,'Выберите выходной сервер.')
+    binding=N.xray_binding(n)
+    address=N.probe_dns(TG_HOST,binding)[0]
+    body=json.dumps(dict(chat_id=item['chat'],text=text,link_preview_options=dict(is_disabled=True)),
+                    ensure_ascii=False).encode()
+    header=('POST /bot'+item['token']+'/sendMessage HTTP/1.1\r\nHost: '+TG_HOST+
+            '\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: '+str(len(body))+'\r\n\r\n')
+    # A raw bound socket cannot reconnect via a system resolver, HTTP proxy or redirect.
+    with N.probe_socket(binding,N.public_v4(address),443,socket.SOCK_STREAM) as raw:
+        with ssl.create_default_context().wrap_socket(raw,server_hostname=TG_HOST) as conn:
+            if not valid():return 0,{}
+            conn.sendall(header.encode('ascii')+body)
+            with http.client.HTTPResponse(conn) as response:
+                response.begin()
+                data=response.read(65537)
+                if len(data)>65536:raise ValueError()
+                return response.status,json.loads(data)
+
+def telegram_send(st,item,text,valid):
+    ids=telegram_servers(st,item,'via')
+    if not ids:return dict(error='Нет включённых серверов для отправки.',retry=60)
+    for n in ids:
+        try:
+            if not valid():return dict(error=TG_CANCEL,retry=1)
+            status,data=telegram_post(n,item,text,valid)
+            if not status:return dict(error=TG_CANCEL,retry=1)
+            if type(data) is not dict:continue
+            if status==200 and data.get('ok') is True and type(data.get('result',{}).get('message_id')) is int:
+                return dict(server=st['nodes'][str(n)]['name'])
+            code=data.get('error_code',status)
+            if code==429:
+                params=data.get('parameters')
+                wait=params.get('retry_after') if type(params) is dict else None
+                return dict(error=TG_RATE,retry=wait if type(wait) is int and 0<wait<=2147483647 else 60)
+            if code in (401,404):return dict(error='Telegram отклонил токен. Проверьте токен бота.',retry=None)
+            if code in (400,403):return dict(error='Проверьте ID чата и право бота отправлять сообщения. В личном чате нажмите «Запустить».',retry=None)
+        except Exception:
+            # No raw network errors, response descriptions or request URLs in logs or UI.
+            continue
+    return dict(error=TG_NETWORK,retry=60)
+
+def telegram_title(st):
+    domain=st.get('endpoint',{}).get('domain')
+    return 'MyProxy · '+(domain or P.gateway())
+
+def telegram_draft(q,st):
+    require(set(q)=={'op','rev','config'} and type(q['config']) is dict and
+            set(q['config'])==set(T.TELEGRAM_FIELDS)|{'token'},TG_CONFIG)
+    item=q['config'].copy()
+    if item['token']=='' and st.get('telegram'):item['token']=T.open_telegram(st)['token']
+    return T.validate_telegram(item,st)
+
+def telegram_test(q,st):
+    global _tg_test
+    item=telegram_draft(q,st)
+    require(_tg_test_lock.acquire(False),'Пробное сообщение уже отправляется.')
+    job=_tg_test=dict(id=secrets.token_hex(16))
+    def test():
+        try:
+            def valid():
+                if T.journal().exists():return False
+                current=N.settings()
+                return current.get('telegram')==st.get('telegram') and telegram_current(st,current,telegram_servers(st,item,'via'))
+            res=telegram_send(st,item,telegram_title(st)+'\n✅ Проверка уведомлений в Telegram.',valid)
+            job['result']=res
+        except Exception:job['result']=dict(error=TG_NETWORK)
+        finally:_tg_test_lock.release()
+    try:threading.Thread(target=test,daemon=True,name='telegram-test').start()
+    except Exception:
+        _tg_test_lock.release()
+        raise
+    return dict(id=job['id'])
+
+def telegram_edit(q,st):
+    if q['op']=='telegram_delete':
+        require(set(q)=={'op','rev','confirm'} and q['confirm'] is True and 'telegram' in st,TG_CONFIG)
+        del st['telegram']
+    else:T.store_telegram(st,telegram_draft(q,st))
+    if 'telegram' in st:st['telegram']['edit']=secrets.token_hex(8)
+    st['rev']+=1
+    N.save(st)
+    telegram.wake.set()
+    return dict(ok=True,rev=st['rev'],telegram=telegram.public(st))
+
+
+def telegram_message(st,batch):
+    def stamp(t):return time.strftime('%d.%m %H:%M',time.gmtime(t))
+    def duration(seconds):
+        minutes=max(1,seconds//60)
+        hours,minutes=divmod(minutes,60)
+        return (str(hours)+' ч ' if hours else '')+str(minutes)+' мин'
+    lines=[telegram_title(st)+' · UTC']
+    for k,row in batch.items():
+        node=st['nodes'][k]
+        name=node['name']+(' · '+node['code'] if node.get('code') else '')
+        start=row['start']
+        if 'end' in row:
+            end=row['end']
+            label='Сервер снова доступен' if row['sent'] else 'Сбой завершён'
+            lines.append('🟢 '+label+' · '+name+'\n'+stamp(start)+' — '+stamp(end)+' · '+duration(end-start))
+        else:lines.append('🔴 Сервер недоступен · '+name+'\nС '+stamp(start))
+    return '\n\n'.join(lines)
+
+class TelegramMonitor:
+    """One persisted incident per server. Only the sampler writes the outbox."""
+    def __init__(self):
+        self.wake=threading.Event()
+        self.state={}
+        self.sending=None
+        self.saved=None
+        self.status=(None,{})
+        self.generations={}
+    def public(self,st):
+        item=st.get('telegram')
+        if not item:return None
+        epoch,status=self.status
+        result={k:item[k] for k in T.TELEGRAM_FIELDS}
+        if epoch==item['epoch']:result.update(status)
+        return result
+    def load(self,epoch):
+        path=N.ROOT/'telegram-state.json'
+        try:
+            data=json.loads(path.read_text())
+            if data['epoch']==epoch and type(data['rows']) is dict:return data
+        except (FileNotFoundError,KeyError,TypeError,ValueError):pass
+        return dict(epoch=epoch,rows={})
+    def persist(self):
+        raw=json.dumps(self.state,sort_keys=True)
+        if raw==self.saved:return
+        N.put(N.ROOT/'telegram-state.json',raw+'\n',0o600)
+        self.saved=raw
+    def observe(self,st,now):
+        cfg=st['telegram']
+        rows=self.state['rows']
+        watched={str(n) for n in telegram_servers(st,cfg,'watch')}
+        for k in rows.keys()-watched:del rows[k]
+        with N.health.lock:
+            samples=dict(N.health.rows)
+            instant=N.health.clock()
+            generations={k:N.health.generation[int(k)] for k in watched}
+        pending={}
+        previous,self.generations=self.generations,generations
+        for k in sorted(watched,key=int):
+            n=int(k)
+            node=st['nodes'][k]
+            # Re-encryption of an imported profile must not create a new incident.
+            key=N.exit_usage.key(n,node)
+            row=rows.get(k)
+            if row and (row['key']!=key or (k in previous and previous[k]!=generations[k])):
+                del rows[k]
+                row=None
+            sample=samples.get(n)
+            # No transitions on stale data, a lone positive probe or time spent offline.
+            if not sample or sample['key']!=N._identity(n,node) or instant-sample['at']>95:continue
+            stable=sample['at']-sample['since']
+            since=now-int(instant-sample['since'])
+            if sample['good']:
+                if not row or stable<cfg['up']*60:continue
+                if 'end' not in row:row.update(end=max(row['start'],since),ready=now+30)
+            else:
+                if not row:
+                    if stable<cfg['down']*60:continue
+                    row=rows[k]=dict(key=key,start=since,sent=False,ready=now+30)
+                # A second interruption before delivery cancels the queued 'up'.
+                row.pop('end',None)
+                if row['sent']:continue
+            pending[k]=row.copy()
+        # The first confirmed transition opens one 30-second window for all servers.
+        return pending if any(row['ready']<=now for row in pending.values()) else {}
+    def complete(self,job,now):
+        state=self.state
+        if job['epoch']!=state.get('epoch'):return
+        result=job['result']
+        if 'error' in result:
+            if result['error']==TG_CANCEL:return
+            wait=result.get('retry')
+            state.update(error=result['error'],retry=now+wait if wait else None)
+            return
+        state.pop('retry',None)
+        state.pop('error',None)
+        state['last']=now
+        for k,sent in job['batch'].items():
+            row=state['rows'].get(k)
+            if not row or (row['key'],row['start'])!=(sent['key'],sent['start']):continue
+            if 'end' not in sent:row['sent']=True
+            else:del state['rows'][k]
+    def dispatch(self,st,batch):
+        job=self.sending=dict(epoch=st['telegram']['epoch'],batch=batch)
+        observed=self.generations
+        via=telegram_servers(st,st['telegram'],'via')
+        def valid():
+            if T.journal().exists():return False
+            current=N.settings()
+            if current.get('telegram')!=st['telegram']:return False
+            if not telegram_current(st,current,via+list(map(int,batch))):return False
+            # A slow attempt can outlive the outage. Rebuild the message on the
+            # next tick instead of sending an obsolete alert through a reserve.
+            with N.health.lock:
+                for k,event in batch.items():
+                    n=int(k)
+                    sample=N.health.rows.get(n)
+                    if (not sample or sample['good']!=('end' in event) or N.health.generation[n]!=observed[k]
+                            or N.health.clock()-sample['at']>95):return False
+            return True
+        def send():
+            try:
+                item=T.open_telegram(st)
+                job['result']=telegram_send(st,item,telegram_message(st,batch),valid)
+            except P.PairError:job['result']=dict(error=TG_CONFIG,retry=None)
+            except Exception:job['result']=dict(error=TG_NETWORK,retry=60)
+            self.wake.set()
+        try:threading.Thread(target=send,daemon=True,name='telegram-send').start()
+        except Exception:
+            self.sending=None
+            raise
+    def tick(self,st,now):
+        cfg=st.get('telegram')
+        if self.sending and 'result' in self.sending:
+            self.complete(self.sending,now)
+            self.sending=None
+        if not cfg or not cfg['enabled']:
+            if self.state or self.saved is None:
+                (N.ROOT/'telegram-state.json').unlink(missing_ok=True)
+                self.state={}
+                self.saved=''
+                self.status=(None,{})
+            return
+        if self.state.get('epoch')!=cfg['epoch']:
+            self.state=self.load(cfg['epoch'])
+            self.saved=None
+        state=self.state
+        if state.get('edit')!=cfg.get('edit'):
+            state['edit']=cfg.get('edit')
+            if state.get('error')!=TG_RATE:
+                state.pop('retry',None)
+                state.pop('error',None)
+        batch=self.observe(st,now)
+        count=sum(not row['sent'] or 'end' in row for row in state['rows'].values())
+        if not count and state.get('retry',0) is not None and (state.get('error')!=TG_RATE or state['retry']<=now):
+            state.pop('retry',None)
+            state.pop('error',None)
+        self.persist()
+        status={k:state[k] for k in ('last','error','retry') if k in state}
+        self.status=(cfg['epoch'],dict(status,pending=count))
+        retry=state.get('retry',0)
+        if batch and not self.sending and retry is not None and retry<=now:self.dispatch(st,batch)
+    def watch(self):
+        stamp=None
+        while True:
+            self.wake.clear()
+            try:
+                if not T.journal().exists():
+                    stat=N.CONF.stat()
+                    changed=(stat.st_ino,stat.st_mtime_ns)
+                    if changed!=stamp:
+                        st=N.settings()
+                        stamp=changed
+                    self.tick(st,int(time.time()))
+            except Exception:
+                self.status=(self.state.get('epoch'),dict(error='Не удалось обработать уведомления. Проверьте хранилище Telegram.'))
+            self.wake.wait(3)
+
+telegram=TelegramMonitor()
+
+
 class ResourceHistory:
     """Ingress host only. The sampler is the sole writer, outside routing locks."""
     fields=('first','last','busy','ticks','cpu_peak','cpu_n','high',
@@ -1954,6 +2246,10 @@ def run(q):
             node=N.exit_usage.key(int(node),st['nodes'][node])
         return dict(chart=N.history.chart(period,client,node) if N.history else None)
     require(not T.journal().exists(),'Служба завершает изменение настроек. Обновите данные чуть позже.')
+    if op=='telegram_result':
+        job=_tg_test
+        require(set(q)=={'op','id','rev'} and job and q['id']==job['id'],'Запустите проверку ещё раз.')
+        return dict(result=job.get('result'))
     if op=='keenetic_progress':
         require(I.keenetic_fields(q) and T.valid_ref(q['ref']),I.KS_BAD)
         with lock:
@@ -2016,6 +2312,8 @@ def run(q):
         if op=='enroll':
             return P.claim(q,st,sys.modules[__name__])
         require(q.get('rev')==st['rev'],'Конфигурация уже изменилась. Обновите страницу.')
+        if op=='telegram_test':return telegram_test(q,st)
+        if op in ('telegram_save','telegram_delete'):return telegram_edit(q,st)
         if op in ('exit_save','exit_delete','exit_cleanup','client_exit'):return edit_exit(q,st)
         if op in ('rule','delete'):
             require('exitProfiles' not in st and not st.get('clientExits') and not st.get('skipCommonRules'),
@@ -2163,7 +2461,7 @@ class WebWatchdog:
 def routing_stamp(st):
     # Ревизия защищает форму от устаревших изменений. Для сети важны
     # только параметры подключения, назначения, правила и состояние выходов.
-    config={k:v for k,v in st.items() if k not in ('rev','nodes','_healthy','clientEntries','exitProfiles','clientExits','keenetic')}
+    config={k:v for k,v in st.items() if k not in ('rev','nodes','_healthy','clientEntries','exitProfiles','clientExits','keenetic','telegram')}
     config['prefixes']=N.prefix_index(st)
     config['clientExits']=st.get('clientExits',{})
     config['nodes']={k:{f:v for f,v in row.items() if f not in ('name','code')}
@@ -2310,6 +2608,7 @@ if __name__=='__main__':
         sampler.start()
         threading.Thread(target=monitor,daemon=True).start()
         threading.Thread(target=N.watch_exits,daemon=True,name='exit-health').start()
+        threading.Thread(target=telegram.watch,daemon=True,name='telegram-notifications').start()
         threading.Thread(target=N.watch_dns,daemon=True,name='dns-health').start()
         threading.Thread(target=watch_keenetic,daemon=True,name='keenetic-sync').start()
         threading.Thread(target=refresh_subscriptions,daemon=True,name='subscriptions').start()
