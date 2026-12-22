@@ -997,9 +997,10 @@
 	const sampleName='Alex'
 	// На открытой главной читаем готовые замеры без запуска проверок и продления сеанса.
 	let statusRequest=null,pendingTimer=0
+	const checksPending=()=>Object.values(db.nodes).some(s=>s.subscriptionChecking||(!s.disabled&&s.health==='pending'))
 	function followStartup(){
 		clearTimeout(pendingTimer)
-		if(Object.values(db.nodes).some(s=>!s.disabled&&s.health==='pending')){
+		if(checksPending()){
 			pendingTimer=setTimeout(pollServers,2000)
 		}
 	}
@@ -1019,7 +1020,7 @@
 		const last=Number(el('server-sync').dataset.at)
 		const label=last?'Данные на '+serverStamp(last):'Статусы серверов'
 		el('server-sync').classList.toggle('mp-waiting',!at)
-		const cadence=Object.values(db.nodes).some(s=>!s.disabled&&s.health==='pending')?' · каждые 2 с':' · каждые 10 с'
+		const cadence=checksPending()?' · каждые 2 с':' · каждые 10 с'
 		say('server-sync',label+(at?cadence:' · не удалось обновить, повторю автоматически'))
 	}
 	async function pollServers(){
@@ -1208,12 +1209,14 @@
 			const badge=make('span'),addr=make('span','mp-server-ip mp-mono')
 			const last=make('span','mp-server-last'),connection=txt('','mp-mini'),checked=txt('','mp-mini')
 			const proto=make('span','mp-server-proto',transport(s))
-			const subscriptionWarning=txt('','mp-mini mp-block')
+			const subscriptionWarning=txt('','mp-mini')
 			const info=make('div','mp-server-info')
 			info.append(badge,addr)
 			function drawStatus(){
-				subscriptionWarning.hidden=!s.sshIssue&&!s.subscriptionIssue
-				subscriptionWarning.textContent=s.sshIssue?'Ошибка подключения по SSH':s.subscriptionIssue?'Последнее обновление подписки не удалось. Нажмите на имя сервера → «Восстановить подключение».':''
+				subscriptionWarning.hidden=!s.sshIssue&&!s.subscriptionIssue&&!s.subscriptionChecking
+				subscriptionWarning.classList.toggle('mp-block',!s.subscriptionChecking)
+				subscriptionWarning.textContent=s.sshIssue?'Ошибка подключения по SSH':s.subscriptionChecking?'Проверяем подписку…':
+					s.subscriptionIssue?'Не удалось подтвердить настройки подписки. Проверьте её через меню сервера.':''
 				const ready=s.health==='up'
 				const status=off?'Выключен':!s.health||s.health==='pending'?'Проверяем выход':healthLabel[s.health]
 				const tone=off?'':ready?'mp-ready':healthHelp[s.health]?'mp-waiting':s.health==='down'?'mp-block':''
@@ -2067,7 +2070,7 @@
 		const server=db.nodes[id],members=server.subscriptionMembers||[id]
 		screen('Способ загрузки подписки',server.name)
 		summary('Серверов в подписке · '+members.length)
-		if(server.subscriptionIssue)fields.append(txt('Не удалось обновить подписку. Прежние настройки сохранены.','mp-readout mp-block'))
+		if(server.subscriptionIssue&&!server.subscriptionChecking)fields.append(txt('Не удалось проверить подписку. Прежние настройки сохранены.','mp-readout mp-block'))
 		const via=servicePicker('Загружать через',server.subscriptionVia,importPurpose,members)
 		main('Сохранить для всех серверов подписки',()=>task(async()=>{
 			const answer=await outboundApi('path',{id,via:via()})
@@ -2154,10 +2157,10 @@
 				}
 				body.append(txt(r.disabled?'Сервер останется выключенным.':r.same?'Перезапустится только этот сервер.':'Изменится только этот сервер. Его номер, имя и правила сохранятся.','mp-editor-note'))
 				const button=bt(r.disabled?'Сохранить':r.same?'Перезапустить':'Применить',()=>task(async()=>{
-					const result=await outboundApi('replace',{id,token:r.token,confirm:true})
+					await outboundApi('replace',{id,token:r.token,confirm:true})
 					closeEditor()
 					const msg=r.disabled?'Профиль сохранён. Сервер выключен.':r.same?'Сервер перезапущен.':'Подключение обновлено.'
-					await load(msg+(result.subscriptionIssue&&!r.disabled?' Чтобы проверить всю подписку, нажмите «Обновить из подписки».':''),true)
+					await load(msg,true)
 				},'Применяю проверенные настройки…'),'mp-mainbtn')
 				editorButtons(button,back)
 			},'Проверяю интернет и DNS…')

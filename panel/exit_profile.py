@@ -177,17 +177,21 @@ def _local_ips():
                    for a in dev.get('addr_info',[]) if a.get('local'))
     return own
 
-def resolve_outbound(host):
-    """Use only the returned numeric address to dial. Reject mixed DNS replies."""
+def outbound_addresses(host):
+    """Validate the complete answer before allowing any address from it."""
     try:
         host=_host(host)
         own=_local_ips()
         answers=socket.getaddrinfo(host,None,socket.AF_UNSPEC,socket.SOCK_STREAM)
         addresses=[ip.ip_address(a[4][0]) for a in answers]
         _check(addresses and all(_public(a) and a not in own for a in addresses))
-        return str(min(addresses,key=lambda a:a.version))
+        return addresses
     except Exception:
         raise ValueError('Адрес выхода должен указывать на другой публичный сервер.') from None
+
+def resolve_outbound(host):
+    """Use only the returned numeric address to dial."""
+    return str(min(outbound_addresses(host),key=lambda a:a.version))
 
 def subscription_url(url):
     try:

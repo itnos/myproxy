@@ -1,5 +1,5 @@
 #!/bin/bash
-# MyProxy v1.6.33. Only verified regular files are materialized.
+# MyProxy v1.6.34. Only verified regular files are materialized.
 set -euo pipefail
 umask 077
 if [[ ${1:-} != --check ]]; then export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; fi
@@ -70,7 +70,7 @@ fi
 trap 'mp_stop_timer; rm -rf -- "$dir"' EXIT
 cd "$dir"
 mp_stage 'Загружаю файлы MyProxy с GitHub и проверяю их целостность'
-archive='https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.6.33'
+archive='https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.6.34'
 if command -v curl >/dev/null; then
   curl -q --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 --max-filesize 4194304 -fsSL "$archive" -o source.tar.gz
 else
@@ -80,10 +80,10 @@ fi
 python3 -IB - <<'PY'
 import hashlib, pathlib, tarfile
 files={
-  "control.py": "42fd86220bee75e031d3c6483d746e823b286cb017a0381e7aab9277294994ee",
+  "control.py": "becb28464538386de62f99fefb3b2c455419ad2aea3bb00dada3567e9c3ee3c8",
   "deps.sh": "0cdb015ee946641c303f1151c2a9c3f79f71124a52e13c8e4cf16cd14d4301a7",
   "exit_install.py": "d841b0421c76cf392e22452db9fc4ca74fc5777e13796aec251de32948c0d2d5",
-  "exit_profile.py": "a30aaec368ffdaa8cedd9b88343e8e29acc4ab83d071e8b95d98e31cab8580d8",
+  "exit_profile.py": "645a5f91cd4b15a9e6aec3bd0b93075ea9f24278d2ef525cc9b235c1f815f403",
   "fetch_tools.py": "1ad53ccc0afe5bca332b51ac0a81e8862ff633092fdba4d5038636efbf0ba29c",
   "ingress.py": "5211b36f9d542d5d50850a25bfed3de8180f9b0f22733f68a8e6bc3a045dbf99",
   "install.sh": "eba2e6bf4eff8cfc16fdfaf7dd56271837835697dabec2a8362bd981dff2cf17",
@@ -96,12 +96,12 @@ files={
   "nginx-ip.in": "46b9219e2d5969bf41357d2c3e4777600f94c13d2ea3f12f4be5a21eebc5049d",
   "progress.sh": "56986bdf59fe1620cc3944fd3db9b814810017005fc6bc58153a0eef7c64488d",
   "relay.py": "6f969eaf890b097c634b0ff60001a2d7c91e77ed6e4961d727816890b47a5e10",
-  "repository.json": "de0d45420d5d54001210ad7bc10c52aaca7dbb12ad3c3b00a17fc33a500d7eed",
+  "repository.json": "990f6bef5647605170a04e04d0ff8baa0278e1b01f54e44fc5d2153ad2488f5d",
   "reverse.py": "443d4783744084792f8487f08bfa17deb0641f4d3917da7251ddbc46274ef414",
   "reverse_exit.py": "45b821b639afc82bb92606d066c1f5d8fb5f9cb3dbe44556c8c4d0685c77fbf1",
   "sshops.py": "c2a3c24710775dc78f2aa434437af1ebf8fbfd8c5ce95fb8658c59d0bfaad3ee",
   "static/admin.html": "f2ea912f840250161ad868de0867849c78b290b82555c072fe56530d82107f74",
-  "static/admin.js": "e0df47104276f9f0f412b8a8d82c886978b1891967a30186b4f6c3d61945d59a",
+  "static/admin.js": "d6f1ca542bcf12232472bc696046261db6f0730390992c0734d662ead0aad461",
   "static/studio.css": "34802b38de85f240884119a85fe964fee23012724f8fc2ab6a2a7a8d0cf7bbb3",
   "static/studio.html": "5a50fa854efee26a36c5de4137e9d990b5e3a5538465753e34f3768de2276975",
   "static/studio.js": "86b9d6475407e30b9f1e43ae5f7d6413c0673a87ac8e32b911c2b93452f8f452",
@@ -130,7 +130,7 @@ files={
   "tests/test_panel.py": "21af78c5f2dff0d3a38e786a17dd90ea621e13b211968d2db9216cac751c935e",
   "tests/test_public_security.py": "3c3b5f42d7130bbd4e62b0633c51ed6227348e345c0dc402dd4950e9b3068c31",
   "tests/test_reverse.py": "368c1d7df378d95179607937ef3e83fcde4b1d058247586183e697b15a869200",
-  "tests/test_service_paths.py": "6452b35767d29fd3a4e63ae3c6afcf0e4ca231d3b560855beb46160247342f4e",
+  "tests/test_service_paths.py": "c87ed1125990653ae865a6ccc24c56f43fb98376e3d0359732828ae2bd85d78c",
   "tests/test_settings.py": "182beaecde3ee036a1377b0cd60370fe08481aae50fb1cf5d7cc285676757697",
   "tests/test_shared.py": "a908575099bebb345d73119d9ece2244f8519eeb0af0ac329c33e4c3869c7081",
   "tests/test_ssh.py": "7080ec867dd49691c9d1a4841fcb19ce869c30a630c89b1052ac34cb8d7533cb",
@@ -157,7 +157,7 @@ with tarfile.open('source.tar.gz','r:gz') as arc:
         path.parent.mkdir(parents=True,exist_ok=True)
         path.write_bytes(data)
 if files:raise SystemExit('Missing files: '+str(list(files)))
-print('PASS MyProxy v1.6.33 SHA-256')
+print('PASS MyProxy v1.6.34 SHA-256')
 PY
 mp_stop_timer
 if [[ ${1:-} = --check ]]; then exit 0; fi

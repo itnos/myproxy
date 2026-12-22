@@ -1139,7 +1139,9 @@ def server_status(st,only=None,*,routes=None):
     watching=N.checked_exits(st)
     dns_watching=N.dns_nodes(st)
     nodes={}
-    issues=service_issues()
+    with lock:
+        checking=set(_subscription_checks)
+        issues=service_issues()
     # Keep the recovery screen reachable on a panel rolled back to an older
     # release. The real transport functions still reject ambiguous bindings.
     try:N.server_numbers(st);ambiguous=False
@@ -1161,6 +1163,7 @@ def server_status(st,only=None,*,routes=None):
         if row.get('subscription'):
             key=by_node.get(k)
             item['subscriptionIssue']=ambiguous or not key or issues.get(key)==service_stamp(st,key,key)
+            item['subscriptionChecking']=key in checking
             if key:
                 item['subscriptionVia']=[] if ambiguous else T.path_for(st,key)
                 item['subscriptionMembers']=sorted(map(int,imports[key]))
@@ -1600,6 +1603,75 @@ def refreshed_profiles(st,rows,records):
         matched[rec['uid']]=(n,row,original,rec)
     return matched.values()
 
+def subscription_scope(st,key):
+    # A repair may finish while another administrator edits the routing table.
+    # Only changes to the subscription, its members or its path invalidate it.
+    numbers=N.server_numbers(st)
+    group={int(k):(numbers[int(k)],N._identity(int(k),st['nodes'][k]),N.exit_off(st,k))
+           for k in T.import_members(st).get(key,())}
+    return service_stamp(st,key,key),group
+
+def verify_repaired_subscription(st,key,n,group):
+    # Check the provider after committing the tested profile. Never run a
+    # second import, move a DNS route or restart a sibling from this check.
+    _,url=T.open_outbound(st['nodes'][str(n)])
+    rows=[]
+    for slot in group:
+        if slot!=n and N.exit_off(st,slot):continue
+        node=st['nodes'][str(slot)]
+        profile,_=T.open_outbound(node)
+        rows.append((slot,node,profile))
+    _,records=import_list(url,st,T.path_for(st,key),set(group),rows)
+    resolved={}
+    for _,node,original,rec in refreshed_profiles(st,rows,records):
+        if not same_xray_settings(original,rec) and any(
+                original[k]!=rec[k] for k in ('kind','host','port','config')):return False
+        host=rec['host']
+        # A provider can shuffle A/AAAA records between the trial and the
+        # read-only check. A still valid, tested IP must not raise an alarm.
+        if host not in resolved:resolved[host]={str(a) for a in E.outbound_addresses(host)}
+        if node['ip'] not in resolved[host]:return False
+    return True
+
+# One worker per subscription. A second repair replaces the pending job.
+# The network request holds neither the configuration lock nor the writer.
+_subscription_checks={}
+def check_after_repair(key):
+    while True:
+        with lock:
+            job=_subscription_checks[key]
+        started,n,scope=job
+        stamp,group=scope
+        current=False
+        try:
+            st=N.settings()
+            current=not T.journal().exists() and subscription_scope(st,key)==scope
+            ok=current and verify_repaired_subscription(st,key,n,group)
+        except Exception:ok=False
+        with lock:
+            if _subscription_checks[key] is not job:continue
+            del _subscription_checks[key]
+            try:
+                if current and not T.journal().exists() and subscription_scope(N.settings(),key)==scope:
+                    service_issue(key,stamp,started,failed=not ok)
+            except Exception:
+                print('MyProxy: could not record subscription check',flush=True)
+            return
+
+def schedule_subscription_check(st,key,n):
+    # Called under lock only after a successful save. A failure to start the
+    # check cannot undo the repair or acknowledge a previous warning.
+    running=key in _subscription_checks
+    try:
+        scope=subscription_scope(st,key)
+        if n not in scope[1]:return
+        _subscription_checks[key]=(time.monotonic_ns(),n,scope)
+        if not running:
+            threading.Thread(target=check_after_repair,args=(key,),daemon=True,name='subscription-check').start()
+    except Exception:
+        if not running:_subscription_checks.pop(key,None)
+        print('MyProxy: could not start subscription check',flush=True)
+
 def repair_subscription(q,st):
     # Never accept a URL, IP, credentials or a node object from this UI.
     # A location list and a tested replacement have different, short-lived tickets.
@@ -1657,7 +1729,7 @@ def repair_subscription(q,st):
         return dict(token=ticket('locations',600,choices),items=items)
     if op=='outbound_replace':
         require(q['confirm'] is True,'Подтвердите замену профиля.')
-        node,tested,from_subscription=read('tested')
+        node,tested=read('tested')
         with lock:
             require(st==N.settings() and not U.running() and not T.journal().exists(),
                     'Настройки изменились. Проверьте подключение заново.')
@@ -1666,12 +1738,10 @@ def repair_subscription(q,st):
                 st['rev']+=1
                 N.save(st)
             else:put_imports(st,[(n,node)],tested=tested)
-            # A per-node repair cannot clear other members' refresh failures.
-            if from_subscription and T.import_members(st).get(key)=={str(n)}:
-                service_issue(key,stamp,time.monotonic_ns())
-        return dict(ok=True,rev=st['rev'],subscriptionIssue=service_issue(key,stamp))
-    from_subscription=op=='outbound_verify_profile'
-    if from_subscription:
+            schedule_subscription_check(st,key,n)
+            return dict(ok=True,rev=st['rev'],subscriptionIssue=service_issue(key,stamp),
+                        subscriptionChecking=key in _subscription_checks)
+    if op=='outbound_verify_profile':
         choices=read('locations')
         require(isinstance(q['uid'],str) and q['uid'] in choices,'Выберите свободную локацию из этой подписки.')
         rec=choices[q['uid']]
@@ -1694,7 +1764,7 @@ def repair_subscription(q,st):
     tested=test_subscription(st,[(n,node)],check_dns=True)
     address,dns_ok=tested[n]
     require(st==N.settings(),'Настройки изменились. Проверьте подключение заново.')
-    return dict(token=ticket('tested',120,(node,tested,from_subscription)),label=caption(rec),
+    return dict(token=ticket('tested',120,(node,tested)),label=caption(rec),
                 oldIp=row['ip'],ip=node['ip'],host=rec['host'],port=rec['port'],external=address,
                 dns=dns_ok,disabled=N.exit_off(st,n),same=node==row)
 

@@ -285,6 +285,7 @@ class ServicePaths(unittest.TestCase):
         return T.subscription_key(SOURCE)
     def trial_lab(self):
         self.replace(P,'check_slot')
+        self.replace(E,'outbound_addresses',side_effect=lambda host:[E.resolve_outbound(host)])
         self.replace(N,'namespace',return_value=(1,['ns'],None,0))
         self.replace(N,'attach')
         self.replace(N,'detach')
@@ -292,6 +293,14 @@ class ServicePaths(unittest.TestCase):
         self.replace(N,'dns_probe',return_value=True)
         N.start_import.reset_mock()
         N.stop_import.reset_mock()
+        self.addCleanup(self.wait_for_checks)
+
+    def wait_for_checks(self):
+        for worker in threading.enumerate():
+            if worker.name=='subscription-check':
+                worker.join(5)
+                self.assertFalse(worker.is_alive())
+        self.assertFalse(C._subscription_checks)
 
     def test_duplicate_location_dns_refresh(self):
         k=self.add_imports()
@@ -350,8 +359,11 @@ class ServicePaths(unittest.TestCase):
             refused(run,'outbound_replace',**dict(args,**bad))
         self.assertEqual(N.settings(),saved)
         E.resolve_outbound.side_effect=AssertionError('must use the tested address')
-        self.assertTrue(run('outbound_replace',**args)['subscriptionIssue'])
         self.assertFalse(self.fetch.called)
+        self.assertTrue(run('outbound_replace',**args)['subscriptionChecking'])
+        self.wait_for_checks()
+        self.assertEqual(self.fetch.call_count,2)
+        self.assertTrue(C.server_status(N.settings())['nodes']['5']['subscriptionIssue'])
         refused(run,'outbound_replace',**args)
         saved['rev']+=1
         saved['nodes']['5']['ip']='9.9.9.9'
@@ -359,6 +371,188 @@ class ServicePaths(unittest.TestCase):
         self.assertEqual(T.path_for(saved,k),[4,1])
         self.assertEqual([c.args[0] for c in N.start_import.call_args_list],[7,7,5])
         self.assertFalse(self.apply.called)
+
+    def test_repair_rechecks_rotating_profile_in_background(self):
+        k=self.add_imports()
+        self.trial_lab()
+        st=N.settings()
+        del st['nodes']['6']
+        original=self.profiles.splitlines()[0].replace('tls#','tls&fp=chrome#')
+        T.store_outbound(st['nodes']['5'],E.parse_outbounds(original)[0],SOURCE)
+        T.set_path(st,k,'auto')
+        N.save(st)
+        self.fetch.side_effect=TimeoutError
+        refused(run,'outbound_refresh',id=5)
+        stamp=C.service_stamp(st,k,k)
+        self.assertTrue(C.service_issue(k,stamp))
+        self.fetch.reset_mock()
+        E.resolve_outbound.return_value='9.9.9.9'
+        checked=run('outbound_verify_ip',id=5)
+        self.assertFalse(self.fetch.called)
+        renamed=original.split('#')[0].replace('chrome','firefox')
+        entries=[renamed+'#NL-1',renamed+'#NL-2']+[
+            self.profiles.splitlines()[1].replace('example.org','node%d.example.org'%i) for i in range(79)]
+        seen=[]
+        waiting=threading.Event()
+        release=threading.Event()
+        self.addCleanup(release.set)
+        self.replace(C,'service_socket',side_effect=lambda st,n,*args:seen.append(n))
+        def fetch(url,dial,deadline):
+            dial('source.example.org',4)
+            if len(seen)==1:raise TimeoutError
+            waiting.set()
+            if not release.wait(4):raise TimeoutError
+            return '\n'.join(entries)
+        self.fetch.side_effect=fetch
+        response=run('outbound_replace',id=5,token=checked['token'],confirm=True)
+        self.assertTrue(response['subscriptionChecking'])
+        self.assertTrue(waiting.wait(2))
+        self.assertFalse(C.busy.locked())
+        self.assertTrue(C.lock.acquire(timeout=1))
+        C.lock.release()
+        saved=N.settings()
+        pending=C.server_status(saved)['nodes']['5']
+        self.assertTrue(pending['subscriptionIssue'] and pending['subscriptionChecking'])
+        self.assertEqual(saved['nodes']['5']['ip'],'9.9.9.9')
+        self.assertEqual(saved['rev'],st['rev']+1)
+        self.assertEqual(seen,C.service_servers(st,'auto',{5})[:2])
+        self.assertNotIn(5,seen)
+        # An unrelated edit must not be lost or prevent the warning clearing.
+        saved['nodes']['1']['name']='Renamed'
+        saved['rev']+=1
+        N.save(saved)
+        release.set()
+        self.wait_for_checks()
+        reply=C.server_status(N.settings())['nodes']['5']
+        self.assertFalse(reply['subscriptionIssue'] or reply['subscriptionChecking'])
+        self.assertNotIn(k,C.service_issues())
+        self.assertNotIn(SOURCE,json.dumps(reply))
+        self.assertEqual(N.settings(),saved)
+        self.assertEqual([c.args[0] for c in N.start_import.call_args_list],[6,5])
+        self.assertFalse(self.apply.called)
+
+    def test_repair_checks_whole_group_without_updating_it(self):
+        k=self.add_imports()
+        self.trial_lab()
+        st=N.settings()
+        T.set_path(st,k,'direct')
+        N.save(st)
+        first,second=self.profiles.splitlines()
+        changed='vless://'+str(uuid.uuid4())+'@example.org:443?security=tls#West'
+        original=st['nodes']['6']
+        def repair(text,issue):
+            self.fetch.reset_mock()
+            self.fetch.return_value=text
+            v=run('outbound_verify_ip',id=5)
+            before=N.settings()
+            run('outbound_replace',id=5,token=v['token'],confirm=True)
+            self.wait_for_checks()
+            self.fetch.assert_called_once_with(SOURCE)
+            self.assertEqual(N.settings(),dict(before,rev=before['rev']+1))
+            result=C.server_status(N.settings())
+            for n in ('5','6'):
+                self.assertEqual(result['nodes'][n]['subscriptionIssue'],issue)
+                self.assertFalse(result['nodes'][n]['subscriptionChecking'])
+        repair(first,True)
+        repair(first+'\n'+changed,True)
+        repair('invalid subscription',True)
+        repair(self.profiles,False)
+        self.assertEqual(N.settings()['nodes']['6'],original)
+        st=N.settings()
+        st['nodes']['6']['disabled']=True
+        N.save(st)
+        C.service_issue(k,C.service_stamp(st,k,k),time.monotonic_ns(),True)
+        repair(first,False)
+        self.assertTrue(N.exit_off(N.settings(),6))
+        self.assertNotIn(6,[call.args[0] for call in N.start_import.call_args_list])
+        self.assertFalse(self.apply.called)
+
+    def test_recheck_handles_dns_rotation_and_rejects_invalid_answers(self):
+        k=self.add_imports()
+        addresses=E.outbound_addresses
+        self.trial_lab()
+        self.replace(E,'_local_ips',return_value=set())
+        self.replace(E,'outbound_addresses',side_effect=addresses)
+        dns=self.replace(socket,'getaddrinfo')
+        stamp=C.service_stamp(N.settings(),k,k)
+        C.service_issue(k,stamp,time.monotonic_ns(),True)
+        for values,issue in ((['9.9.9.9','1.0.0.1'],False),(['9.9.9.9'],True),
+                             (['1.0.0.1','9.9.9.9'],False),(['1.0.0.1','127.0.0.1'],True)):
+            dns.reset_mock()
+            dns.return_value=[(socket.AF_INET,socket.SOCK_STREAM,6,'',(v,0)) for v in values]
+            trial=run('outbound_verify_ip',id=5)
+            run('outbound_replace',id=5,token=trial['token'],confirm=True)
+            self.wait_for_checks()
+            self.assertEqual(C.service_issue(k,stamp),issue)
+            dns.assert_called_once_with('example.org',None,socket.AF_UNSPEC,socket.SOCK_STREAM)
+            self.assertEqual(N.settings()['nodes']['5']['ip'],'1.0.0.1')
+
+    def test_recheck_ignores_stale_results(self):
+        k=self.add_imports()
+        self.trial_lab()
+        stamp=C.service_stamp(N.settings(),k,k)
+        def delayed():
+            entered=threading.Event()
+            resume=threading.Event()
+            self.addCleanup(resume.set)
+            def fetch(*args):
+                entered.set()
+                if not resume.wait(4):raise TimeoutError
+                return self.profiles
+            self.fetch.side_effect=fetch
+            info=run('outbound_verify_ip',id=5)
+            run('outbound_replace',id=5,token=info['token'],confirm=True)
+            self.assertTrue(entered.wait(2))
+            return resume
+        resume=delayed()
+        self.fetch.side_effect=TimeoutError
+        refused(run,'outbound_refresh',id=6)
+        resume.set()
+        self.wait_for_checks()
+        self.assertTrue(C.service_issue(k,stamp))
+        resume=delayed()
+        run('outbound_path',id=5,via=[3])
+        resume.set()
+        self.wait_for_checks()
+        self.assertTrue(C.service_issue(k,stamp))
+        self.assertEqual(T.path_for(N.settings(),k),[3])
+        run('outbound_path',id=5,via=[4,1])
+        resume=delayed()
+        st=N.settings()
+        st['nodes']['6']['serverNumber']=300
+        st['rev']+=1
+        N.save(st)
+        resume.set()
+        self.wait_for_checks()
+        self.assertTrue(C.service_issue(k,stamp))
+        self.assertEqual(N.settings(),st)
+
+    def test_rapid_repairs_only_latest_check_counts(self):
+        k=self.add_imports()
+        self.trial_lab()
+        entered=threading.Event()
+        release=threading.Event()
+        self.addCleanup(release.set)
+        calls=[]
+        def fetch(*args):
+            calls.append(threading.get_ident())
+            if len(calls)==1:
+                entered.set()
+                if not release.wait(4):raise TimeoutError
+                return self.profiles
+            return self.profiles.splitlines()[0]
+        self.fetch.side_effect=fetch
+        for n in (5,6,5):
+            info=run('outbound_verify_ip',id=n)
+            run('outbound_replace',id=n,token=info['token'],confirm=True)
+            self.assertTrue(entered.wait(2))
+        self.assertEqual(len(calls),1)
+        release.set()
+        self.wait_for_checks()
+        # The first, stale success was ignored. The latest request missed a profile.
+        self.assertEqual(len(calls),3)
+        self.assertEqual(len(set(calls)),1)
+        self.assertTrue(C.service_issue(k,C.service_stamp(N.settings(),k,k)))
 
     def test_repair_profile_and_restore(self):
         st=N.settings()
@@ -388,9 +582,13 @@ class ServicePaths(unittest.TestCase):
         for secret in (SOURCE,'vless://',new[8:].split('@')[0],'outboundBox','config'):
             self.assertNotIn(secret,json.dumps([data,info]))
         refused(run,'outbound_verify_profile',**dict(args,token=info['token']))
-        self.fetch.side_effect=AssertionError('unexpected subscription fetch')
+        self.fetch.reset_mock()
+        self.fetch.side_effect=TimeoutError
         run('outbound_replace',id=5,token=info['token'],confirm=True)
+        self.wait_for_checks()
+        self.assertEqual(self.fetch.call_count,2)
         fresh=N.settings()
+        self.assertTrue(C.server_status(fresh)['nodes']['5']['subscriptionIssue'])
         self.assertEqual(N.server_numbers(fresh)[5],221)
         self.assertEqual(T.path_for(fresh,'xray:'+link),[6,5])
         self.assertEqual(T.path_for(fresh,k),[4,1])
@@ -467,7 +665,8 @@ class ServicePaths(unittest.TestCase):
         self.assertEqual(N.settings(),st)
         self.assertEqual(len(C._repairs),2)
         result=run('outbound_replace',id=5,token=check['token'],confirm=True)
-        self.assertFalse(result['subscriptionIssue'])
+        self.assertTrue(result['subscriptionChecking'])
+        self.wait_for_checks()
         updated=N.settings()
         self.assertFalse(C.server_status(updated)['nodes']['5']['subscriptionIssue'])
         self.assertEqual(T.open_outbound(updated['nodes']['5'])[0]['label'],'West')
@@ -495,7 +694,7 @@ class ServicePaths(unittest.TestCase):
         self.assertEqual(N.settings()['nodes']['5']['ip'],'9.9.9.9')
 
     def test_repair_api(self):
-        self.add_imports()
+        key=self.add_imports()
         self.trial_lab()
         opts=dict(id=5,rev=N.settings()['rev'])
         with W.app.test_client() as web,patch.object(W,'authorized',return_value=True),\
@@ -510,7 +709,29 @@ class ServicePaths(unittest.TestCase):
             result=post('outbound_verify_ip')
             self.assertEqual(result.status_code,200)
             refused(run,'outbound_replace',id=5,token=test['token'],confirm=True)
-            self.assertEqual(post('outbound_replace',token=result.json['token'],confirm=True).status_code,200)
+            C.service_issue(key,C.service_stamp(N.settings(),key,key),time.monotonic_ns(),failed=True)
+            release=threading.Event()
+            self.addCleanup(release.set)
+            def fetch(*args):
+                if not release.wait(5):raise TimeoutError
+                return self.profiles
+            self.fetch.side_effect=fetch
+            saved=post('outbound_replace',token=result.json['token'],confirm=True)
+            self.assertEqual(saved.status_code,200)
+            self.assertTrue(saved.json['subscriptionChecking'])
+            def status():
+                reply=web.post('/api/manage',base_url=W.ORIGIN,
+                    json=dict(op='server_status',rev=saved.json['rev'],includeClients=True),
+                    headers={'X-MP':'1','Origin':W.ORIGIN})
+                self.assertEqual(reply.status_code,200)
+                self.assertNotIn(SOURCE,reply.get_data(as_text=True))
+                self.assertEqual(reply.json['rev'],saved.json['rev'])
+                return [(node['subscriptionChecking'],node['subscriptionIssue'])
+                        for node in (reply.json['nodes']['5'],reply.json['nodes']['6'])]
+            self.assertEqual(status(),[(True,True)]*2)
+            release.set()
+            self.wait_for_checks()
+            self.assertEqual(status(),[(False,False)]*2)
 
     def test_shared_import_updates(self):
         k=self.add_imports()
