@@ -102,6 +102,25 @@
 		const i=make('input'); i.type=type;i.value=value;i.maxLength=max;i.autocomplete=type==='password'?'new-password':'off';i.spellcheck=false
 		return control(label,i,parent)
 	}
+	// Only the panel login belongs to this form. Filling it or pressing Enter
+	// must never confirm an operation or submit a password in the URL.
+	function adminPassword(label='Текущий пароль администратора'){
+		const form=make('form')
+		form.id='mpl-reauth';form.method='post';form.autocomplete='on'
+		form.onsubmit=e=>e.preventDefault()
+		const user=make('input')
+		user.hidden=true;user.name='username';user.autocomplete='username';user.value='admin'
+		form.append(user)
+		const pass=input(label,'','password',192,form)
+		pass.id='mpl-current-password';pass.name='password';pass.autocomplete='current-password'
+		fields.append(form)
+		return pass
+	}
+	function separatePassword(label,max){
+		const field=input(label,'','password',max)
+		field.dataset.bwignore='true'
+		return field
+	}
 	function select(label,items,choice,parent=fields){
 		const sel=make('select');sel.setAttribute('aria-label',label)
 		for (const [value,name] of items) sel.add(new Option(name,value))
@@ -2318,8 +2337,8 @@
 		fields.append(txt('После переключения старый вход потеряет этот канал. Остальные каналы на выходном VPS сохранятся.','mp-backup-warning'))
 		if(s.ssh&&s.externalPort===54000+id){
 			detail('MyProxy подключится по SSH к '+s.ssh.host+' и переключит только этот туннель на новый вход.')
-			const unlock=s.ssh.locked?input('Пароль ключа','','password',512):null
-			const pass=input('Текущий пароль администратора','','password',192)
+			const unlock=s.ssh.locked?separatePassword('Пароль ключа',512):null
+			const pass=adminPassword()
 			const confirm=input('Для подтверждения введите '+s.name)
 			main('Переключить через SSH',()=>task(async()=>{
 				if(confirm.value!==s.name)throw Error('Введите имя выходного сервера.')
@@ -2331,13 +2350,14 @@
 		detail('Выполните команду на выходном VPS от root. Сверьте адрес нового входа, подтвердите MOVE и проверьте внешний IPv4.')
 		copyBox('Команда переключения',s.move)
 	}
-	function sshInput(){
+	function sshInput({confirmAdmin=false}={}){
 		const field=input('Пароль или закрытый SSH-ключ','','password',10240)
 		const hint=txt('Вставьте пароль или весь ключ со строками BEGIN и END. Можно выбрать файл ключа.')
 		const file=make('input');file.type='file';file.hidden=true
 		const pick=bt('Выбрать файл ключа',()=>file.click(),'mp-edit')
 		fields.append(row(pick,file),hint)
 		const unlock=input('Пароль ключа, если есть','','password',512)
+		if(confirmAdmin)field.dataset.bwignore=unlock.dataset.bwignore='true'
 		const help=txt('Пароль ключа не сохраняется. Если хостинг выдал SSH-сертификат, вставьте его с новой строки после закрытого ключа.')
 		fields.append(help)
 		let pasted=''
@@ -2396,8 +2416,8 @@
 			const via=servicePicker('Подключаться через',stored.via,sshPurpose,[Number(id)])
 			fields.append(txt(stored.fingerprint,'mp-readout mp-mono'))
 			detail('Доступ хранится в зашифрованном виде. Проверка выполняет вход без запуска команд.')
-			const unlock=stored.locked?input('Пароль ключа','','password',512):null
-			const admin=input('Текущий пароль администратора','','password',192)
+			const unlock=stored.locked?separatePassword('Пароль ключа',512):null
+			const admin=adminPassword()
 			main('Проверить и сохранить способ подключения',()=>task(async()=>{
 				const answer=await auth({op:'ssh_test',via:via(),keyPass:unlock?.value||''},admin)
 				await load(s.name+' · вход по SSH проверен'+(answer.viaName?' через '+answer.viaName:'')+'. Способ подключения сохранён.')
@@ -2405,7 +2425,7 @@
 			fields.append(bt('Изменить доступ',()=>sshSettings(id,true)),bt('Удалить сохранённый доступ',()=>{
 				screen('Удалить доступ SSH?',s.name)
 				detail('Исчезнет запись в MyProxy. Пароль и ключи на VPS, старые копии и работа туннеля сохранятся.')
-				const pass=input('Текущий пароль администратора','','password',192)
+				const pass=adminPassword()
 				main('Удалить доступ из MyProxy',()=>task(async()=>{
 					await auth({op:'ssh_forget',confirm:s.name},pass)
 					await load(s.name+' · доступ SSH удалён из панели.')
@@ -2427,8 +2447,8 @@
 			fields.append(txt(key.algorithm+' · '+key.fingerprint,'mp-readout mp-mono'))
 			if(stored&&key.fingerprint!==stored.fingerprint)fields.append(txt('Отпечаток изменился. Сверьте новый отпечаток в консоли хостинга.','mp-backup-warning'))
 			const agree=toggle('Отпечаток совпадает','Сверьте его в консоли хостинга этого VPS.',false)
-			const login=sshInput()
-			const admin=input('Текущий пароль администратора','','password',192)
+			const login=sshInput({confirmAdmin:true})
+			const admin=adminPassword()
 			detail('Доступ SSH войдёт в обе копии. В открытом JSON пароль или ключ будет виден.'+(stored?' Прежняя запись заменится после успешного входа.':''))
 			main('Проверить и сохранить',()=>task(async()=>{
 				if(!agree.checked)throw Error('Подтвердите отпечаток SSH.')
@@ -2485,7 +2505,7 @@
 		preview.style.whiteSpace='pre-line'
 		domain.oninput=port.oninput=site.onchange=vpn.onchange=show;show()
 		detail('Уже выданные ключи не изменятся. Приложение AmneziaVPN подставляет адрес из собственных настроек.')
-		const pass=input('Пароль администратора MyProxy','','password',192)
+		const pass=adminPassword('Пароль администратора MyProxy')
 		main('Сохранить адреса',()=>task(async()=>{
 			const p=Number(port.value)
 			if(!Number.isInteger(p)||p<1||p>65535)throw Error('Укажите UDP-порт от 1 до 65535.')
@@ -2560,7 +2580,7 @@
 			summary(c.address+' · '+a.host+':'+a.port)
 			detail('Имя, внутренний IP и маршрут сохранятся. Пока вы не подтвердите замену, будет работать только прежний ключ.')
 			const format=select('Формат подключения',[['app','AmneziaVPN · ключ и QR-код'],['router','Роутер · файл AmneziaWG (.conf)']])
-			const pass=input('Пароль администратора MyProxy','','password',192)
+			const pass=adminPassword('Пароль администратора MyProxy')
 			main('Подготовить конфиг',()=>task(async()=>{
 				const info=await api({op:'client_prepare',...identity(c),password:pass.value},'/api/transfer')
 				pass.value=''
@@ -3125,7 +3145,7 @@
 			detail('Подключение прервётся. Выданный ключ перестанет работать на всех устройствах, которые его используют.'+(links.length?' Подписки Xray сохранятся без доступа. При смене клиента панель выдаст новые ссылки.':''))
 			if(c.keenetic)detail('MyProxy удалит сохранённый токен Keenetic. Отозвать его можно в настройках роутера.')
 			const name=input('Введите имя клиента для подтверждения','','text',128)
-			const pass=input('Пароль администратора MyProxy','','password',192)
+			const pass=adminPassword('Пароль администратора MyProxy')
 			fields.append(bt('Удалить из Amnezia',()=>task(async()=>{
 				await api({op:'client_delete',...identity(c),confirm:name.value.trim(),password:pass.value},'/api/transfer')
 				pass.value='';await load('Клиент удалён из Amnezia.')
@@ -4952,7 +4972,7 @@
 		fields.append(txt('Интернет через VPN будет заблокирован до настройки маршрутов. Если вы открыли панель через этот VPN, заранее проверьте доступ к ней по IP вне VPN.','mp-readout mp-block'))
 		detail('Для возврата настроек понадобится копия MyProxy. Для файла .mpbackup сохраните и пароль архива.')
 		fields.append(bt('Сначала проверить копию',()=>migration('settings')))
-		const pass=input('Текущий пароль администратора','','password',192)
+		const pass=adminPassword()
 		const confirm=input('Введите ОЧИСТИТЬ для подтверждения')
 		const submit=bt('Очистить настройки и отключить выходы',()=>task(async()=>{
 			await api({op:'settings_reset',confirm:confirm.value.trim().toUpperCase(),pendingId:db.pending?.id||null,password:pass.value},'/api/transfer')
@@ -5372,9 +5392,9 @@
 			fields.append(formats)
 		}
 		fields.append(note)
-		const pass=input('Текущий пароль администратора','','password',192)
-		const key=input('Отдельный пароль архива от 15 символов','','password',256)
-		if(!restore)repeat=input('Повторите пароль архива','','password',256)
+		const pass=adminPassword()
+		const key=separatePassword('Отдельный пароль архива от 15 символов',256)
+		if(!restore)repeat=separatePassword('Повторите пароль архива',256)
 		function showFormat(open){
 			plain=open
 			for(const field of [key,repeat])if(field){

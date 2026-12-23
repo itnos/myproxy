@@ -1,6 +1,6 @@
 {
   "repo": "itnos/myproxy",
-  "ref": "v1.6.34",
-  "sha256": "7167f43cf1ff48956e02f60642eacb9f037e5ff25cf6615db11fbd395fbda708",
+  "ref": "v1.7.0",
+  "sha256": "6765cb74d542098d1d8ee44816063a944fe676361c3efa8954ad5a852f10bd89",
   "ipv6Sha256": "2546e7bcfb19af8ccb041c7d3fd7700a2082dd214ff4cb4b8780f2c5935d34c4"
 }
