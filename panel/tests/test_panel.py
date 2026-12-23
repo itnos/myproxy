@@ -1,11 +1,91 @@
 import sys, os, tempfile, secrets, time, base64
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import network as N, control as C
 from unittest.mock import patch
 os.environ['MP_IP']='192.0.2.10'
 import web as W
+
+def test_password_change():
+    with tempfile.TemporaryDirectory() as tmp, patch.object(W,'DB',Path(tmp)), \
+            patch.object(W,'sessions',{}), patch.object(W,'failures',{}), \
+            patch.object(W.ingress,'site_name',return_value='panel.example.org'), \
+            patch.object(W,'send_control') as rpc:
+        domain='https://panel.example.org'
+        one,two,other=(W.app.test_client() for _ in range(3))
+        def post(client,body,host=domain,origin=None):
+            return client.post('/api/login',base_url=host,json=body,
+                               headers={'Origin':origin or host,'X-MP':'1','Sec-Fetch-Site':'same-origin'})
+        def sign(client,secret,host=domain):
+            return post(client,dict(username='admin',password=secret),host)
+        def status(client,host=domain):
+            return client.get('/private/admin.js',base_url=host).status_code
+        old=secrets.token_urlsafe(20)
+        new=' '+secrets.token_urlsafe(22)+' Ж! '
+        change=dict(action='change_password',current=old,password=new,confirm=new)
+        assert W.init('1234567890') and sign(one,'1234567890').json['change_required']
+        assert post(one,change).status_code==401 and W.read()['must_change']
+        W.set_password(old)
+        W.write_theme('dark')
+        assert post(one,change).status_code==401
+        login=sign(one,old)
+        previous=login.headers['Set-Cookie'].split(';')[0]
+        assert sign(two,old).status_code==sign(other,old,W.ORIGIN).status_code==200
+        auth=W.DB/'auth.json'
+        before=auth.read_bytes()
+        assert post(one,change,origin='https://other.example').status_code==403
+        assert post(one,dict(action='change',password=new,confirm=new)).status_code==401
+        for body in [dict(change,extra=0),{k:v for k,v in change.items() if k!='current'},
+                     dict(change,current='wrong-password-test'),dict(change,confirm=''),
+                     dict(change,current=None),dict(change,password=[],confirm=[])]:
+            assert post(one,body).status_code==400
+        for value in [old,'x'*14,'x'*193,' '*15]:
+            assert post(one,dict(change,password=value,confirm=value)).status_code==400
+        with patch.object(Path,'replace',side_effect=OSError('private path')):
+            reply=post(one,change)
+            assert reply.status_code==503 and b'private path' not in reply.data
+        assert auth.read_bytes()==before and status(one)==status(two)==status(other,W.ORIGIN)==200
+        assert 'Set-Cookie' not in reply.headers and len(W.sessions)==3
+        reply=post(one,change)
+        assert reply.status_code==200 and reply.json==dict(ok=True,change_required=False)
+        cookie=reply.headers['Set-Cookie']
+        assert previous not in cookie and all(k in cookie for k in ('Secure','HttpOnly','SameSite=Strict'))
+        assert len(W.sessions)==1 and status(one)==200 and status(two)==status(other,W.ORIGIN)==401
+        stale=W.app.test_client(use_cookies=False)
+        assert stale.get('/private/admin.js',base_url=domain,headers={'Cookie':previous}).status_code==401
+        assert post(two,dict(change,current=new)).status_code==401
+        assert sign(two,old).status_code==401 and sign(two,new).status_code==200
+        assert W.panel_theme()=='dark' and auth.stat().st_mode & 0o777==0o600
+        assert old.encode() not in auth.read_bytes() and new.encode() not in auth.read_bytes()
+        assert not W.failures and not W.read()['must_change']
+        expired=W.sessions[W.digest(domain[8:]+'|'+cookie.split(';')[0].split('=',1)[1])]
+        expired['seen']=time.time()-1201
+        assert post(one,dict(change,current=new,password=old,confirm=old)).status_code==401
+        for _ in range(6):assert post(two,change).status_code==400
+        assert post(two,dict(change,current=new,password=old,confirm=old)).status_code==429
+        assert W.ph.verify(W.read()['hash'],new) and status(two)==200
+
+        # Two browsers submit different replacements for the same password.
+        W.failures.clear()
+        assert sign(one,new).status_code==200
+        start=Barrier(2)
+        def submit(client,value):
+            start.wait(timeout=5)
+            return post(client,dict(change,current=new,password=value,confirm=value)).status_code
+        clients=(one,two)
+        values=(secrets.token_hex(12)[:15],secrets.token_hex(96))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            replies=list(pool.map(submit,clients,values))
+        assert sorted(replies)==[200,401] and len(W.sessions)==1
+        assert [status(c) for c in clients]==replies
+        assert W.ph.verify(W.read()['hash'],values[replies.index(200)])
+        rpc.assert_not_called()
+    print('PASS password change, session rotation and revocation, write failure, expiry, throttling and concurrent submissions')
+
 def main():
+    test_password_change()
     st=N.server_routes({'nodes':{'0':{},'1':{}},'default':'IL','active':{'IL':0,'CZ':1},'rules':{'IL':'IL','WORK':'IL','CZ':'CZ'}})
     for name,c in [('Клиент','IL'),('IL-Юля','IL'),('cZ-one','CZ'),('ZZ-three','IL'),('IL-','IL'),('CZ-client-2','CZ'),('WORK-Фёдор','IL'),('CZ','IL'),
                    ('Office-Router','IL'),('Office Router','IL'),('Дом-Роутер','IL'),('CZ-','IL'),('  ',None)]:

@@ -211,36 +211,53 @@ def login():
         attempts=failures.get(addr,(0,now+300))
         if attempts[0]>=6 or sum(v[0] for v in failures.values())>=75:
             return err('Слишком много попыток. Подождите пять минут.',429)
+        action=q.get('action','login')
+        changing=action=='change_password'
         def failed():
             failures[addr]=(attempts[0]+1,attempts[1])
+            if changing:return err('Неверный текущий пароль.',400)
             return err('Проверьте логин и пароль. Временный пароль действует 24 часа.',401)
+        if changing:
+            if set(q)!={'action','current','password','confirm'}:return err(code=400)
+            # Expired sessions were removed above. Keep this check, verification
+            # and session replacement under the same lock as login and logout.
+            active=sessions.get(login_id())
+            if not active or active['scope']!='admin':
+                return err('Сеанс завершён. Войдите снова.',401)
         db=login_account()
         if db is None:return err('Служба не может прочитать учётную запись. Проверьте журнал myproxy-web.',503)
-        action=q.get('action','login')
         password=q.get('password','')
         if action=='change':
             if set(q)!={'action','password','confirm'}:return err(code=400)
             pending=sessions.get(login_id())
             if not db['must_change'] or not pending or pending['scope']!='change' or now>=db['until']:
                 return err('Сеанс смены пароля завершён. Войдите снова.',401)
+        elif changing or action=='login':
+            if changing:
+                if db['must_change']:return err('Войдите с временным паролем.',401)
+                current=q['current']
+            else:
+                if set(q)-{'action','username','password'} or q.get('username')!='admin':return failed()
+                current=password
+            if not isinstance(current,str) or not 10<=len(current)<=192:return failed()
+            if db['must_change'] and now>=db['until']:return failed()
+            try: ph.verify(db['hash'],current)
+            except VerifyMismatchError:return failed()
+            except (VerificationError,ValueError,MemoryError) as exc:
+                print('MyProxy: сбой при проверке пароля, '+type(exc).__name__,flush=True)
+                return err('Служба не смогла проверить пароль. Проверьте журнал myproxy-web.',503)
+        else:return err()
+        if changing or action=='change':
             if not valid_password(password):
                 return err('Введите новый пароль длиной от 15 до 192 символов.',400)
             if password!=q.get('confirm'): return err('Пароли не совпадают.',400)
+            if changing and password==q['current']:return err('Новый пароль совпадает с текущим.',400)
+            # set_password clears all sessions only after the atomic write.
+            # issue_session below gives this browser a fresh cookie.
             try:db=set_password(password)
             except (OSError,HashingError,MemoryError) as exc:
                 print('MyProxy: ошибка записи учётной записи, '+type(exc).__name__,flush=True)
                 return err('Не удалось записать пароль. Проверьте журнал myproxy-web.',503)
-        elif action=='login':
-            if (set(q)-{'action','username','password'} or q.get('username')!='admin' or
-                    not isinstance(password,str) or not 10<=len(password)<=192):
-                return failed()
-            if db['must_change'] and now>=db['until']: return failed()
-            try: ph.verify(db['hash'],password)
-            except VerifyMismatchError: return failed()
-            except (VerificationError,ValueError,MemoryError) as exc:
-                print('MyProxy: сбой при проверке пароля, '+type(exc).__name__,flush=True)
-                return err('Служба не смогла проверить пароль. Проверьте журнал myproxy-web.',503)
-        else: return err()
         failures.pop(addr,None)
         return issue_session(now,db)
 @app.post('/api/logout')

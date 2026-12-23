@@ -102,9 +102,8 @@
 		const i=make('input'); i.type=type;i.value=value;i.maxLength=max;i.autocomplete=type==='password'?'new-password':'off';i.spellcheck=false
 		return control(label,i,parent)
 	}
-	// Only the panel login belongs to this form. Filling it or pressing Enter
-	// must never confirm an operation or submit a password in the URL.
-	function adminPassword(label='Текущий пароль администратора'){
+	// Keep the panel login separate from SSH keys and archive passphrases.
+	function adminPassword(label='Текущий пароль администратора',parent=fields){
 		const form=make('form')
 		form.id='mpl-reauth';form.method='post';form.autocomplete='on'
 		form.onsubmit=e=>e.preventDefault()
@@ -113,7 +112,7 @@
 		form.append(user)
 		const pass=input(label,'','password',192,form)
 		pass.id='mpl-current-password';pass.name='password';pass.autocomplete='current-password'
-		fields.append(form)
+		parent.append(form)
 		return pass
 	}
 	function separatePassword(label,max){
@@ -139,7 +138,7 @@
 	class RouteConflict extends Error {}
 	const transferTooLarge='Размер запроса превышает 12 МиБ. Уменьшите объём данных.'
 	async function api(data,path='/api/manage',signal){
-		const body=JSON.stringify({...data,rev:db?.rev})
+		const body=JSON.stringify(path==='/api/login'?data:{...data,rev:db?.rev})
 		if(path==='/api/transfer'&&body.length>4*1024*1024&&new Blob([body]).size>12*1024*1024)throw Error(transferTooLarge)
 		const r=await fetch(path,{signal,method:'POST',mode:'same-origin',referrerPolicy:'strict-origin',redirect:'error',headers:{'Content-Type':'application/json','X-MP':'1'},body})
 			.catch(e=>{
@@ -149,7 +148,7 @@
 		if(r.status===401){unsaved=null;location.replace('/#login');throw Error('Войдите снова.')}
 		// nginx can reject the body before the panel can return JSON.
 		if(r.status===413)throw Error(path==='/api/transfer'?transferTooLarge:'Запрос слишком большой. Уменьшите объём данных.')
-		if(r.status===429)throw Error('Слишком много запросов. Повторите чуть позже.')
+		if(r.status===429)throw Error(path==='/api/login'?'Слишком много попыток. Подождите пять минут.':'Слишком много запросов. Повторите чуть позже.')
 		const ResponseError=r.ok||r.status>=500?MissingReply:Error
 		if(!r.headers.get('Content-Type')?.includes('application/json'))throw new ResponseError('Служба недоступна. Проверьте состояние ещё раз.')
 		const result=await r.json().catch(()=>{throw new ResponseError('Ответ панели получен не полностью.')})
@@ -304,7 +303,7 @@
 			case 'settings':transfer();break
 			case 'telegram':telegramSettings();break
 			case 'addresses':addresses();break
-			case 'prefix':prefixSettings();break
+			case 'prefix':domainEditor({resume:{section:'prefix'}});break
 			case 'client':if(!client)return;clientCard(client);break
 			case 'xray':xrayList(client?.ref);break
 			case 'routing':domainEditor({resume:saved,fromDashboard:saved.fromDashboard===true});break
@@ -1179,10 +1178,10 @@
 		renderClients()
 		trafficChart.init()
 	}
-	function prefixSettings(){
-		screen('Проверить имя','Автоматический выбор',true,{page:'prefix'})
-		detail('Проверка показывает автоматический выход для нового имени в Amnezia. У существующего клиента ручное назначение имеет приоритет.')
+	function namePreview(){
 		fields.append(el('prefixes').content.cloneNode(true))
+		el('name-label').append(optionHelp('Проверить имя',
+			'Введите имя клиента в Amnezia, чтобы увидеть, какой выход MyProxy выберет по префиксу или по умолчанию. У существующего клиента ручное назначение имеет приоритет.'))
 		say('gateway',db.endpoint?.ip||location.hostname)
 		el('name').oninput=preview
 		el('name').value=defaultClients()[0]?.name||sampleName
@@ -3909,6 +3908,10 @@
 			}
 		}
 
+		function checkName(){
+			back('Проверить имя','prefix')
+			namePreview()
+		}
 		function checkRule(){
 			back('Проверка маршрута','check')
 			detail('«Рассчитать» покажет маршрут и изменения в черновике. «Проверить маршрут» отправит запрос с сервера по сохранённым правилам.')
@@ -4410,7 +4413,12 @@
 			const warning=toggle('Я разрешаю прямой выход','При прямом выходе сайт увидит IP входного сервера.',approved)
 			warning.onchange=()=>{approved=warning.checked}
 			const actions=make('div','mp-route-actions')
-			if(clients.length)actions.append(bt('Рассчитать маршрут',checkRule,'mp-switch'))
+			const checks=make('div','mp-route-checks')
+			const nameCheck=bt('Проверить имя',checkName,'mp-switch')
+			nameCheck.prepend(icon('find-user'))
+			checks.append(nameCheck)
+			if(clients.length)checks.append(bt('Рассчитать маршрут',checkRule,'mp-switch'))
+			actions.append(checks)
 			const save=bt('Сохранить',()=>task(async()=>{
 				if(directEnabled()&&!approved)throw Error('Подтвердите прямой выход или выберите другой маршрут.')
 				state.hidden=true
@@ -4427,7 +4435,7 @@
 						save.textContent='Загрузить сохранённые настройки'
 						save.onclick=()=>task(reloadEditor)
 						sections.inert=enable.parentElement.inert=warning.parentElement.inert=true
-						if(actions.firstChild!==save)actions.firstChild.hidden=true
+						checks.hidden=true
 						return
 					}
 					domainEditor({saved:message,fromDashboard})
@@ -4490,6 +4498,7 @@
 			if(rows.length&&rows.length===refs.size&&(rows.length===1||!refs.has(''))&&
 				rows.every(r=>r.target===rows[0].target&&ruleOn(r)===ruleOn(rows[0])))return editRule(rows[0],rows)
 		}
+		if(resume?.section==='prefix')return checkName()
 		if(resume?.section==='check'&&clients.length)return checkRule()
 		home()
 	}
@@ -4937,30 +4946,124 @@
 		}
 	}
 
+	function changePassword(status){
+		const body=openEditor('Сменить пароль','Другие сеансы MyProxy завершатся.')
+		const current=adminPassword('Текущий пароль',body)
+		const form=current.form
+		form.id='mpl-change-password'
+		form.action='/api/login'
+		current.name='current-password'
+		current.required=true
+		function newField(label,name){
+			const field=input(label,'','password',192,form)
+			field.id='mpl-'+name
+			field.name=name
+			field.autocomplete='new-password'
+			field.required=true
+			return field
+		}
+		const password=newField('Новый пароль','new-password')
+		password.placeholder='От 15 до 192 символов'
+		const repeat=newField('Повторите новый пароль','confirm-password')
+		const save=make('button','mp-mainbtn','Сменить пароль')
+		save.type='submit'
+		const actions=make('div','mp-editor-buttons')
+		actions.append(bt('Отмена',closeEditor,'mp-editor-cancel'),save)
+		form.append(actions)
+		editor.addEventListener('close',()=>form.reset(),{once:true})
+		function invalid(field,message){
+			notice('editor-error',message)
+			field.focus()
+		}
+		form.onsubmit=event=>{
+			event.preventDefault()
+			if(loading||!editor.open)return
+			if([...password.value].length<15||!password.value.trim())
+				return invalid(password,'Введите новый пароль длиной от 15 до 192 символов.')
+			if(password.value===current.value)return invalid(password,'Новый пароль совпадает с текущим.')
+			if(repeat.value!==password.value)return invalid(repeat,'Пароли не совпадают.')
+			task(async()=>{
+				const reply=await api({action:'change_password',current:current.value,password:password.value,confirm:repeat.value},'/api/login')
+				if(reply?.ok!==true||reply.change_required!==false)throw Error('Панель не подтвердила смену пароля.')
+				form.reset()
+				closeEditor()
+				status.textContent='Изменён'
+				setTimeout(()=>{status.textContent=''},5000)
+			},'Меняю пароль…')
+		}
+		current.focus({preventScroll:true})
+	}
+	// Keep the action and help as separate controls, including on narrow screens.
+	function preference(symbol,label,action,help,value='',tone=''){
+		const line=make('div','mp-pref-row')
+		const button=bt('',action,'mp-pref-action')
+		button.append(icon(symbol),make('span','',label))
+		button.disabled=!action
+		if(!action)line.classList.add('mp-pref-locked')
+		if(tone==='danger')line.classList.add('mp-pref-danger')
+		const status=make('span','mp-pref-value '+tone,value)
+		if(value){
+			status.id='mpl-pref-status-'+symbol
+			button.setAttribute('aria-describedby',status.id)
+		}
+		const arrow=icon(action?'down':'lock')
+		arrow.classList.add('mp-pref-arrow')
+		line.append(button,optionHelp(label,help),status,arrow)
+		fields.append(line)
+		return status
+	}
+	function endpointSummary(a){
+		if(!a)return 'Нет адреса'
+		const vpn=a.host+':'+a.port
+		const lines=[]
+		if(a.site&&a.site!==a.host)lines.push('Панель · '+a.site)
+		if(a.domain&&a.domain!==a.host&&a.domain!==a.site)
+			lines.push(a.domain+(a.useSite?' · проверьте HTTPS':' · не используется'))
+		return lines.length?[...lines,'VPN · '+vpn].join('\n'):vpn
+	}
 	function transfer(){
 		screen('Настройки',location.hostname,false,{page:'settings'})
 		themeSettings()
-		const n=Object.keys(db.nodes).length
-		fields.append(make('h2','','На этом сервере'))
-		option('Маршрутизация по доменам и IP',(db.domainRouting?.enabled?'Включена':'Выключена')+' · списков — '+(db.domainRouting?.lists.length||0)+' · правил — '+(db.domainRouting?.rules.length||0),domainEditor)
-		option('Проверить имя','Узнать, какой выход выберется по имени клиента в Amnezia.',prefixSettings)
+		const d=db.domainRouting,a=db.endpoint,t=db.telegram
+		fields.append(make('h2','mp-pref-title','На этом сервере'))
+		preference('path','Маршрутизация',()=>domainEditor(),
+			'Выберите выходы для доменов и IP. Списков — '+(d?.lists?.length||0)+', правил — '+(d?.rules?.length||0)+'.',
+			d?.enabled?'Вкл.':'Выкл.',d?.enabled?'on':'')
 		const absent=absentOwners()
-		if(absent.length)option('Назначения без клиента','Проверить и удалить устаревшие привязки · '+absent.length,()=>cleanupExits(absent))
-		option('Подписки Xray',db.xray?.some(s=>!xrayOwner(s))?'Есть подписки без привязки. Выберите клиента.':db.xray?.length?'Сохранено — '+db.xray.length+' · ссылки и доступ клиентов':'Для Happ и других приложений с поддержкой полного JSON Xray.',xrayList)
-		option('Домен и порт',db.endpoint?'VPN · '+db.endpoint.host+':'+db.endpoint.port+' · панель по '+(db.endpoint.site||'IP'):'Адреса панели и VPN.',addresses)
-		option('Уведомления в Telegram',db.telegram?.enabled?(db.telegram.error||'Включены · '+(db.telegram.watch?'выбрано серверов — '+db.telegram.watch.length:'все включённые серверы')):'Выключены',()=>telegramSettings())
-		option('Скачать резервную копию','Маршруты, подписки Xray, клиенты и ключи. С паролем или в открытом JSON.',()=>migration('export'))
-		option('Восстановить клиентов Amnezia','Вернуть выбранные профили из копии. Уже подключённые устройства сохранятся.',()=>migration('clients'))
-		if(db.nodes['0'])detail('У вас старый туннель awg-link. Для этой установки доступен перенос на новый сервер.')
-		else{
-			option('Восстановить настройки','Выбрать тему панели, Telegram, серверы, выходы, назначения клиентов и правила сайтов из копии. Клиенты Amnezia сохранятся.',()=>migration('settings'))
-			if(n||db.pending||Object.keys(db.rules).length||db.domainRouting||db.xray?.length||db.telegram)
-				option('Очистить настройки MyProxy','Отключить выходы, удалить подписки Xray, доступы Keenetic, назначения клиентов и списки доменов и IP. Интернет через VPN перестанет работать.',resetSettings,true)
-			else detail('Серверов и выходов пока нет. Для возврата маршрутов выберите «Восстановить настройки».')
-		}
-		fields.append(make('h2','mp-divider','Переезд на другой сервер'))
-		if(n||db.pending||db.clients.length>1||db.xray?.length||db.telegram)detail('Чтобы перенести и клиентов Amnezia, откройте «Настройки» на новом сервере сразу после установки MyProxy.')
-		else option('Перенести вместе с клиентами','Для чистой установки. Перенесутся маршруты и только отмеченные профили. Тестовый профиль заменится.',()=>migration('move'))
+		if(absent.length)preference('unlink-icon','Назначения без клиента',()=>cleanupExits(absent),
+			'Проверьте и удалите устаревшие привязки к выходам. Привязки существующих клиентов сохранятся.',String(absent.length),'warn')
+		const orphan=db.xray?.some(s=>!xrayOwner(s))
+		preference('link','Подписки Xray',()=>xrayList(),
+			'Управляйте ссылками для Happ и других приложений с поддержкой полного JSON Xray. Сохранено подписок — '+(db.xray?.length||0)+'.'+
+			(orphan?' Есть подписки без привязки. Выберите для них клиента.':''),
+			orphan?'Без привязки':String(db.xray?.length||0),orphan?'warn':'')
+		preference('globe','Домен и порт',addresses,a?
+			'Адрес VPN — '+a.host+':'+a.port+'. Панель открывается по '+(a.site||'IP')+'. Здесь можно сменить домен и внешний порт VPN (UDP).':
+			'Настройте домен панели и адрес VPN. Сейчас адрес входа определить не удалось.',
+			endpointSummary(a),a?'':'warn')
+		preference('bell','Уведомления в Telegram',()=>telegramSettings(),
+			'Получайте сообщения о сбоях и восстановлении серверов.'+(t?.enabled?
+				(t.watch?' Выбрано серверов — '+t.watch.length+'.':' Отслеживаются все включённые серверы.')+(t.error?' '+t.error:''):''),
+			t?.enabled?(t.error?'Ошибка':'Вкл.'):'Выкл.',t?.enabled?(t.error?'warn':'on'):'')
+		fields.append(make('h2','mp-pref-title','Резервные копии и перенос'))
+		preference('download','Скачать резервную копию',()=>migration('export'),
+			'Сохраните настройки, маршруты, подписки Xray, клиентов и ключи в архиве с паролем или в открытом JSON.')
+		preference('users','Восстановить клиентов',()=>migration('clients'),
+			'Верните выбранные профили Amnezia из копии. Уже подключённые устройства сохранятся.')
+		const configured=Object.keys(db.nodes).length||db.pending||db.xray?.length||db.telegram
+		if(db.nodes['0'])detail('Для старого туннеля awg-link доступен перенос на новый сервер.')
+		else preference('restore','Восстановить настройки',()=>migration('settings'),
+			'Выберите, что вернуть из копии — тему, Telegram, серверы, выходы, назначения клиентов или правила для сайтов. Клиенты Amnezia сохранятся.')
+		const blocked=configured||db.clients.length>1
+		preference('server','Переезд на другой сервер',blocked?null:()=>migration('move'),blocked?
+			'Откройте настройки на новом сервере сразу после установки MyProxy. Перенос вместе с клиентами доступен только на чистой установке.':
+			'Перенесутся маршруты и отмеченные профили Amnezia. Тестовый профиль заменится.')
+		fields.append(make('h2','mp-pref-title','Система'))
+		const result=preference('lock','Сменить пароль',()=>changePassword(result),
+			'Введите текущий пароль администратора и дважды новый. Вы останетесь в панели. На других устройствах и в других браузерах потребуется войти заново.','','on')
+		result.setAttribute('role','status')
+		if(!db.nodes['0']&&(configured||Object.keys(db.rules).length||d))preference('bin','Очистить настройки',resetSettings,
+			'MyProxy отключит выходы и удалит подписки Xray, доступы Keenetic, назначения клиентов и списки доменов и IP. Интернет через VPN перестанет работать. Потребуется подтверждение.','','danger')
 	}
 	function resetSettings(){
 		screen('Очистить настройки MyProxy','Подтверждение',true)
@@ -5073,7 +5176,7 @@
 		screen('Выберите настройки','2 из 3 · Выбор',true)
 		fields.append(txt('Копия проверена. Пока ничего не изменилось.','mp-ready'))
 		detail(info.origin+' · '+new Date(info.time*1000).toLocaleString('ru-RU'))
-		detail('Профилей Amnezia в копии — '+info.clients+'. Чтобы вернуть удалённые профили, выберите в настройках «Восстановить клиентов Amnezia».')
+		detail('Профилей Amnezia в копии — '+info.clients+'. Чтобы вернуть удалённые профили, выберите в настройках «Восстановить клиентов».')
 		if(info.reviseNumbers)fields.append(bt('Изменить выбор номеров',info.reviseNumbers))
 		for(const [name,old,value] of info.renumber||[])summary(name+' · № '+old+' → № '+value)
 		const controls=[],nodes=new Map(),routes=[],numberModes=new Map()

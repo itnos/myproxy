@@ -831,7 +831,7 @@ def restore_clients(q,data,st):
     head,existing=profile_parts(current)
     live=cmd('docker','exec',N.CT,'awg','show',N.AWGIF,'public-key',masked=True)
     check(public_key(old[FILES[2]].strip())==old[FILES[3]].strip()==live==current[FILES[3]].strip(),
-          'Ключ сервера Amnezia другой. На новом входе сначала выберите «Перенести вместе с клиентами».')
+          'Ключ сервера Amnezia другой. На новом сервере откройте «Настройки → Переезд на другой сервер».')
     def parameters(s):
         values=fields(s)
         values.pop('ListenPort',None)
