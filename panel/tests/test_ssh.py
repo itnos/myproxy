@@ -38,7 +38,7 @@ class Mock(P.ServerInterface):
     def check_channel_exec_request(self,channel,cmd):
         return cmd.startswith(b'python3 -IB -c ') and password.encode() not in cmd
 def accept(sock):
-    for attempt in range(7):
+    for attempt in range(10):
         with sock.accept()[0] as s, P.Transport(s) as t:
             t.add_server_key(key)
             try: t.start_server(server=Mock())
@@ -47,8 +47,25 @@ def accept(sock):
                 raise
             chan=t.accept(6)
             if not chan: continue
-            data=json.load(chan.makefile('rb'))
+            wire=chan.makefile('rb')
+            data=json.loads(wire.readline())
             assert all(x not in json.dumps(data) for x in (password,phrase,text.splitlines()[1]))
+            if 'repair' in data:
+                assert 'bin' not in data and 'def repair(' in data['repair']
+                if data.get('fixtureError'):
+                    error=data['fixtureError']=='error'
+                    chan.sendall(b'ERROR\n' if error else b'{"tunnelUp":true}\n')
+                    chan.send_exit_status(int(error));chan.shutdown_write();chan.close()
+                    t.join(3)
+                    continue
+                slot,proof=E.choose_pair(data['host'],data['gateway'],data,[])
+                chan.sendall(json.dumps(dict(ready=True,slot=slot,proof=proof,pub='peer')).encode()+b'\n')
+                confirmation=json.loads(wire.readline())
+                assert confirmation==dict(applied=True,slot=48)
+                chan.sendall(json.dumps(confirmation).encode())
+                chan.send_exit_status(0);chan.shutdown_write();chan.close()
+                t.join(3)
+                continue
             if data.get('diagnose'):
                 assert set(data)=={'bootstrap','diagnose','peer6','addresses'} and data['addresses'] is True
                 assert 'def check_ipv6(' in data['bootstrap'] and 'def repair(' not in data['bootstrap']
@@ -109,19 +126,36 @@ with socket.socket() as s:
         if n==3:raise TimeoutError()
         assert n==4 and host=='127.0.0.1'
         return socket.create_connection((host,port),timeout=timeout)
-    def attempt(request,stream):
+    def attempt(request,stream=None):
+        if stream is None:
+            order.append('direct')
+            with patch.object(socket,'create_connection',side_effect=TimeoutError()):
+                return S.connect(request)
         with patch.object(socket,'create_connection',side_effect=AssertionError('direct SSH fallback')):
             return S.connect(request,stream)
     with patch.object(S,'log_ports') as report,patch.object(E.PortOffer,'_reply',
             lambda o,n,s,r:None if n==8 else reply(o,n,s,r)),patch.object(C.N,'settings',return_value=st), \
             patch.object(C,'service_socket',side_effect=dial),patch.object(C,'ssh_attempt',side_effect=attempt):
-        result=C.user_ssh(dict(req,via='auto',exclude=[2],payload={'peer4':'127.0.0.1','slots':[8,48]}))
+        result=C.user_ssh(dict(req,via='direct-auto',exclude=[2],payload={'peer4':'127.0.0.1','slots':[8,48]}))
         report.assert_called_once_with(E.retry_message(8))
-        assert order==[3,4] and result['viaName']=='fallback'
+        assert order==['direct',3,4] and result['viaName']=='fallback'
     assert result['ok'] and result['n']==48 and 'proof' not in result
     req.update(op='check',password=text,keyPass=phrase)
     assert via(dict(req))==dict(kind='key') and authenticated[-1]=='key'
     req.update(op='move',payload={'n':1})
     assert S.connect(dict(req))==dict(kind='key',moved=True)
+    offer=E.PortOffer('127.0.0.1','127.0.0.1',[48],90)
+    try:
+        def approve(packet):
+            assert packet['pub']=='peer' and offer.confirmed(packet['slot'],packet['proof'])
+            return dict(applied=True,slot=packet['slot'])
+        repair=dict(req,op='repair',payload=dict(gateway='127.0.0.1',**offer.params()))
+        result=C.repair_worker([sys.executable,'-B',str(S.here/'sshops.py')],dict(cwd=str(S.here)),repair,approve)
+        assert result==dict(kind='key',ok=True)
+    finally:offer.close()
+    for state,reason in (('error','Связь по SSH установлена'),('up','Туннель уже отвечает')):
+        result=S.connect(dict(req,op='repair',payload=dict(fixtureError=state)))
+        assert reason in result['error'] and 'Нет связи по SSH' not in result['error']
     thr.join(3)
+    assert not thr.is_alive()
 print('PASS SSH via connected socket, reverse4, password, RSA, ECDSA, encrypted Ed25519, pin, no key fallback, test-only login, move payload')

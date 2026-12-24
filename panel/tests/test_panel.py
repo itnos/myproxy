@@ -219,7 +219,29 @@ def test_password_change():
         rpc.assert_not_called()
     print('PASS password change, session rotation and revocation, write failure, expiry, throttling and concurrent submissions')
 
+def test_country_flags():
+    import re
+    import xml.etree.ElementTree as ET
+    static=Path(__file__).resolve().parents[1]/'static'
+    script=(static/'admin.js').read_text()
+    codes=re.search(r"const codes = \('([A-Z ]+)'",script)[1].split()
+    # The private page must carry a self-contained, font-independent image
+    # for every country, including the native Windows emoji fallback case.
+    sprite=(static/'admin.html').read_text().split('<defs>',1)[1].split('</defs>',1)[0]
+    symbols=[s for s in ET.fromstring('<defs>'+sprite+'</defs>') if s.get('id','').startswith('mpl-flag-')]
+    assert sorted(s.get('id')[9:] for s in symbols)==sorted(codes)
+    assert len(set(codes))==249 and 'NL' in codes
+    assert '0x1f1e6' not in script.lower() and "icon('flag-'+node.code" in script
+    for symbol in symbols:
+        assert symbol.tag=='symbol' and symbol.get('viewBox') and len(symbol)
+        for part in symbol.iter():
+            assert part.tag in {'symbol','g','path','circle','ellipse'}
+            assert all(not attr.lower().startswith('on') and 'href' not in attr and 'url(' not in value
+                       for attr,value in part.items())
+    print('PASS local SVG flags for all country codes')
+
 def main():
+    test_country_flags()
     test_sessions()
     test_password_change()
     st=N.server_routes({'nodes':{'0':{},'1':{}},'default':'IL','active':{'IL':0,'CZ':1},'rules':{'IL':'IL','WORK':'IL','CZ':'CZ'}})
@@ -394,7 +416,7 @@ def main():
             assert send.call_args.args[0]=={'op':'export','format':'json','theme':'dark'}
             assert api('transfer',op='clients_preview',password=pw,format='json',archive='{}').status_code==200
             assert 'password' not in send.call_args.args[0]
-            for action in ('ssh_store','ssh_test','ssh_forget','ssh_move','channel_add'):
+            for action in ('ssh_store','ssh_test','ssh_forget','ssh_move','ssh_repair','channel_add'):
                 assert api('manage',op=action,password=pw).status_code==403
                 assert api('transfer',op=action,password='wrong'*4).status_code==403
                 assert api('transfer',op=action,password=pw).status_code==200

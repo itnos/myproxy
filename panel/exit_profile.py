@@ -15,11 +15,25 @@ def ident(n):
     require(type(n) is int and 1<=n<=220,'Invalid tunnel slot')
     return 'mpx'+str(n)
 def port(n):return 54000+n
+def pair_ok(index):
+    return type(index) is int and 1<=index<=220
 
-# Installation only. Two authenticated round trips on the actual UDP tuple.
+def pair(c,index):
+    """The tunnel index continues to identify the interface and subnet."""
+    ident(index)
+    a,b=53200+index,port(index)
+    if c['role']=='eu':a,b=b,a
+    return dict(c,port=a,peerport=b)
+
+def valid_pair(c):
+    index=c['port']-54000
+    return pair_ok(index) and c['peerport']==53200+index
+
+# Installation and explicit repair only. Two authenticated round trips.
 # A fresh session key travels over pinned SSH or HTTPS. Neither the invitation
 # code nor any AWG secrets are part of the datagrams.
 NO_PAIR='Нет двусторонней связи UDP на свободных парах портов. Сервер не добавлен. Проверьте доступность UDP между VPS.'
+ALREADY_UP='Туннель уже отвечает. Порты не изменены.'
 NO_SLOT='Нет общей свободной пары портов и подсети на двух VPS.'
 PORT_TIMEOUT='Время проверки UDP истекло. Сервер не добавлен.'
 _SIZES=(96,1400)
@@ -135,7 +149,7 @@ def choose_pair(local,gateway,offer,used,report=None,timeout=_PROBE_LIMIT):
     for n in slots:
         if time.monotonic()>=deadline:raise RuntimeError(PORT_TIMEOUT)
         # A single socket, closed before trying the next pair. The exit
-        # always goes first. Already installed profiles never call this.
+        # always goes first. No background task runs this on a working link.
         with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:
             try:
                 s.bind((local,port(n)))
@@ -228,12 +242,17 @@ UMask=0077
 [Install]
 WantedBy=multi-user.target
 """
+def check_port(c):
+    family=socket.AF_INET if c['transport']=='reverse4' else socket.AF_INET6
+    with socket.socket(family,socket.SOCK_DGRAM) as s:
+        try:s.bind(('0.0.0.0' if family==socket.AF_INET else '::',c['port']))
+        except OSError:raise RuntimeError('Порт выхода занят или недоступен.') from None
+
 def install(n,c,private,pub,shared,files):
     init(n)
     require(n not in unavailable(),'Slot already in use')
     require(not R.D.exists() and not R.B.exists() and not R.UNIT.exists(),'Already installed')
-    family=socket.AF_INET if c['transport']=='reverse4' else socket.AF_INET6
-    with socket.socket(family,socket.SOCK_DGRAM) as s:s.bind(('0.0.0.0' if family==socket.AF_INET else '::',port(n)))
+    check_port(c)
     for name,digest in R.HASH.items():require(R.hashof(files[name])==digest,'Checksum '+name)
     R.nft(c,True)
     R.D.mkdir(mode=0o700,parents=True);R.B.mkdir(mode=0o700,parents=True)
@@ -253,7 +272,16 @@ def activate(n,action):
     init(n)
     require((R.D/'.owner').read_text()==R.OWNER and (R.B/'.owner').read_text()==R.OWNER,'Not a managed profile')
     c=R.state()
-    require(c['role']=='eu' and c['port']==port(n) and c['local']==str(net(n)[2]) and c['other']==str(net(n)[1]),'Mismatched profile')
+    require(c['role']=='eu' and c['port']==port(c.get('portPair',n)) and valid_pair(c)
+            and c['local']==str(net(n)[2]) and c['other']==str(net(n)[1]),'Mismatched profile')
+    pending=R.D/'.repair-ports'
+    if pending.exists():
+        # The state file and link.conf are each atomic. A power loss between
+        # the two writes must not leave the listener on a different port.
+        peer=R.key(pending.read_text())
+        require(c['transport']=='reverse4' and 'PublicKey = '+peer+'\n' in R.CFG.read_text(),'Mismatched peer')
+        R.put(R.CFG,R.render(c,peer,(R.D/'shared').read_text()))
+        pending.unlink()
     if action=='guard':R.nft(c)
     elif action=='up':
         R.ready(c)

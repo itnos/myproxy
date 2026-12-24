@@ -706,6 +706,38 @@ def counters():
     assert not meter.describe(1,dict(node,ip='8.8.8.8'))
     print('PASS change of day/month, meter and interface restarts, replacement')
 
+def tunnel_status(root):
+    sample=copy.deepcopy(st)
+    row=sample['nodes']['3']
+    row.update(transport='reverse4')
+    tick=[0]
+    tracker=N.ExitHealth(lambda:tick[0])
+    with patch.object(N,'ROOT',root),patch.object(N,'health',tracker),patch.object(N,'status',return_value=None),\
+         patch.object(N,'external_ip',side_effect=N.DomainError) as check,patch.object(N,'cmd',return_value='active') as cmd,\
+         patch.object(N.subprocess,'run') as ping:
+        def status():return C.server_status(sample,only=3)['nodes']['3']
+        ping.return_value.returncode=0
+        assert N.probe_exit(3,row) is None
+        tracker.record(3,row,None)
+        tick[0]=N.CHECK_SECONDS+1
+        assert status()['health']=='down' and not status()['tunnelDown']
+        ping.assert_called_once()
+        ping.return_value.returncode=1
+        assert N.probe_exit(3,row) is N._TUNNEL_DOWN
+        tracker.record(3,row,None,tunnel_down=True)
+        assert status()['tunnelDown']
+        tick[0]+=100
+        assert not status()['tunnelDown']
+        cmd.return_value='inactive'
+        assert N.probe_exit(3,row) is None
+        check.side_effect=None
+        check.return_value=row['ip']
+        assert N.probe_exit(3,row)==row['ip']
+        tracker.record(3,row,row['ip'])
+        assert not status()['tunnelDown']
+        assert ping.call_count==2
+    print('PASS tunnel failure distinguished from external IP loss, inactive service and stale status')
+
 def server_status(root):
     sample=copy.deepcopy(st)
     node=sample['nodes']['1']
@@ -978,6 +1010,7 @@ if __name__=='__main__':
     direct_reserve()
     priority();counters();background()
     with tempfile.TemporaryDirectory() as tmp:startup(Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:tunnel_status(Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:server_status(Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:switches(Path(tmp))
     for region in ('CZ','RU'):

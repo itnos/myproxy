@@ -49,7 +49,7 @@ def fixture(root):
     C.netparse=lambda value,st:value
     N.R.route=lambda family,addr:('eth0',P.gateway() if family=='-4' else '2606:4700:4700::1001')
     T.public_key=public
-    P.check_slot=lambda st,n:None
+    P.check_slot=lambda st,n,**kwargs:None
     events=[]
     N.namespace=lambda:(123,['vpn'],[['test','172.16.0.2']],50501)
     N.detach=lambda n,ns:events.append(('detach',n))
@@ -301,23 +301,151 @@ def main(root,plain=False):
     assert runtime[other]=='10.8.1.4'
     print('PASS individual missing profile, stale preview, add-only rollback, occupied IP retained, no server key replacement')
 
+def repair_ports(root):
+    fixture(root)
+    st=N.settings()
+    row=st['nodes']['3']
+    owner=row['ownerKey']
+    folder=N.path(3)
+    files={f:(folder/f).read_bytes() for f in T.LINK_FILES}
+    peer=T.fields(files['link.conf'].decode())['PublicKey']
+    local=public(files['private'])
+    port='53203'
+    replies=[]
+    restarts=[]
+    def command(*args,**options):
+        nonlocal port
+        if args[0]=='systemctl':
+            if args[1]=='is-active':return 'active'
+            assert args[1:]==('restart',C.managed_unit(3))
+            restarts.append(3)
+            port=T.fields((folder/'link.conf').read_text())['ListenPort']
+            return ''
+        if args[0]=='ping':return replies.pop(0) if replies else ''
+        assert args[3]==N.ifname(3)
+        if args[2]=='set':
+            assert args[4]=='listen-port'
+            port=args[5]
+            return ''
+        return {'public-key':local,'peers':peer,'listen-port':port,
+                'endpoints':peer+'\t'+row['ip']+':54048'}[args[4]]
+    with patch.object(C,'cmd',side_effect=command),patch.object(N,'health') as health,\
+         patch.object(N,'tunnel_unreachable',return_value=True) as lost,\
+         patch.object(C.socket,'socket') as udp,\
+         patch.object(N,'external_ip',side_effect=N.DomainError) as probe,patch.object(N,'recheck'),\
+         patch.object(N,'apply',side_effect=AssertionError('must not reapply client routes')):
+        health.read.return_value=('pending',)
+        refused(C.repair_check,st,3,owner)
+        health.read.return_value=('up',)
+        assert C.repair_check(st,3,owner)
+        probe.assert_not_called()
+        health.read.return_value=('down',)
+        refused(C.repair_check,st,3,'wrong')
+        refused(C.repair_check,st,1,st['nodes']['1']['ownerKey'])
+        lost.return_value=False
+        refused(C.repair_check,st,3,owner)
+        lost.return_value=True
+        assert not C.repair_check(st,3,owner)
+        assert 48 not in C.repair_slots(dict(nodes={'48':dict(imported='xray')}))
+        for slot in (True,0,3,4,221):refused(C.apply_pair,st,3,owner,slot,peer)
+        refused(C.apply_pair,st,3,owner,48,public(key()))
+        bind=udp.return_value.__enter__.return_value.bind
+        bind.side_effect=OSError()
+        refused(C.apply_pair,st,3,owner,48,peer)
+        bind.assert_called_once_with(('0.0.0.0',53248))
+        bind.side_effect=None
+        assert not restarts
+        # An external IP check that fails after switching must roll back the
+        # local profile and restart only the target tunnel.
+        refused(C.apply_pair,st,3,owner,48,peer)
+        assert restarts==[3] and port=='53203' and N.settings()==st and not T.journal().exists()
+        assert all((folder/f).read_bytes()==raw for f,raw in files.items())
+        probe.side_effect=None
+        probe.return_value=row['ip']
+        assert C.repair_check(st,3,owner)
+        replies.extend([None]*4+[''])
+        assert C.apply_pair(st,3,owner,48,peer)==dict(applied=True,node=3,slot=48,ip=row['ip'])
+        assert not replies
+        expected=copy.deepcopy(st)
+        expected['rev']+=1
+        expected['nodes']['3'].update(portPair=48,externalPort=54048)
+        assert N.settings()==expected and not T.journal().exists()
+        assert port=='53248' and restarts==[3] and (folder/'private').read_bytes()==files['private']
+        assert (folder/'link.conf').read_bytes()==files['link.conf'].replace(b'53203',b'53248')
+        assert json.loads((folder/'settings.json').read_text())==C.E.pair(json.loads(files['settings.json']),48)
+        assert 48 not in C.repair_slots(expected)
+        refused(C.apply_pair,st,3,owner,62,peer)
+        assert C.routing_stamp(st)==C.routing_stamp(expected)
+        expected['nodes']['3']['relocated']=True
+        health.read.return_value=('down',None)
+        C.confirm_moves(expected)
+        assert expected['nodes']['3']['relocated']
+        health.read.return_value=('up',row['ip'])
+        C.confirm_moves(expected)
+        assert 'relocated' not in N.settings()['nodes']['3']
+    print('PASS manual repair health checks, ownership, rollback, keys, routes and occupied pairs')
+
 def gateway_snapshot(root,plain):
     old,events,clients,files=fixture(root)
+    # A repaired reverse tunnel keeps its slot, server number, keys, SSH
+    # preference and /30. Only the two UDP ports belong to a different pair.
+    row=old['nodes']['3']
+    row.update(portPair=48,externalPort=54048,serverNumber=103)
+    cfg=N.path(3)/'settings.json'
+    N.put(cfg,json.dumps(C.E.pair(json.loads(cfg.read_text()),48)))
+    link=N.path(3)/'link.conf'
+    N.put(link,link.read_text().replace('ListenPort = 53203','ListenPort = 53248'))
+    T.store_ssh(row,dict(host=row['ip'],user='root',port=22,secret='example',locked=False,kind='password',
+                         fingerprint='SHA256:'+'A'*43))
+    T.set_path(old,'ssh:3',T.SSH_AUTO)
     old.update(default='chain:1,3,4@420',rules={'WORK':'chain:4,1@1800','HOME':'chain:3,4'})
     old['nodes']['4']['disabled']=True
     N.save(old)
     args=dict(format='json') if plain else dict(phrase=secrets.token_urlsafe(24))
     args['archive']=C.run(dict(op='export',rev=7,**args))['archive']
     data=T.read_archive(args)
-    assert data['routes']==dict(old,clientExits={})
+    expected=copy.deepcopy(old)
+    expected['nodes']['3'].pop('sshAccess')
+    assert data['routes']==dict(expected,clientExits={},next=104)
+    assert data['peers']['3']['oldport']==54048
+    for bad in (True,0,221,4,47,None):
+        invalid=copy.deepcopy(data)
+        invalid['routes']['nodes']['3']['portPair']=bad
+        refused(T.route_plan,invalid,old,C,local=True)
+    invalid=copy.deepcopy(data)
+    invalid['routes']['nodes']['3'].update(portPair=4,externalPort=54004)
+    invalid['peers']['3']['oldport']=54004
+    refused(T.route_plan,invalid,old,C,local=True)
+    with patch.object(P,'candidates',return_value=list(range(1,221))):
+        moved,links=T.route_plan(data,dict(nodes={},rev=1),C,local=False)
+        migrated=next(c for n,c,*_ in links if n==3)
+        assert migrated['port']==53248 and migrated['peerport']==54048
+        assert moved['nodes']['3']['portPair']==48
+        # Moving the original channel zero must also skip a free channel
+        # number whose two ports have been assigned to a repaired tunnel.
+        legacy=copy.deepcopy(data)
+        routes=legacy['routes']
+        routes['nodes']['0']=dict(routes['nodes']['4'],ip='8.8.4.1',name='Original',externalPort=51822)
+        legacy['peers']['0']=dict(legacy['peers']['4'],sk=key(),pub=public(key()),oldport=51822)
+        with patch.object(P,'candidates',return_value=[1,3,4,48,49]):
+            moved,_=T.route_plan(legacy,dict(nodes={},rev=1),C,local=False)
+            assert moved['nodes']['49']['externalPort']==51822
+        route=N.R.route
+        def only_ipv4(family,addr):
+            if family=='-6':raise RuntimeError('No IPv6')
+            return route(family,addr)
+        with patch.object(N.R,'route',side_effect=only_ipv4):
+            moved,_=T.route_plan(data,dict(nodes={},rev=1),C,local=False)
+            assert moved['nodes']['1']['transport']=='reverse4'
+            assert moved['nodes']['1']['fingerprint']==P.fingerprint(data['peers']['1']['pub'])
     if plain:
         overview=json.loads(args['archive'])['overview']
         assert overview['Выход по умолчанию']=='IL-01 → CZ-03 → IL-04 · резерв через 7 мин'
         assert overview['Префиксы']['WORK-']=='IL-04 → IL-01 · резерв через 30 мин'
-    for key in ('chain:1,4,1','chain:1,5','chain:1,direct','chain:1,3@61','chain:3,4@1860'):
-        bad=dict(data,routes=dict(old,default=key))
+    for bad_target in ('chain:1,4,1','chain:1,5','chain:1,direct','chain:1,3@61','chain:3,4@1860'):
+        bad=dict(data,routes=dict(old,default=bad_target))
         refused(T.route_plan,bad,old,C,local=True)
-        bad=dict(data,routes=dict(old,rules={'CZ':key}))
+        bad=dict(data,routes=dict(old,rules={'CZ':bad_target}))
         refused(T.route_plan,bad,old,C,local=True)
     C.run(dict(op='settings_reset',rev=7,confirm='ОЧИСТИТЬ'))
     def request(op,**kw):return C.run(dict(op=op,rev=N.settings()['rev'],**args,**kw))
@@ -331,10 +459,21 @@ def gateway_snapshot(root,plain):
     refused(apply,choice(['1'],['WORK']))
     assert blank==N.settings() and not T.journal().exists()
     review=apply(choice(['1','3','4'],['HOME'],True))
+    restored=N.settings()
+    assert N.server_numbers(restored)[3]==103 and T.path_for(restored,'ssh:3')==T.SSH_AUTO
+    assert restored['nodes']['3']['portPair']==48 and T.open_ssh(restored['nodes']['3'])['secret']=='example'
+    assert json.loads(cfg.read_text())['port']==53248 and 'ListenPort = 53248' in link.read_text()
     assert '7 мин' in str(review['routes']) and N.settings()['default']==old['default']
     assert N.settings()['rules']=={'HOME':'chain:3,4'} and N.settings()['nodes']['4']['disabled']
+    # Another repair happened since this backup. Restoring WORK alone
+    # must not replace the server or rewind its working port pair.
+    restored['nodes']['3'].update(portPair=62,externalPort=54062)
+    N.put(cfg,json.dumps(C.E.pair(json.loads(cfg.read_text()),62)))
+    N.put(link,link.read_text().replace('ListenPort = 53248','ListenPort = 53262'))
+    N.save(restored)
     events.clear()
     review=apply(choice(rules=['WORK']))
+    assert N.settings()['nodes']['3']['portPair']==62 and 'ListenPort = 53262' in link.read_text()
     assert '30 мин' in str(review['routes']) and N.settings()['rules']==old['rules']
     assert not any(e[0] in ('start','detach') for e in events)
     print('PASS порядок и задержки обычных выходов, выборочное восстановление и проверка всех резервов',args.get('format','encrypted'))
@@ -522,7 +661,7 @@ def access_roundtrip(root):
         run('ssh_move',id=1,confirm='IL-01',payload={'wrong':'ignored'})
         sent=transport.call_args.args[0]
         assert sent['op']=='move' and sent['fingerprint']==pin and sent['password']==secret
-        assert sent['payload']==dict(n=1,owner=moved['1']['ownerKey'],transport='ssh6',exit='1.1.1.1',
+        assert sent['payload']==dict(n=1,pair=1,owner=moved['1']['ownerKey'],transport='ssh6',exit='1.1.1.1',
                                      gateway=P.gateway(),peer='2606:4700:4700::1001')
         assert not N.settings()['nodes']['1'].get('relocated') and N.settings()['nodes']['3']['relocated']
     print('PASS SSH save, metadata only, pinning, access-only recovery, encrypted move, fresh vault, explicit channel change')
@@ -728,6 +867,8 @@ if __name__=='__main__':
         add_with_ssh(Path(d))
     with tempfile.TemporaryDirectory() as d,patch('subprocess.run',side_effect=AssertionError('External command')):
         access_roundtrip(Path(d))
+    with tempfile.TemporaryDirectory() as d,patch('subprocess.run',side_effect=AssertionError('External command')):
+        repair_ports(Path(d))
     for plain in (False,True):
         for test in (main,route_snapshot,gateway_snapshot):
             with tempfile.TemporaryDirectory() as d,patch('subprocess.run',side_effect=AssertionError('External command')):

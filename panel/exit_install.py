@@ -55,12 +55,33 @@ def boot(q):
     exec(q['relay'],R.__dict__)
     E=types.ModuleType('exit_profile')
     exec(q['profile'],E.__dict__)
+    if 'repair' in q:
+        import select
+        sys.modules['exit_profile']=E
+        M=types.ModuleType('reverse_exit')
+        exec(q['repair'],M.__dict__)
+        def request(pub,used,*,stage,**fields):
+            if stage=='ports':return q
+            if stage=='cancel_ports':return {}
+            E.require(stage=='repair','Stage')
+            print(json.dumps(dict(ready=True,pub=pub,**fields)),flush=True)
+            if not select.select([sys.stdin],[],[],75)[0]:raise TimeoutError()
+            return json.loads(sys.stdin.readline(1024))
+        with E.lock():
+            try:
+                return M.repair(M.address(q['gateway']),M.address(q['exit']),q['n'],q['owner'],
+                                q['profile'].encode(),request,lambda slot:print('MP-RETRY',slot,flush=True))
+            except RuntimeError as e:
+                if str(e) in (E.NO_SLOT,E.NO_PAIR,E.PORT_TIMEOUT):return dict(noPair=True)
+                if str(e)==E.ALREADY_UP:return dict(tunnelUp=True)
+                return dict(repairFailed=True)
     if 'move' in q:
         sys.modules['exit_profile']=E
         M=types.ModuleType('reverse_exit')
         exec(q['move'],M.__dict__)
         with E.lock():
-            M.move(M.address(q['gateway']),q['n'],q['transport'],q['peer'],q['owner'],verified_exit=M.address(q['exit']))
+            M.move(M.address(q['gateway']),q['n'],q['transport'],q['peer'],q['owner'],q.get('pair'),
+                   verified_exit=M.address(q['exit']),profile=q['profile'].encode())
         return dict(moved=True)
     with E.lock(), tempfile.TemporaryDirectory() as tmp:
         started=time.monotonic()

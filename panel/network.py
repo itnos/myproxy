@@ -1015,7 +1015,7 @@ class ExitHealth:
         self.generation=collections.Counter()
         self.clock=clock
         self.lock=threading.RLock()
-    def record(self,n,row,external):
+    def record(self,n,row,external,*,tunnel_down=False):
         key=_identity(n,row)
         with self.lock:
             now=self.clock()
@@ -1038,6 +1038,7 @@ class ExitHealth:
             if good and (not confirmed or stable>=RETURN_SECONDS):prior=0
             elif good and old:prior=max(prior,down_seconds(old),1 if not old['good'] else 0)
             self.rows[n]=dict(key=key,at=now,good=good,confirmed=confirmed or good,since=since,recovering_from=prior,
+                              tunnel_down=tunnel_down and not good,
                               ip=external or (old and old['ip']))
     def read(self,n,row,delay=60):
         with self.lock:res=self.rows.get(n)
@@ -1297,8 +1298,28 @@ def snapshot(st,*,previous=None,unusable=None):
         for n in unusable:dns['samples'].pop(n,None)
     return st
 
+def tunnel_unreachable(n):
+    # Exit code 1 means no replies. A local error (e.g. no device) is not
+    # evidence that the UDP path failed.
+    probe=subprocess.run(['ping','-4','-n','-I',ifname(n),'-c','2','-W','2',other(n)],
+                         stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=6)
+    if probe.returncode not in (0,1):raise DomainError('Проверьте службу туннеля.')
+    return probe.returncode==1
+
+_TUNNEL_DOWN=object()
+def probe_exit(n,row):
+    try:return external_ip(n,None if row.get('imported') else row['ip'])
+    except DomainError:
+        # Probe the tunnel itself only after a failed Internet check. Never
+        # start probes from UI polling, on a stopped service or a broken bridge.
+        if (n and row.get('transport')=='reverse4' and not row.get('imported') and n not in _broken_bridges and
+                cmd('systemctl','is-active',f'mp-tunnel@{n}.service',soft=True,timeout=3)=='active' and
+                tunnel_unreachable(n)):
+            return _TUNNEL_DOWN
+        return None
+
 def watch_exits():
-    _watch(health,checked_exits,lambda n,row:external_ip(n,None if row.get('imported') else row['ip']))
+    _watch(health,checked_exits,probe_exit)
 
 def watch_dns():
     _watch(dns_health,dns_nodes,lambda n,row:dns_probe(n))
@@ -1355,7 +1376,10 @@ def _watch(tracker,select_nodes,probe):
                         # За время проверки сервер могли выключить и включить
                         # снова или уже получить более свежий ответ вручную.
                         if generation!=tracker.generation[n] or tracker.rows.get(n) is not previous:continue
-                        tracker.record(n,row,result)
+                        if result is _TUNNEL_DOWN:
+                            result=None
+                            tracker.record(n,row,None,tunnel_down=True)
+                        else:tracker.record(n,row,result)
                         current=tracker.rows[n]
                         if not result and tracker.read(n,row)[0]=='pending':
                             due[n]=(key,min(next_at,time.monotonic()+START_RETRY),generation)

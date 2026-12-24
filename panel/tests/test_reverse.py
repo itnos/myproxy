@@ -30,7 +30,7 @@ for filename,expected in R.HASH.items():
 awg=[B/'musl',B/'awg']
 procs=[]
 def child():
-    p=sp.Popen(['unshare','-n','sleep','75'])
+    p=sp.Popen(['unshare','-n','sleep','110'])
     procs.append(p)
     for _ in range(100):
         if nsid('net',p.pid)!=nsid('net'):break
@@ -163,6 +163,53 @@ with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as send:
         idle_packets=from_peer()-before
         assert idle_packets>0
         line('PASS packets from exit during 30s of application idle time: '+str(idle_packets))
+        cmd('nft','insert','rule','ip','ingress_test','restrict','udp','sport','53248','udp','dport','54048','drop')
+        def exchange(wait=3):
+            with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as recv:
+                recv.bind(('10.221.48.1',41020))
+                recv.settimeout(wait+2)
+                client=sp.Popen(out+[sys.executable,'-B','-c',"""
+import socket,sys
+with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:
+    s.bind(('10.221.48.2',41021))
+    s.settimeout(float(sys.argv[1]))
+    s.sendto(b'test',('10.221.48.1',41020))
+    try:assert s.recvfrom(64)==(b'ack',('10.221.48.1',41020))
+    except TimeoutError:sys.exit(2)
+""",str(wait)])
+                procs.append(client)
+                packet,source=recv.recvfrom(64)
+                assert (packet,source)==(b'test',('10.221.48.2',41021))
+                recv.sendto(b'ack',source)
+                return client.wait(timeout=5)
+        assert exchange()==2
+        # Change only the ports. The two interfaces, keys and /30 survive.
+        cmd(*out,*awg,'set','elab','listen-port','54062','peer',pubs[0],'endpoint','192.0.2.1:53262',masked=True)
+        cmd(*awg,'set','rlab','listen-port','53262')
+        assert exchange()==0
+        assert endpoint()=='192.0.2.2:54062'
+        assert cmd(*awg,'show','rlab','listen-port')=='53262'
+        assert cmd(*out,*awg,'show','elab','listen-port')=='54062'
+        assert cmd(*awg,'show','rlab','peers')==pubs[1] and cmd(*out,*awg,'show','elab','peers')==pubs[0]
+        line('PASS previous pair blocked, confirmed live port change on the same tunnel')
+        # A long outage requires a fresh handshake. The exit starts first,
+        # before the panel can open the new port, so the first attempt is lost.
+        cmd(*out,*awg,'set','elab','peer',pubs[0],'remove',masked=True)
+        fresh=paths[1]/'cold.conf'
+        put(fresh,R.render(dict(config,port=54068,peerport=53268),pubs[0],shared))
+        cmd(*out,*awg,'setconf','elab',fresh,masked=True)
+        cmd(*out,sys.executable,'-B','-c',"""
+import socket,time
+with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:
+    s.sendto(b'cold',('10.221.48.1',41055))
+    time.sleep(.3)
+""")
+        assert cmd(*out,*awg,'show','elab','latest-handshakes').split()[-1]=='0'
+        cmd(*awg,'set','rlab','listen-port','53268')
+        assert exchange(wait=13)==0
+        assert endpoint()=='192.0.2.2:54068'
+        assert int(cmd(*out,*awg,'show','elab','latest-handshakes').split()[-1])>0
+        line('PASS new handshake after a lost first attempt during port change')
         cmd('ip','route','add','198.51.100.2/32','dev','rlab','src','10.221.48.1')
         cmd('ip','route','add','unreachable','198.51.100.2/32','metric','500')
         cmd('ip','route','add','198.51.100.2/32','via','192.0.2.2','dev','under1','metric','900')

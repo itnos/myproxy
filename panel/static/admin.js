@@ -8,10 +8,10 @@
 		if (tag === 'button') node.type = 'button'
 		return node
 	}
-	function icon(id){
+	function icon(id,cls='mp-ic'){
 		const svg=document.createElementNS('http://www.w3.org/2000/svg','svg')
 		const use=document.createElementNS(svg.namespaceURI,'use')
-		svg.setAttribute('class','mp-ic')
+		svg.setAttribute('class',cls)
 		svg.setAttribute('aria-hidden','true')
 		use.setAttribute('href','#mpl-'+id)
 		svg.append(use)
@@ -46,7 +46,8 @@
 	const serverCountry=node=>country(node.code)
 	function flag(node){
 		if(!codes.includes(node?.code))return ''
-		const mark=make('span','mp-flag',String.fromCodePoint(...[...node.code].map(c=>0x1f1e6+c.charCodeAt(0)-65)))
+		const mark=make('span','mp-flag')
+		mark.append(icon('flag-'+node.code,'mp-flag-art'))
 		mark.title=serverCountry(node)
 		mark.setAttribute('role','img')
 		mark.setAttribute('aria-label',mark.title)
@@ -116,8 +117,8 @@
 		parent.append(form)
 		return pass
 	}
-	function separatePassword(label,max){
-		const field=input(label,'','password',max)
+	function separatePassword(label,max,parent=fields){
+		const field=input(label,'','password',max,parent)
 		field.dataset.bwignore='true'
 		return field
 	}
@@ -1369,7 +1370,7 @@
 			}
 			showHandshake()
 			meta.append(connection,checked,handshake)
-			if(s.externalPort)meta.append(txt('UDP на входе '+(53200+n)+' · на выходе '+s.externalPort,'mp-mini'))
+			if(s.externalPort)meta.append(txt('UDP на входе '+(53200+(s.portPair??n))+' · на выходе '+s.externalPort,'mp-mini'))
 			const links=tags(key).concat(gatewayIds(db.default).includes(key)?['Выход по умолчанию']:[])
 			const routes=db.domainRouting
 			if(routes){
@@ -1385,9 +1386,18 @@
 				showHandshake()
 				drawStatus()
 				redrawUsage()
+				drawRepair()
 			})
 			line.append(subscriptionWarning,feedback)
 			const acts=make('div','mp-server-acts')
+			const repair=bt('Восстановить подключение',()=>repairReverse(n),'mp-switch')
+			function drawRepair(){
+				if(!off&&!s.disabled&&s.health==='down'&&s.tunnelDown&&s.transport==='reverse4'&&!s.imported&&
+					!s.relocated&&s.ownerKey&&s.fingerprint&&paired(n,s)){
+					if(!repair.parentNode)acts.prepend(repair)
+				}else repair.remove()
+			}
+			drawRepair()
 			acts.addEventListener('click',event=>{
 				if(event.target.closest('button'))closeServerMenu(true)
 			},true)
@@ -1406,7 +1416,7 @@
 			acts.append(bt('Изменить имя и страну',()=>editServer(n),'mp-switch'))
 			if(!s.imported&&s.ip&&['ssh6','reverse4'].includes(s.transport||'ssh6')&&!otherChannel(s))
 				acts.append(bt('Добавить '+secondLabel(s),()=>secondChannel(n),'mp-switch'))
-			if(n&&!s.imported&&s.ownerKey&&s.externalPort===54000+n)acts.append(bt('Способ подключения',()=>connectionMode(n),'mp-switch'))
+			if(n&&!s.imported&&s.ownerKey&&paired(n,s))acts.append(bt('Способ подключения',()=>connectionMode(n),'mp-switch'))
 			if(n&&!s.imported&&s.sshHosts?.length)acts.append(bt(s.ssh?'SSH · '+sshKind(s.ssh.kind):'SSH',()=>sshSettings(n),'mp-switch'))
 			if(s.move)acts.append(bt('Переезд',()=>moveExit(n)))
 			acts.append(bt('Удалить',()=>remove(n),'mp-danger'))
@@ -1603,31 +1613,54 @@
 			delay.parentElement.hidden=ids.length<2
 			list.replaceChildren()
 			const available=serversForRoute().filter(([id])=>!ids.includes(id))
-			function picker(label,options,value){
-				const pick=make('select')
-				pick.setAttribute('aria-label',label)
-				for(const [id,name] of options){
-					const emoji=id&&flag(serverById(id))
-					pick.add(new Option((emoji?emoji.textContent+' ':'')+name,id))
-				}
-				pick.value=value
+			// Native option popups cannot reliably show SVG flags on Windows.
+			function picker(label,options,value,choose){
+				const pick=bt('',()=>{
+					const {dialog,title}=detailDialog('Закрыть список серверов','mpl-server-choice-title')
+					title.textContent=label
+					const choices=make('div','mp-sync-list mp-server-choices')
+					for(const [id,name] of options){
+						if(!id&&!value&&(ids.length||!allowBlock))continue
+						const item=bt('',()=>{
+							dialog.close()
+							if(value!==id)choose(id)
+						},'mp-server-choice')
+						item.append(flag(serverById(id)),make('span','',name))
+						press(item,id===value)
+						choices.append(item)
+					}
+					choices.onkeydown=e=>{
+						if(!['ArrowUp','ArrowDown','Home','End'].includes(e.key))return
+						e.preventDefault()
+						const next=e.key==='Home'?choices.firstElementChild:e.key==='End'?choices.lastElementChild:
+							e.key==='ArrowUp'?e.target.previousElementSibling:e.target.nextElementSibling
+						next?.focus()
+					}
+					dialog.append(choices)
+					dialog.showModal()
+					const selected=choices.querySelector('[aria-pressed=true]')||choices.firstElementChild
+					selected?.focus()
+				},'mp-server-select')
+				const name=options.find(([id])=>id===value)[1]
+				pick.setAttribute('aria-label',label===name?label:label+' · '+name)
+				pick.setAttribute('aria-haspopup','dialog')
+				pick.append(flag(serverById(value)),make('span','',name),icon('down'))
 				return pick
 			}
 			function update(index){
 				refresh()
 				changed()
-				list.querySelectorAll('select')[index]?.focus({preventScroll:true})
+				list.querySelectorAll('.mp-server-select')[index]?.focus({preventScroll:true})
 			}
 			ids.forEach((id,i)=>{
 				const row=make('div','mp-editor-rank')
 				const options=[[id,serverById(id)?target(id):'Сервер удалён'],...available]
 				if(allowBlock&&ids.length===1)options.push(['','Блокировка'])
-				const pick=picker('Сервер '+(i+1),options,id)
-				pick.onchange=()=>{
-					if(pick.value)ids[i]=pick.value
+				const pick=picker('Сервер '+(i+1),options,id,next=>{
+					if(next)ids[i]=next
 					else ids.splice(i,1)
 					update(i)
-				}
+				})
 				row.append(make('span','',String(i+1)),pick)
 				if(ids.length>1){
 					const up=bt('',()=>{
@@ -1646,8 +1679,10 @@
 			})
 			if(!ids.length||available.length&&ids.length<32){
 				const label=ids.length?'Добавить резервный сервер':allowBlock?'Блокировка':'Выберите сервер'
-				const add=picker(ids.length?label:'Сервер',[['',label],...available],'')
-				add.onchange=()=>{if(add.value){ids.push(add.value);update(ids.length-1)}}
+				const add=picker(ids.length?label:'Сервер',[['',label],...available],'',next=>{
+					ids.push(next)
+					update(ids.length-1)
+				})
 				list.append(add)
 			}
 		}
@@ -1943,7 +1978,8 @@
 	function secondChannel(id,invite=false){
 		const s=db.nodes[id]
 		serverForm(invite,{sourceId:id,owner:s.ownerKey,host:s.ip,name:channelName(s),code:s.code,
-			reverse4:s.transport!=='reverse4',port:s.ssh?.port,user:s.ssh?.user,via:s.ssh?.via})
+			reverse4:s.transport!=='reverse4',port:s.ssh?.port,user:s.ssh?.user,
+			via:s.transport!=='reverse4'&&s.ssh?.via==='direct'?undefined:s.ssh?.via})
 	}
 	function connectionMode(id){
 		const s=db.nodes[id],reverse4=s.transport!=='reverse4'
@@ -1973,22 +2009,72 @@
 			finally{pass.value=''}
 		}))
 	}
+	function paired(n,s){
+		const index=s.portPair??n
+		return n>0&&Number.isInteger(index)&&index>0&&index<=220&&s.externalPort===54000+index
+	}
+	function repairReverse(id){
+		const s=db.nodes[id]
+		if(!s||s.health!=='down'||!s.tunnelDown||s.disabled)return render()
+		screen('Восстановить подключение',s.name+' · '+s.ip)
+		if(db.pending){
+			detail('Сначала завершите подключение по коду или отзовите код.')
+			main('К серверам',()=>task(()=>load()))
+			return
+		}
+		fields.append(row(make('b','','Проверка и подбор портов'),optionHelp('Проверка и подбор портов',
+			'Сначала MyProxy проверит текущий туннель. Если он отвечает, порты останутся прежними.',
+			'Если связи нет, MyProxy проверит свободные пары UDP-портов по очереди на обоих VPS. При переключении возможен короткий перерыв. После него MyProxy проверит IP выхода. При неудачной проверке вернёт прежние настройки.',
+			'IP-адрес, номер сервера, ключи и правила сохранятся. Подбор запускается только по вашей команде.')))
+		summary('UDP · выход '+s.externalPort+' → вход '+(53200+(s.portPair??id)))
+		const methods=[]
+		if(s.ssh)methods.push(['ssh','Сохранённый доступ SSH'])
+		methods.push(['invite','Команда на выходном VPS'])
+		const method=select('Способ восстановления',methods,methods[0][0])
+		const area=make('div','mp-stack')
+		fields.append(area)
+		function draw(){
+			area.replaceChildren()
+			const ssh=method.value==='ssh'
+			if(ssh)area.append(txt('SSH · '+pathLabel(s.ssh.via,true)))
+			const unlock=ssh&&s.ssh.locked?separatePassword('Пароль ключа',512,area):null
+			const pass=adminPassword('Пароль администратора MyProxy',area)
+			area.append(bt(ssh?'Проверить и восстановить':'Получить команду',()=>task(async()=>{
+				const operation=ssh?{op:'ssh_repair',keyPass:unlock?.value||''}:{op:'transport_invite',mode:'repair4'}
+				const request=api({...operation,id,owner:s.ownerKey,password:pass.value},'/api/transfer')
+				pass.value=''
+				if(unlock)unlock.value=''
+				const answer=await request
+				if(answer.working)return load(s.name+' · связь восстановилась, порты не менялись.')
+				if(!ssh)return ticket(answer)
+				await load(s.name+' · подключение восстановлено. UDP '+(54000+answer.slot)+' → '+(53200+answer.slot)+'.')
+			},ssh?'Проверяю связь и подбираю порты UDP…':'Проверяю подключение…'),'mp-mainbtn'))
+		}
+		method.onchange=draw
+		draw()
+		if(!s.ssh)fields.append(bt('Настроить доступ SSH',()=>sshSettings(id)))
+	}
 	function ticket(result){
 		const p=result.pending
 		db.pending=p
-		screen(p.name+' · '+p.ip,p.change?'Переход на '+transport({transport:p.change}):'Обратный IPv4')
+		screen(p.name+' · '+p.ip,p.repair?'Восстановление подключения':p.change?'Переход на '+transport({transport:p.change}):'Обратный IPv4')
 		summary('Код действует один раз до '+clock(p.until)+' по времени устройства. После закрытия этой страницы код больше не показывается.')
 		detail('В консоли выходного VPS выполните команду от root. Дождитесь запроса кода, затем вставьте его отдельно.')
-		copyBox(p.change?'1. Команда переключения':'1. Команда установки',result.command)
+		copyBox(p.repair?'1. Команда восстановления':p.change?'1. Команда переключения':'1. Команда установки',result.command)
 		copyBox('2. Одноразовый код',result.token)
 		if(p.change){
-			detail('Дождитесь сообщения «Подключение изменено» в консоли. Затем проверьте результат здесь.')
+			detail(p.repair?'Дождитесь завершения команды и проверьте подключение.':'Дождитесь сообщения «Подключение изменено» в консоли. Затем проверьте результат здесь.')
 			main('Проверить подключение',()=>task(async()=>{
 				const fresh=await api({op:'state'}),s=fresh.nodes[p.node]
 				if(fresh.pending?.id===p.id)throw Error('Ожидаем выполнения команды на выходном VPS.')
 				db=fresh
 				if(s?.ip!==p.ip||s.transport!==p.change||s.ownerKey!==p.owner)
 					return render('Смена подключения не подтверждена. Проверьте сообщение в консоли VPS.')
+				if(p.repair){
+					if(s.externalPort===p.previous&&s.health!=='up'&&s.health!=='recovering')
+						return render('Восстановление не подтверждено. Проверьте сообщение в консоли VPS.')
+					return render(s.name+' · '+(s.externalPort===p.previous?'связь восстановилась, порты не менялись.':'новые порты UDP '+s.externalPort+' → '+(53200+s.portPair)+'.'))
+				}
 				render(s.name+' · '+transport(s)+' · номер и правила сохранены.')
 			}))
 			fields.append(bt('Отозвать код',()=>revoke(p),'mp-danger'))
@@ -2320,7 +2406,7 @@
 		const over6=q.host.includes(':')
 		const draft={name:q.name,code:q.code,host:over6?'':q.host,port:q.port,user:q.user,via:q.via}
 		if(!q.reverse4)option('Обратное подключение по IPv4 через SSH','Понадобится публичный IPv4. Туннель будет работать по UDP без промежуточного сервера.',()=>{
-			clear();serverForm(false,{...draft,reverse4:true})
+			clear();serverForm(false,{...draft,reverse4:true,via:q.via==='direct'?undefined:q.via})
 		},false,parent)
 		if(over6&&db.ingress6)option('Войти по SSH через IPv4','Укажите IPv4 этого же VPS и заново сверьте отпечаток. Туннель по-прежнему будет работать по IPv6.',()=>{
 			clear();serverForm(false,{...draft,ssh4:true})
@@ -2391,7 +2477,7 @@
 					'Для установки MyProxy подключится по IPv4 этого VPS и сверит отпечаток SSH до входа. Пароль или ключ останется на сервере.',
 					'Если изменились пользователь, порт или ключ сервера, выберите «Другой доступ SSH».'))
 			fields.append(access)
-			via=servicePicker('Подключаться через',draft.via,sshPurpose,[draft.sourceId])
+			via=sshPicker(draft.via,reverse4,[draft.sourceId])
 			const options=make('div','mp-sync-options mp-tg-enable')
 			const remember=optionWithHelp(options,'Сохранить доступ SSH',true,
 				'У второго канала будет своя зашифрованная запись. Удаление первого канала её не затронет. В открытой копии JSON будет виден пароль или закрытый ключ.')
@@ -2414,7 +2500,7 @@
 		if(!source)detail(reverse4?'Выходной VPS будет подключаться к входному по IPv4. Для работы туннеля нужен двусторонний обмен UDP.':'Можно указать IPv4 даже при проблемах с IPv6. По SSH MyProxy проверит маршрут с этого VPS до '+db.ingress6+'.')
 		port=input('Порт SSH',String(draft.port||22),'text',5);port.inputMode='numeric'
 		user=input('Пользователь с правами root или sudo -n',draft.user||'root','text',31)
-		via=servicePicker('Подключаться через',draft.via,sshPurpose,source?[draft.sourceId]:[])
+		via=sshPicker(draft.via,reverse4,source?[draft.sourceId]:[])
 		if(!reverse4&&!source){
 			const help=make('details','mp-ip-help')
 			help.append(make('summary','','Как узнать IPv6 на Debian или Ubuntu?'))
@@ -2504,7 +2590,7 @@
 		screen('Переезд',s.name)
 		summary(s.name+' → '+(db.endpoint?.ip||location.hostname))
 		fields.append(txt('После переключения старый вход потеряет этот канал. Остальные каналы на выходном VPS сохранятся.','mp-backup-warning'))
-		if(s.ssh&&s.externalPort===54000+id){
+		if(s.ssh&&paired(id,s)){
 			detail('MyProxy подключится по SSH к '+s.ssh.host+' и переключит только этот туннель на новый вход.')
 			const unlock=s.ssh.locked?separatePassword('Пароль ключа',512):null
 			const pass=adminPassword()
@@ -2515,7 +2601,7 @@
 				await load(s.name+' · выход подтвердил переключение. Проверьте внешний IPv4 кнопкой «Проверить».')
 			},'Переключаю выбранный канал…'))
 			fields.append(make('h2','mp-divider','Вручную через терминал'))
-		}else if(s.externalPort===54000+id)fields.append(bt('Настроить доступ SSH',()=>sshSettings(id)))
+		}else if(paired(id,s))fields.append(bt('Настроить доступ SSH',()=>sshSettings(id)))
 		detail('Выполните команду на выходном VPS от root. Сверьте адрес нового входа, подтвердите MOVE и проверьте внешний IPv4.')
 		copyBox('Команда переключения',s.move)
 	}
@@ -2582,7 +2668,7 @@
 		if(stored&&!edit){
 			summary(stored.user+'@'+stored.host+' · порт '+stored.port+' · '+sshKind(stored.kind))
 			if(s.sshIssue)fields.append(txt('Ошибка подключения по SSH. Проверьте доступ и выбранные серверы.','mp-readout mp-block'))
-			const via=servicePicker('Подключаться через',stored.via,sshPurpose,[Number(id)])
+			const via=sshPicker(stored.via,s.transport==='reverse4',[Number(id)])
 			fields.append(txt(stored.fingerprint,'mp-readout mp-mono'))
 			detail('Доступ хранится в зашифрованном виде. Проверка выполняет вход без запуска команд.')
 			const unlock=stored.locked?separatePassword('Пароль ключа',512):null
@@ -2603,10 +2689,10 @@
 			return
 		}
 		detail('Проверим вход и сохраним доступ для этого VPS. Туннель и маршруты останутся как есть.')
-		const host=select('Адрес для SSH',s.sshHosts.map(v=>[v,v]),stored?.host||s.sshHosts.at(-1))
+		const host=select('Адрес для SSH',s.sshHosts.map(v=>[v,v]),stored?.host||(s.transport==='reverse4'?s.ip:s.sshHosts.at(-1)))
 		const port=input('Порт SSH',String(stored?.port||22),'text',5);port.inputMode='numeric'
 		const user=input('Пользователь SSH',stored?.user||'root','text',31)
-		const via=servicePicker('Подключаться через',stored?.via,sshPurpose,[Number(id)])
+		const via=sshPicker(stored?.via,s.transport==='reverse4',[Number(id)])
 		main('Получить отпечаток SSH',()=>task(async()=>{
 			const dest={id,host:host.value,port:Number(port.value),user:user.value.trim(),via:via()}
 			const key=await api({op:'ssh_pin',...dest})
@@ -5640,14 +5726,15 @@
 	}
 	function serverPicker(field,initial,parent,excluded,label,all,...help){
 		const ids=(db.dnsOrder||Object.keys(db.nodes).map(Number)).filter(n=>!excluded.includes(n))
-		const route=field==='route'
+		const ssh=field==='ssh',route=field==='route'||ssh
 		const box=pickerGroup(parent,label,...help)
 		const mode=make('select')
 		mode.setAttribute('aria-label',label)
-		if(route)mode.add(new Option('Напрямую','direct'))
+		if(ssh)mode.add(new Option('Автоматически','direct-auto'))
+		if(route)mode.add(new Option(ssh?'Только напрямую':'Напрямую','direct'))
 		mode.add(new Option(all,'all'))
 		mode.add(new Option('Выбранные серверы','selected'))
-		mode.value=Array.isArray(initial)?'selected':route&&initial!=='auto'?'direct':'all'
+		mode.value=Array.isArray(initial)?'selected':ssh&&initial==='direct-auto'?'direct-auto':route&&initial!=='auto'?'direct':'all'
 		const selected=Array.isArray(initial)?initial.filter(id=>ids.includes(id)):[]
 		const list=make('div','mp-tg-list')
 		const warning=txt('','mp-info mp-block')
@@ -5688,22 +5775,29 @@
 			const candidates=chosen?selected:ids
 			warning.textContent=!ids.length?'Сначала добавьте сервер.':!candidates.length?'Выберите хотя бы один сервер.':
 				candidates.every(n=>db.nodes[n].disabled)?'Все серверы выключены.':''
-			warning.hidden=mode.value==='direct'||!warning.textContent
+			warning.hidden=mode.value==='direct'||mode.value==='direct-auto'||!warning.textContent
 			if(focus!==undefined)list.querySelector('[data-id="'+focus+'"]')?.focus()
 		}
 		mode.onchange=()=>render()
 		render()
 		return ({draft=false}={})=>{
 			if(!draft&&route&&mode.value==='selected'&&!selected.length)throw Error('Выберите хотя бы один сервер.')
-			return mode.value==='selected'?[...selected]:route?(mode.value==='direct'?'direct':'auto'):null
+			return mode.value==='selected'?[...selected]:route?(mode.value==='all'?'auto':mode.value):null
 		}
+	}
+	function sshPicker(initial,reverse,excluded){
+		if(!reverse&&initial!=='direct-auto')return servicePicker('Подключаться через',initial,sshPurpose,excluded)
+		return serverPicker('ssh',initial??'direct-auto',fields,excluded,'Подключаться через','Только через серверы',
+			'В режиме «Автоматически» MyProxy сначала подключается по SSH напрямую. Если сервер не ответит, MyProxy попробует другие включённые серверы по очереди. Для этого нужен IPv4.',
+			'«Только напрямую» отключает резерв. «Только через серверы» и «Выбранные серверы» исключают прямое подключение.',
+			'При несовпадении отпечатка или после начала входа повторов нет. Этот выбор касается только SSH. Трафик туннеля идёт между двумя VPS.')
 	}
 	function servicePicker(label,initial,purpose,excluded=[],parent=fields){
 		return serverPicker('route',initial,parent,excluded,label,'Автоматически',purpose,
 			'«Напрямую» использует интернет входного сервера. В режиме «Автоматически» MyProxy пробует включённые серверы в порядке добавления. Вручную можно выбрать несколько серверов и менять порядок стрелками.',
 			'При ошибке соединения MyProxy пробует следующий сервер. Если выбран VPN, прямого подключения в обход него не будет.')
 	}
-	const pathLabel=via=>Array.isArray(via)&&!via.length?'Проверьте привязку':Array.isArray(via)?via.map(n=>db.nodes[n]?.name||'Сервер удалён').join(' → '):via==='auto'?'Автоматически':'Напрямую'
+	const pathLabel=(via,ssh=false)=>Array.isArray(via)&&!via.length?'Проверьте привязку':Array.isArray(via)?via.map(n=>db.nodes[n]?.name||'Сервер удалён').join(' → '):via==='direct-auto'?'Автоматически · сначала напрямую':via==='auto'?(ssh?'Только через серверы':'Автоматически'):'Напрямую'
 	const sshPurpose='Выберите, через какой сервер подключаться по SSH к IPv4 нового VPS. Проверка отпечатка и установка проходят по этому пути. Этот выбор касается только SSH. Сам туннель подключается отдельно по IPv6 или IPv4. После начала авторизации автоматических повторов нет.'
 	const importPurpose='MyProxy запоминает этот выбор для всей подписки. Он действует при импорте, ручном и ежедневном обновлении всех её серверов. Трафик клиентов не меняется.'
 	function telegramSettings(message=''){

@@ -167,6 +167,28 @@ class Invitation(unittest.TestCase):
         self.assertEqual(link_keys(dict(nodes={'48':{}}))['48']['oldport'],54048)
         self.assertIn('ListenPort = 53248',(N.path(48)/'link.conf').read_text())
         with self.assertRaises(P.PairError):self.request(*self.args,stage='ports')
+    def test_repair_ticket(self):
+        node=M.register(*self.args)['node']
+        row=self.st['nodes'][str(node)]
+        q=dict(op='transport_invite',rev=self.st['rev'],id=node,mode='repair4',owner=row['ownerKey'])
+        N.put(N.ROOT/'gateway',LO)
+        with patch.object(C,'repair_check',return_value=False),patch.object(C,'repair_slots',return_value=[48,62]),\
+                patch.object(C,'apply_pair',return_value=dict(applied=True,slot=48,node=node,ip=LO)) as commit:
+            ticket=P.change_ticket(q,self.st,C)
+            args=(LO,LO,ticket['pending']['id'],self.args[3],[62],ticket['token'])
+            with self.assertRaises(P.PairError):self.request(*args,stage='join',slot=48,proof='0'*64)
+            with self.assertRaises(P.PairError):self.request(*args[:3],key(),*args[4:],stage='ports')
+            offer=self.request(*args,stage='ports')
+            self.assertEqual(offer['slots'],[48])
+            self.assertEqual(offer['previous'],54000+node)
+            slot,proof=E.choose_pair(LO,LO,offer,[])
+            with self.assertRaises(P.PairError):self.request(*args,stage='repair',slot=slot,proof='0'*64)
+            commit.assert_not_called()
+            self.assertTrue(self.request(*args,stage='repair',slot=slot,proof=proof)['applied'])
+            commit.assert_called_once_with(self.st,node,row['ownerKey'],slot,self.args[3])
+            self.assertIsNone(P._trial)
+            self.assertIsNone(P.pending())
+            with self.assertRaises(P.PairError):self.request(*args,stage='repair',slot=slot,proof=proof)
     def test_no_answer_no_changes_and_retry(self):
         with patch.object(E.PortOffer,'_reply',return_value=None):
             with self.assertRaisesRegex(RuntimeError,'двусторонней'):M.register(*self.args)
@@ -245,7 +267,119 @@ class Invitation(unittest.TestCase):
         self.assertIsNone(P.pending())
         self.assertNotIn(self.args[-1],self.output.getvalue())
 
+class ExitRepair(unittest.TestCase):
+    def test_boot_recovers_half_written_config(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            (root/'.owner').write_text('test')
+            (root/'private').write_text(key())
+            (root/'shared').write_text(P.shared())
+            peer=key()
+            old=dict(role='eu',transport='reverse4',v4=LO,peer4=LO,wan='lo',port=54008,peerport=53208,
+                     local=str(E.net(8)[2]),other=str(E.net(8)[1]))
+            new=E.pair(dict(old,portPair=48),48)
+            with patch.object(E,'init'),patch.multiple(E.R,D=root,B=root,CFG=root/'link.conf',STATE=root/'settings.json',
+                                                        OWNER='test',nft=Mock()):
+                for persisted in (old,new):
+                    E.R.save(persisted)
+                    E.R.CFG.write_text(E.R.render(new,peer,(root/'shared').read_text()))
+                    (root/'.repair-ports').write_text(peer)
+                    E.activate(8,'guard')
+                    self.assertFalse((root/'.repair-ports').exists())
+                    self.assertEqual(E.R.CFG.read_text(),E.R.render(persisted,peer,(root/'shared').read_text()))
+
+    def test_move_uses_pair_from_ingress(self):
+        for src,dst in [(48,8),(8,48)]:
+            with contextlib.ExitStack() as stack:
+                root=Path(stack.enter_context(tempfile.TemporaryDirectory()))
+                (root/'exit_profile.py').write_bytes(b'original')
+                (root/'shared').write_text(P.shared())
+                (root/'link.conf').write_text('old')
+                old=dict(role='eu',transport='reverse4',v4=LO,peer4=LO,wan='lo',port=54000+src,peerport=53200+src,
+                         local=str(E.net(8)[2]),other=str(E.net(8)[1]))
+                if src!=8:old.update(portPair=src)
+                stack.enter_context(patch.object(M,'locate',return_value=(8,key(),old)))
+                stack.enter_context(patch.multiple(E,ROOT=root,LEGACY=root/'legacy',check_port=Mock(),
+                    config=Mock(return_value=dict(old,port=54008,peerport=53208))))
+                E.config.return_value.pop('portPair',None)
+                stack.enter_context(patch.multiple(M.R,D=root,B=root,CFG=root/'link.conf',STATE=root/'settings.json',
+                                   cmd=Mock(return_value='[]'),nft=Mock(),render=Mock(return_value='new')))
+                M.move(LO,8,'reverse4',LO,'fingerprint',dst,verified_exit=LO,profile=b'updated')
+                self.assertEqual(M.R.state()['port'],54000+dst)
+                self.assertEqual(M.R.state()['peerport'],53200+dst)
+                self.assertEqual(M.R.state().get('portPair',8),dst)
+                E.check_port.assert_called_once()
+                if dst!=8:self.assertEqual((root/'exit_profile.py').read_bytes(),b'updated')
+
+    def test_old_profile_repair(self):
+        with contextlib.ExitStack() as stack:
+            root=Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            peer,pub=key(),key()
+            old=dict(role='eu',transport='reverse4',v4=LO,peer4=LO,wan='lo',port=54008,peerport=53208,
+                     local=str(E.net(8)[2]),other=str(E.net(8)[1]))
+            loader=root/'exit_profile.py'
+            loader.write_bytes(b'old helper')
+            (root/'private').write_text(key())
+            (root/'shared').write_text(P.shared())
+            cfg=root/'link.conf'
+            cfg.write_text('old config')
+            stack.enter_context(patch.object(M,'locate',return_value=(8,peer,old)))
+            stack.enter_context(patch.object(E,'unavailable',return_value=[8]))
+            stack.enter_context(patch.object(E,'choose_pair',return_value=(48,'receipt')))
+            stack.enter_context(patch.multiple(M.R,D=root,B=root,CFG=cfg,STATE=root/'settings.json',
+                                route=Mock(return_value=('lo',LO)),nft=Mock(),render=Mock(return_value='new config')))
+            stack.enter_context(patch.object(M.subprocess,'Popen'))
+            stack.enter_context(patch.object(M.time,'sleep'))
+            port='54008'
+            alive=False
+            def awg(*a,**kw):
+                nonlocal port
+                if a[0]=='pubkey':return pub
+                if a[0]=='set':
+                    self.assertEqual(a[4:],('peer',peer,'endpoint',LO+':53248'))
+                    port=a[3]
+                    return ''
+                return {'peers':peer,'public-key':pub,'listen-port':port}[a[2]]
+            def cmd(*a,**kw):
+                nonlocal port
+                if a[0]=='ping':return '' if alive and port=='54048' else None
+                self.assertEqual(a[0],'systemctl')
+                if a[1]=='restart':port='54008'
+                return 'active'
+            stack.enter_context(patch.multiple(M.R,cmd=cmd,awg=awg))
+            def run(outcome,previous=54008):
+                M.R.save(old)
+                def request(pk,used,stage,**fields):
+                    self.assertEqual((pk,used),(pub,[8]))
+                    if stage=='ports':return dict(previous=previous,slots=[48])
+                    self.assertEqual((stage,fields),('repair',dict(slot=48,proof='receipt')))
+                    self.assertEqual(M.R.state(),old)
+                    self.assertEqual(cfg.read_text(),'old config')
+                    if isinstance(outcome,Exception):raise outcome
+                    return outcome
+                return M.repair(LO,LO,8,'fp',b'new helper',request,None)
+            for failure in (dict(applied=False),EOFError()):
+                with self.assertRaises(RuntimeError):run(failure)
+                self.assertEqual((port,cfg.read_text(),loader.read_bytes()),('54008','old config',b'old helper'))
+                self.assertEqual(M.R.state(),old)
+            alive=True
+            # The previous attempt was interrupted, and the two endpoints
+            # now have different ports. They can still negotiate a fresh pair.
+            self.assertTrue(run(EOFError(),previous=54062)['unconfirmed'])
+            self.assertEqual(M.R.state(),dict(old,port=54048,peerport=53248,portPair=48))
+            self.assertEqual((port,cfg.read_text(),loader.read_bytes()),('54048','new config',b'new helper'))
+
 class Https(unittest.TestCase):
+    def test_ambiguous_repair_response(self):
+        with patch.object(http.client,'HTTPSConnection') as connection:
+            c=connection.return_value
+            c.connect.side_effect=[TimeoutError(),None]
+            c.getresponse.return_value.status=504
+            with self.assertRaises(OSError):
+                M.exchange(LO,LO,'a'*20,key(),[],'x'*32,stage='repair',slot=48,proof='0'*64)
+            self.assertEqual(c.connect.call_count,2)
+            c.request.assert_called_once()
+
     def test_preconnect_only(self):
         args=(LO,LO,'a'*20,key(),[],'x'*32)
         with patch.object(http.client,'HTTPSConnection') as httpconn:

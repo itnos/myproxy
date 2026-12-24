@@ -118,7 +118,8 @@ def overview(data):
             else:
                 label=('SSH · ' if k.startswith('ssh:') else 'Импорт · ')
                 label+=', '.join(st['nodes'][n]['name'] for n in sorted(owners[k],key=int))
-            order='Автоматически' if via=='auto' else [st['nodes'][str(n)]['name'] for n in via]
+            order=([st['nodes'][str(n)]['name'] for n in via] if isinstance(via,list)
+                   else path_label(st,via,ssh=k.startswith('ssh:')))
             result['Подключения через серверы'].append({'Назначение':label,'Через':order})
     if data.get('outbounds'):
         result['Импортированные выходы']={st['nodes'][k]['name']:'outbounds → '+k for k in data['outbounds']}
@@ -485,6 +486,22 @@ def restore_outbounds(data,fresh,ids):
 def subscription_key(url):
     return 'import:'+hashlib.sha256(url.encode()).hexdigest()
 
+SSH_AUTO='direct-auto'
+def default_path(st,key):
+    # Legacy "direct" had no stored path. Use a fallback for reverse IPv4
+    # management only. Never reinterpret an explicit VPN-only path.
+    if key.startswith('ssh:'):
+        node=st.get('nodes',{}).get(key[4:],{})
+        if node.get('transport')=='reverse4' and ':' not in node.get('sshAccess',{}).get('host',''):
+            return SSH_AUTO
+    return 'direct'
+
+def path_label(state,via,*,ssh=False):
+    if via==SSH_AUTO:return 'Автоматически · сначала напрямую'
+    if via=='direct':return 'Напрямую'
+    if via=='auto':return 'Только через серверы' if ssh else 'Автоматически'
+    return ' → '.join(state['nodes'][str(n)]['name'] for n in via)
+
 def translate_path(key,via,ids):
     # Persist record numbers. Resolve them to current network slots only
     # inside the controller. Never fall back to direct on an unknown number.
@@ -496,7 +513,7 @@ def translate_path(key,via,ids):
         check(1<=len(via)<=32 and all(type(n) is int and n in ids for n in via)
               and len(via)==len(set(via)),'Не найдены выбранные серверы подключения.')
         via=[ids[n] for n in via]
-    else:check(via in ('direct','auto'),'Проверьте способ подключения.')
+    else:check(via in ('direct','auto') or (via==SSH_AUTO and key.startswith('ssh:')),'Проверьте способ подключения.')
     return key,via
 
 def resolved_paths(st):
@@ -507,22 +524,24 @@ def resolved_paths(st):
     return dict(translate_path(k,v,slots) for k,v in paths.items())
 
 def path_for(st,key):
-    if not st.get('servicePaths'):return 'direct'
+    default=default_path(st,key)
+    if not st.get('servicePaths'):return default
     numbers=N.server_numbers(st)
     stored=translate_path(key,'direct',numbers)[0]
-    via=st['servicePaths'].get(stored,'direct')
-    if via=='direct' or via=='auto':return via
+    via=st['servicePaths'].get(stored,default)
+    if via in ('direct','auto',SSH_AUTO):return via
     return translate_path(stored,via,{v:k for k,v in numbers.items()})[1]
 
 def set_path(st,key,via):
-    key,via=translate_path(key,via,N.server_numbers(st))
+    clear=via is None or via==default_path(st,key)
+    key,via=translate_path(key,'direct' if clear else via,N.server_numbers(st))
     paths=st.setdefault('servicePaths',{})
-    if via=='direct':paths.pop(key,None)
+    if clear:paths.pop(key,None)
     else:paths[key]=via
     if not paths:st.pop('servicePaths',None)
 
-def validate_path(st,via,exclude=()):
-    check(via in ('auto','direct') or (type(via) is list and 1<=len(via)<=32 and
+def validate_path(st,via,exclude=(),*,ssh=False):
+    check(via in ('auto','direct') or (ssh and via==SSH_AUTO) or (type(via) is list and 1<=len(via)<=32 and
           all(type(n) is int and 0<=n<=220 and str(n) in st['nodes'] and n not in exclude for n in via)
           and len(set(via))==len(via)),'Проверьте список серверов для подключения и порядок попыток.')
     return via
@@ -541,7 +560,7 @@ def check_paths(data):
         owners=path_owners(data)
         for key,via in paths.items():
             check(key in owners,'В копии не найден владелец настройки подключения.')
-            validate_path(state,via,{int(n) for n in owners[key]})
+            validate_path(state,via,{int(n) for n in owners[key]},ssh=key.startswith('ssh:'))
 
 def import_members(st,unreadable=None):
     # Discovery is best effort so one damaged profile can itself be restored.
@@ -566,7 +585,7 @@ def unneeded_paths(st,removed):
     unknown=unreadable-removed
     for key,via in resolved_paths(st).items():
         if (key.startswith('ssh:') and key[4:] in removed) or (key.startswith('import:') and not unknown and not groups.get(key,set())-removed):
-            set_path(st,key,'direct')
+            set_path(st,key,None)
         elif isinstance(via,list) and any(str(n) in removed for n in via):
             owner=('SSH · '+st['nodes'][key[4:]]['name'] if key.startswith('ssh:') else
                    'Xray · '+open_xray(st)[key[5:]]['name'] if key.startswith('xray:') else
@@ -1086,12 +1105,16 @@ def route_plan(data,st,c,*,local):
     fresh=dict(rev=st['rev'],nodes={},routingVersion=2,default=old['default'],rules={},
                next=max(numbers.values(),default=0)+1)
     ids={};links=[];names=set();addresses=set();uids=set();places=None if local else P.candidates(st)
-    owners=set();remote_keys=set()
+    owners=set();remote_keys=set();pairs=set()
+    # Channel zero gets a new slot on migration. A different channel can
+    # already be listening on the pair associated with a free slot.
+    reserved_pairs={v['portPair'] for v in old['nodes'].values()
+                    if isinstance(v,dict) and E.pair_ok(v.get('portPair'))}
     for key,row in sorted(old['nodes'].items(),key=lambda item:item[0]=='0'):
         oldn=int(key)
         check(str(oldn)==key and 0<=oldn<=220,'Неверный номер выхода.')
         check(not local or oldn,'В этой копии есть старый туннель awg-link. Используйте перенос на новый вход.')
-        n=oldn if oldn else next((v for v in places if str(v) not in old['nodes']),None)
+        n=oldn if oldn else next((v for v in places if str(v) not in old['nodes'] and v not in reserved_pairs),None)
         if not local:check(n in places and n not in ids.values(),'Нет свободного места для исходной подсети.')
         ids[oldn]=n
         name=row['name']
@@ -1134,9 +1157,16 @@ def route_plan(data,st,c,*,local):
         if not local:
             check(c.netparse(addr,{'nodes':{}})==addr,'Адрес уже используется.')
             if v6:check(c.netparse(v6,{'nodes':{}})==v6,'Адрес уже используется.')
-        check(type(peer['oldport']) is int and peer['oldport'] in (51822,54000+n),'Проверьте порт выхода.')
+        index=row.get('portPair',n)
+        check(E.pair_ok(index) and index not in pairs and type(peer['oldport']) is int and
+              (peer['oldport']==E.port(index) or ('portPair' not in row and peer['oldport']==51822)) and
+              ('portPair' not in row or (oldn and row.get('externalPort')==peer['oldport'])),
+              'Проверьте пару портов выхода. Порты должны быть свободны и не повторяться.')
+        pairs.add(index)
+        if not local:check(index in places,'Порт из резервной копии занят на новом входе.')
         # Local preview must also work when an unselected exit has no route.
         cfg={} if local else P.ingress(n,addr,mode,v6)
+        if 'portPair' in row:cfg['port']=53200+index
         cfg['peerport']=peer['oldport']
         sk=R.key(peer['sk']);pk=R.key(peer['pub'])
         check(isinstance(peer['keys'],list) and len(peer['keys'])==2,'Не хватает парных ключей.')
@@ -1151,9 +1181,10 @@ def route_plan(data,st,c,*,local):
                   'Параметры туннеля не совпадают с копией.')
         node=dict(code=c.code(row['code']),name=name,ip=addr,v6=v6,transport=mode,builtIn=False,
                   ownerKey=owner,externalPort=cfg['peerport'])
+        if 'portPair' in row:node['portPair']=index
         if not local or row.get('relocated') is True:node['relocated']=True
         if row.get('suggest'):node['suggest']=c.prefix(row['suggest'])
-        if row.get('fingerprint'):node['fingerprint']=P.fingerprint(pk)
+        if mode=='reverse4' or row.get('fingerprint'):node['fingerprint']=P.fingerprint(pk)
         if key in access:
             # SSH management can still use the original IPv6 after a move to a reverse tunnel.
             if not v6 and isinstance(access[key],dict) and access[key].get('host')!=addr:
@@ -1277,7 +1308,7 @@ def replace_settings(st,fresh,links,keep,reset=False):
         for pair in links:
             n=pair[0]
             if str(n) not in keep:
-                P.check_slot({'nodes':{}},n)
+                P.check_slot({'nodes':{}},n,pair=fresh['nodes'][str(n)].get('portPair'))
                 P.configure(*pair)
                 if not N.exit_off(fresh,n):P.start(n)
         for key,node in fresh['nodes'].items():
@@ -1312,7 +1343,10 @@ def compare_nodes(st,source,peers,access=None,profiles=None,*,clients_only=False
                 profile,url=open_outbound(st['nodes'][key])
                 same_keys=outbound_record(node,profiles[key])==dict(profile=profile,url=url)
             except P.PairError:same_keys=False
-        else:same_keys=key in current and current[key]==peers.get(key)
+        else:
+            # Restoring rules or metadata from an earlier backup must not
+            # switch a matching tunnel back to a superseded port pair.
+            same_keys=key in current and key in peers and dict(current[key],oldport=peers[key]['oldport'])==peers[key]
         identical=same_keys and all(st['nodes'][key].get(f)==node.get(f) for f in ('ip','v6','transport'))
         if identical and N.exit_off(st,key)==N.exit_off(source,key):
             action='same' if all(st['nodes'][key][f]==node[f] for f in ('name','code')) else 'metadata'
@@ -1538,19 +1572,22 @@ def merge_selection(selection,st,source,options,links,c,bindings=None,routers=No
         check(not pending.get('change') and not any((v['ip']==pending['ip'] and not P.parallel(v,'reverse4'))
               or v['name'].lower()==pending['name'].lower() for v in fresh['nodes'].values())
               and pending.get('prefix') not in N.prefix_index(fresh),'Есть совпадение с открытым приглашением. Завершите его или отзовите.')
+    check(len(P.occupied_pairs(fresh))==sum(not row.get('imported') for row in fresh['nodes'].values()),
+          'Пара портов уже используется на другом подключении.')
     prepared=[]
     for n,cfg,sk,pk,shared in links:
         key=str(n)
         if key not in servers or key in keep:continue
         node=fresh['nodes'][key]
         try:
-            if key not in st['nodes']:P.check_slot({'nodes':{}},n)
+            if key not in st['nodes']:P.check_slot({'nodes':{}},n,pair=node.get('portPair'))
             c.netparse(node['ip'],{'nodes':{}})
             if node['transport']=='ssh6':c.netparse(node['v6'],{'nodes':{}})
             params=P.ingress(n,node['ip'],node['transport'],node['v6'])
         except (RuntimeError,c.Reject,P.PairError):
             raise P.PairError('Проверьте адреса, маршруты и доступность порта для '+node['name']+'. Можно снять выбор этого сервера.') from None
         params['peerport']=cfg['peerport']
+        if 'portPair' in node:params['port']=53200+node['portPair']
         prepared.append((n,params,sk,pk,shared))
     review=dict(servers=changed,routes=routes,affected=affected)
     return fresh,prepared,keep,review
@@ -1601,10 +1638,6 @@ def settings(q,st,c):
     if changed_numbers:review['renumber']=changed_numbers
     # Describe path changes at confirmation, including the other members of
     # a shared subscription. A legacy backup cannot silently clear their path.
-    def path_label(state,via):
-        if via=='direct':return 'Напрямую'
-        if via=='auto':return 'Автоматически'
-        return ' → '.join(state['nodes'][str(n)]['name'] for n in via)
     live_groups=None
     unreadable=set()
     for key,owners in path_owners(data).items():
@@ -1627,8 +1660,10 @@ def settings(q,st,c):
                 k=str(n)
                 check(k in merged['nodes'] and (k in selected['servers'] or options[k]['action'] in ('same','metadata','access')),
                       'Для подключения выберите также сервер «'+fresh['nodes'][k]['name']+'» из копии.')
-        if old!=via or path_label(st,old)!=path_label(merged,via):
-            review.setdefault('connections',[]).append([label,path_label(st,old)+' → '+path_label(merged,via)])
+        before=path_label(st,old,ssh=key.startswith('ssh:'))
+        after=path_label(merged,via,ssh=key.startswith('ssh:'))
+        if old!=via or before!=after:
+            review.setdefault('connections',[]).append([label,before+' → '+after])
         set_path(merged,key,via)
     if selected.get('telegram'):
         check('telegram' in data,'В этой копии нет настроек Telegram.')

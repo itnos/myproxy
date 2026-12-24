@@ -82,6 +82,98 @@ class ServicePaths(unittest.TestCase):
         refused(C.user_ssh,dict(req,host='2606:4700:4700::1111'))
         refused(C.user_ssh,dict(req,via=[4]))
         self.assertEqual(seen,[4,1,4])
+    def test_reverse_direct_first(self):
+        st=N.settings()
+        req=dict(host=st['nodes']['1']['ip'],port=22,op='fingerprint',via=T.SSH_AUTO)
+        st['dnsOrder']=[3,1,4]
+        N.save(st)
+        dial=self.replace(C,'service_socket',side_effect=lambda *a:socket.socket())
+        attempt=self.replace(C,'ssh_attempt',return_value=dict(fingerprint=PIN))
+        self.assertEqual(C.user_ssh(req),dict(fingerprint=PIN))
+        attempt.assert_called_once_with(req)
+        dial.assert_not_called()
+        for why in ('pin mismatch','wrong password','installation failed'):
+            attempt.side_effect=C.Reject(why)
+            refused(C.user_ssh,req)
+            dial.assert_not_called()
+        attempt.side_effect=[dict(retry=True),dict(retry=True),dict(fingerprint=PIN)]
+        self.assertEqual(C.user_ssh(req)['viaName'],st['nodes']['4']['name'])
+        self.assertEqual([c.args[1] for c in dial.call_args_list],[3,4])
+        for n in ('3','4'):st['nodes'][n]['disabled']=True
+        N.save(st)
+        dial.reset_mock()
+        attempt.side_effect=[dict(retry=True)]
+        refused(C.user_ssh,req)
+        dial.assert_not_called()
+        self.apply.assert_not_called()
+    def test_reverse_repair_saved_ssh(self):
+        st=N.settings()
+        node=st['nodes']['3']
+        node.update(transport='reverse4',externalPort=54003,ownerKey=P.fingerprint(public(key())))
+        T.store_ssh(node,dict(host=node['ip'],user='root',port=22,secret='example',locked=False,
+                              kind='password',fingerprint=PIN))
+        N.save(st)
+        service='ssh:3'
+        stamp=C.service_stamp(st,service,node['sshAccess'])
+        C.service_issue(service,stamp,1,True)
+        self.replace(C,'netparse',side_effect=lambda addr,_:addr)
+        self.replace(P,'route4',return_value=('lo','127.0.0.1'))
+        check=self.replace(C,'repair_check',return_value=False)
+        offer=self.replace(E,'PortOffer').return_value
+        offer.params.return_value={'slots':[48]}
+        result=dict(applied=True,node=3,slot=48,ip=node['ip'])
+        apply=self.replace(C,'apply_pair',return_value=result)
+        def attempt(ssh,stream=None,*,confirm):
+            self.assertEqual(ssh['host'],node['ip'])
+            self.assertEqual(ssh['via'],T.SSH_AUTO)
+            self.assertEqual(ssh['fingerprint'],PIN)
+            self.assertNotIn('example',str(ssh['payload']))
+            if stream is None:return dict(retry=True)
+            self.assertEqual(confirm(dict(slot=48,proof='test',pub='pub')),result)
+            return dict(kind='password',ok=True)
+        dial=self.replace(C,'service_socket',side_effect=lambda *a:socket.socket())
+        send=self.replace(C,'ssh_attempt',side_effect=attempt)
+        params=dict(id=3,owner=node['ownerKey'],keyPass='')
+        offer.confirmed.return_value=False
+        refused(run,'ssh_repair',**params)
+        apply.assert_not_called()
+        self.assertTrue(C.service_issue(service,stamp))
+        offer.confirmed.return_value=True
+        self.assertEqual(run('ssh_repair',**params),result)
+        self.assertEqual(send.call_count,4)
+        self.assertEqual(dial.call_count,2)
+        self.assertNotIn(3,[call.args[1] for call in dial.call_args_list])
+        apply.assert_called_once_with(st,3,node['ownerKey'],48,'pub')
+        self.assertFalse(C.service_issue(service,stamp))
+        check.return_value=True
+        self.assertEqual(run('ssh_repair',**params),dict(working=True))
+        self.assertEqual(send.call_count,4)
+        self.apply.assert_not_called()
+
+    def test_reverse_existing_direct_default_and_explicit_paths(self):
+        st=N.settings()
+        node=st['nodes']['1']
+        node['transport']='reverse4'
+        k='ssh:1'
+        self.assertEqual(T.path_for(st,k),T.SSH_AUTO)
+        self.assertNotIn('servicePaths',st)
+        for via in ('auto',[3],T.SSH_AUTO,'direct'):
+            T.set_path(st,k,via)
+            self.assertEqual(T.path_for(st,k),via)
+            if via==T.SSH_AUTO:self.assertNotIn('servicePaths',st)
+            else:self.assertEqual(T.resolved_paths(st)[k],via)
+            T.check_paths(dict(routes=st,ssh={'1':{}}))
+        T.set_path(st,k,None)
+        self.assertNotIn('servicePaths',st)
+        self.assertEqual(T.path_for(st,'import:sample'),'direct')
+        self.assertEqual(T.path_for(st,'xray:sample'),'direct')
+        refused(T.validate_path,st,T.SSH_AUTO)
+        refused(T.set_path,st,'xray:sample',T.SSH_AUTO)
+        node['sshAccess']={'host':'2001:db8::1'}
+        self.assertEqual(T.path_for(st,k),'direct')
+        node.pop('sshAccess')
+        node['transport']='ssh6'
+        self.assertEqual(T.path_for(st,k),'direct')
     def test_reverse_and_saved_ssh(self):
         self.replace(C,'ingress6',side_effect=AssertionError('IPv6 required'))
         k=key()

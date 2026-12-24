@@ -505,11 +505,11 @@ def enrollment(q,source):
     elif q.get('stage')=='cancel_ports':
         if q.get('reason') not in ('no_reply','occupied','timeout','cancel'):return None
         extra=dict(stage='cancel_ports',reason=q['reason'])
-    elif q.get('stage')=='join':
+    elif q.get('stage') in ('join','repair'):
         slot,proof=q.get('slot'),q.get('proof')
         if type(slot) is not int or not 1<=slot<=220:return None
         if not isinstance(proof,str) or not re.fullmatch('[0-9a-f]{64}',proof):return None
-        extra=dict(stage='join',slot=slot,proof=proof)
+        extra=dict(stage=q['stage'],slot=slot,proof=proof)
     elif 'stage' in q:
         if q.get('stage') not in ('check','apply','status') or q.get('used')!=[]:return None
         v6=q.get('v6')
@@ -770,7 +770,7 @@ def transfer():
         return send_control(q)
     if not isinstance(q,dict) or q.get('op') not in ('export','preview','restore','clients_preview','clients_restore',
                                                     'settings_preview','settings_plan','settings_restore','settings_reset',
-                                                    'addresses','client_delete','client_prepare','ssh_store','ssh_test','ssh_forget','ssh_move','transport_invite','channel_add'):return err()
+                                                    'addresses','client_delete','client_prepare','ssh_store','ssh_test','ssh_forget','ssh_move','ssh_repair','transport_invite','channel_add'):return err()
     password=q.pop('password',None)
     if not isinstance(password,str) or not 15<=len(password)<=192:return err('Укажите пароль администратора.')
     with guard:
@@ -778,7 +778,7 @@ def transfer():
         if db['must_change']:return err()
         try:ph.verify(db['hash'],password)
         except VerifyMismatchError:return err('Неверный пароль администратора.')
-    if q['op'] in ('addresses','client_delete','client_prepare','ssh_store','ssh_test','ssh_forget','ssh_move','transport_invite','channel_add'):return send_control(q)
+    if q['op'] in ('addresses','client_delete','client_prepare','ssh_store','ssh_test','ssh_forget','ssh_move','ssh_repair','transport_invite','channel_add'):return send_control(q)
     if q['op']=='settings_reset':
         if q.get('confirm')!='ОЧИСТИТЬ':return err('Введите ОЧИСТИТЬ для подтверждения.',400)
         return send_control(q)

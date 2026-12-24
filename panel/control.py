@@ -1,6 +1,7 @@
 """Root-only operations behind a local Unix socket. Never accepts shell code."""
 import base64, fcntl, hashlib, ipaddress as ip, json, os, pwd, re, secrets, socket, socketserver, tempfile, threading, subprocess as sp, time, sys
 from pathlib import Path
+from contextlib import ExitStack
 import network as N
 import exit_profile as E
 import reverse as P
@@ -96,30 +97,81 @@ def service_issue(key,stamp,started=None,failed=False):
             try:N.put(N.ROOT/'service-issues.json',json.dumps(rows),0o600)
             except OSError:pass
 
-def ssh_attempt(payload,connected=None):
+def repair_worker(args,options,payload,confirm):
+    # One authenticated SSH connection. An isolated worker can submit a
+    # single UDP receipt, never a new host, node, command or credential.
+    with ExitStack() as stack:
+        parent,worker=socket.socketpair()
+        stack.enter_context(parent)
+        stack.enter_context(worker)
+        parent.settimeout(385)
+        with sp.Popen(args,stdin=worker,stdout=worker,**options) as proc:
+            worker.close()
+            try:
+                parent.sendall(json.dumps(payload).encode()+b'\n')
+                with parent.makefile('rb') as pipe:
+                    def read():
+                        line=pipe.readline(4097)
+                        require(line.endswith(b'\n') and len(line)<=4096,'Нет ответа SSH при восстановлении.')
+                        return json.loads(line)
+                    result=read()
+                    if result.get('ready') is True:
+                        require(set(result)=={'ready','slot','proof','pub'},'Неверное подтверждение UDP.')
+                        try:decision=confirm(result)
+                        except Exception:
+                            parent.sendall(b'{"applied":false}\n')
+                            proc.wait(timeout=70)
+                            raise
+                        parent.sendall(json.dumps(decision).encode()+b'\n')
+                        parent.settimeout(75)
+                        result=read()
+                        require(result.get('ok') is True and 'retry' not in result,'Нет подтверждения от выхода.')
+                    require(proc.wait(timeout=6)==0,'Ошибка SSH.')
+                    return result
+            finally:
+                if proc.poll() is None:proc.kill()
+
+def ssh_attempt(payload,connected=None,*,confirm=None):
     args=['/usr/bin/python3','-B',str(BASE/'sshops.py')]
     fds=() if connected is None else (connected.fileno(),)
     if fds:args.append(str(fds[0]))
     uid=pwd.getpwnam('myproxy')
-    p=sp.run(args,pass_fds=fds,cwd=str(BASE),user=uid.pw_uid,group=uid.pw_gid,extra_groups=(),
-             input=json.dumps(payload),stdout=sp.PIPE,stderr=sp.DEVNULL,text=True,timeout=410,env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8'})
-    require(p.returncode==0 and len(p.stdout)<=4096,'Ошибка запуска SSH.')
-    result=json.loads(p.stdout)
+    options=dict(pass_fds=fds,cwd=str(BASE),user=uid.pw_uid,group=uid.pw_gid,extra_groups=(),
+                 stderr=sp.DEVNULL,env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8'})
+    if confirm is None:
+        p=sp.run(args,**options,input=json.dumps(payload),stdout=sp.PIPE,text=True,timeout=410)
+        require(p.returncode==0 and len(p.stdout)<=4096,'Ошибка запуска SSH.')
+        result=json.loads(p.stdout)
+    else:result=repair_worker(args,options,payload,confirm)
     if 'error' in result: raise Reject(result['error'][:180])
     return result
-def user_ssh(payload):
+def user_ssh(payload,*,confirm=None):
+    options={'confirm':confirm} if confirm is not None else {}
     via=payload.get('via','direct')
-    if via=='direct':return ssh_attempt(payload)
+    if via=='direct':return ssh_attempt(payload,**options)
+    first=via==T.SSH_AUTO
+    if first:
+        # The SSH worker may ask for another path only before host-key
+        # verification. Never retry credentials or repeat an installation.
+        answer=ssh_attempt(payload,**options)
+        if not answer.get('retry'):return answer
+        require(ip.ip_address(payload['host']).version==4,
+                'Нет связи по SSH через IPv6. Для подключения через серверы укажите публичный IPv4.')
+        via='auto'
     require(ip.ip_address(payload['host']).version==4,'Для SSH через сервер укажите IPv4 нового VPS. Туннель по-прежнему может работать по IPv6.')
     st=N.settings()
+    excluded=set(payload.get('exclude',()))
+    if via=='auto':
+        excluded.update(int(k) for k,row in st['nodes'].items() if row.get('ip')==payload['host'])
     deadline=time.monotonic()+35
-    for n in service_servers(st,via,payload.get('exclude',())):
+    for n in service_servers(st,via,excluded):
         if time.monotonic()>=deadline:break
         try:stream=service_socket(st,n,payload['host'],payload['port'],9)
         except (ValueError,OSError,RuntimeError,N.DomainError,sp.TimeoutExpired):continue
-        with stream:answer=ssh_attempt(payload,stream)
+        with stream:answer=ssh_attempt(payload,stream,**options)
         if not answer.get('retry'):
             return dict(answer,viaName=st['nodes'][str(n)]['name'])
+    if first:raise Reject('Нет связи по SSH напрямую и через доступные серверы. Проверьте адрес и порт SSH.')
     raise Reject('Не удалось установить соединение SSH через выбранные серверы. Проверьте адрес, порт и способ подключения.')
 
 def pinned(request,st):
@@ -132,10 +184,11 @@ def pinned(request,st):
     result={'host':host,'port':port,'op':request['op']}
     if 'via' in request:
         require(request.get('rev')==st['rev'],'Настройки изменились. Повторите проверку SSH.')
-        result['via']=T.validate_path(st,request['via'])
-        if result['via']=='auto':
+        result['via']=T.validate_path(st,request['via'],ssh=True)
+        if result['via'] in ('auto',T.SSH_AUTO):
             # Do not try the VPS itself as a relay for its second channel.
             result['exclude']=[int(k) for k,node in st['nodes'].items() if node['ip']==host]
+    elif reverse:result['via']=T.SSH_AUTO
     return result
 def ssh_login(q):
     value=q.pop('credential',q.pop('password',''))
@@ -159,21 +212,21 @@ def manage_ssh(q):
         node=st['nodes'][str(q['id'])]
         require(not node.get('imported'),'SSH недоступен для импортированного профиля.')
         service='ssh:'+str(q['id'])
-        via=T.validate_path(st,q.get('via',T.path_for(st,service)),[q['id']])
+        via=T.validate_path(st,q.get('via',T.path_for(st,service)),[q['id']],ssh=True)
         if op=='ssh_forget':
             require(q.get('confirm')==node['name'],'Подтвердите удаление сохранённого доступа.')
             node.pop('sshAccess',None)
-            T.set_path(st,service,'direct')
+            T.set_path(st,service,None)
             st['rev']+=1;N.save(st)
             return {'ok':True}
         if op in ('ssh_test','ssh_move'):
             require('sshAccess' in node,'Доступ SSH ещё не сохранён.')
             if op=='ssh_move':
                 require(q.get('confirm')==node['name'] and node.get('relocated') is True
-                        and node.get('externalPort')==54000+q['id'],'Подтвердите имя переносимого выхода.')
+                        and P.paired(q['id'],node),'Подтвердите имя переносимого выхода.')
                 cfg=json.loads((path(q['id'])/'settings.json').read_text())
                 require(cfg['transport']==node['transport'],'Проверьте транспорт канала.')
-                move=dict(n=q['id'],transport=cfg['transport'],gateway=P.gateway(),owner=node['ownerKey'],
+                move=dict(n=q['id'],pair=node.get('portPair',q['id']),transport=cfg['transport'],gateway=P.gateway(),owner=node['ownerKey'],
                           peer=cfg['v6'] if cfg['transport']=='ssh6' else P.gateway(),exit=node['ip'])
             entry=T.open_ssh(node)
             # Never allow a request to redirect the saved credential or override its host pin.
@@ -835,7 +888,7 @@ def channel_request(q,st):
             and P.parallel(source,mode),
             'Исходное подключение изменилось. Откройте сервер заново.')
     require('sshAccess' in source,'На этом VPS нет сохранённого доступа SSH. Введите его вручную.')
-    via=T.validate_path(st,q['via'],[q['id']])
+    via=T.validate_path(st,q['via'],[q['id']],ssh=True)
     entry=T.open_ssh(source)
     require(bool(q['keyPass'])==entry['locked'],'Проверьте пароль закрытого ключа SSH.')
     # SSH may originally have used IPv6. The public IPv4 is bound to the
@@ -921,6 +974,127 @@ def add(request):
             P.clear(n)
             raise
     return {'added':n}
+def repair_ssh(q):
+    require(set(q)=={'op','rev','id','owner','keyPass'} and isinstance(q['keyPass'],str),
+            'Проверьте параметры восстановления.')
+    n,owner=q['id'],q['owner']
+    with lock:
+        st=N.settings()
+        require(q['rev']==st['rev'] and not P.pending(),'Обновите страницу и завершите открытые приглашения.')
+        if repair_check(st,n,owner):return dict(working=True)
+        row=st['nodes'][str(n)]
+        entry=T.open_ssh(row)
+        require(bool(q['keyPass'])==entry['locked'],'Проверьте пароль ключа SSH.')
+        host=netparse(entry['host'],{'nodes':{}})
+        ssh=dict(op='repair',host=host,port=entry['port'],via=T.path_for(st,'ssh:'+str(n)),exclude=[n],
+                 **ssh_login(dict(user=entry['user'],credential=entry['secret'],fingerprint=entry['fingerprint'],keyPass=q['keyPass'])))
+        gateway=P.route4(row['ip'])[1]
+        offer=E.PortOffer(gateway,row['ip'],repair_slots(st),390,P.log_ports)
+    committed=None
+    started=time.monotonic_ns()
+    try:
+        def confirm(packet):
+            nonlocal committed
+            with lock:
+                index=packet['slot']
+                require(offer.confirmed(index,packet['proof']),'Выход не подтвердил проверку UDP.')
+                offer.close()
+                committed=apply_pair(st,n,owner,index,packet['pub'])
+                return committed
+        ssh['payload']=dict(n=n,exit=row['ip'],gateway=gateway,owner=owner,previous=row['externalPort'],**offer.params())
+        answer=user_ssh(ssh,confirm=confirm)
+        require(committed and answer.get('ok') is True,'Выход не подтвердил изменение портов.')
+        service='ssh:'+str(n)
+        service_issue(service,service_stamp(st,service,row['sshAccess']),started)
+        return committed
+    finally:offer.close()
+
+def repair_target(st,n,owner):
+    row=st['nodes'].get(str(n))
+    require(type(n) is int and 1<=n<=220 and row and owner and owner==row.get('ownerKey')
+            and not row.get('imported') and row.get('transport')=='reverse4' and P.paired(n,row)
+            and not row.get('relocated') and not N.exit_off(st,n) and row.get('fingerprint'),
+            'Выберите включённый сервер с обратным подключением по IPv4.')
+    require(cmd('systemctl','is-active',managed_unit(n),soft=True)=='active' and n not in N._broken_bridges,
+            'Сначала проверьте службу туннеля и подключение Amnezia на входном VPS.')
+    return row
+
+def repair_check(st,n,owner):
+    row=repair_target(st,n,owner)
+    status=N.health.read(n,row)[0]
+    if status in ('up','recovering'):return True
+    require(status=='down','Дождитесь подтверждения недоступности выхода.')
+    try:value=N.external_ip(n,row['ip'])
+    except N.DomainError:
+        # An Internet failure beyond a working tunnel is not a port failure.
+        require(N.tunnel_unreachable(n),
+                'Сам туннель отвечает. Проверьте выход в интернет на VPS. Порты не изменены.')
+        return False
+    require(value==row['ip'],'Проверьте внешний IPv4 выхода.')
+    N.health.record(n,row,value)
+    N.recheck.set()
+    return True
+
+def repair_slots(st):
+    # No interface or /30 is allocated during a port change.
+    taken=P.occupied_pairs(st)
+    return [i for i in range(1,221) if i not in taken and str(i) not in st['nodes']]
+
+def apply_pair(st,n,owner,index,pub):
+    # The caller holds the controller lock and has verified the UDP receipt.
+    row=repair_target(st,n,owner)
+    require(E.pair_ok(index) and index in repair_slots(st) and P.fingerprint(pub)==row['fingerprint']
+            and not T.journal().exists() and N.settings()['rev']==st['rev'],
+            'Подключение изменилось. Повторите проверку.')
+    folder=path(n)
+    files={name:(folder/name).read_text() for name in T.LINK_FILES}
+    old=json.loads(files['settings.json'])
+    fields=T.fields(files['link.conf'])
+    iface=N.ifname(n)
+    tools=[B/'musl',B/'awg']
+    def show(field):return cmd(*tools,'show',iface,field,masked=True,timeout=3)
+    require(old['role']=='ru' and old['transport']=='reverse4' and old['local']==N.src(n)
+            and old['other']==N.other(n) and old['peer4']==old['exit4']==row['ip']
+            and P.route4(row['ip'])==(old['wan'],old['v4']) and old['peerport']==row['externalPort']
+            and old['port']==53200+row.get('portPair',n) and str(old['port'])==fields['ListenPort']==show('listen-port')
+            and fields['PublicKey']==pub==show('peers') and fields['PrivateKey']==files['private'].strip()
+            and P.fingerprint(show('public-key'))==owner==P.fingerprint(T.public_key(files['private'].strip())),
+            'Проверьте ключи, адреса и порты существующего туннеля.')
+    fresh=E.pair(old,index)
+    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+        try:sock.bind(('0.0.0.0',fresh['port']))
+        except OSError:raise Reject('Новый порт входа уже занят. Повторите проверку.') from None
+    link,count=re.subn(r'(?m)^ListenPort[ \t]*=[ \t]*[0-9]+[ \t]*$',f"ListenPort = {fresh['port']}",files['link.conf'])
+    require(count==1 and 'Endpoint' not in fields,'Проверьте профиль обратного подключения.')
+    rules=N.outbound_guard(n,fresh)
+    N.nft(rules,check=True)
+    updated=dict(row,externalPort=fresh['peerport'],portPair=index)
+    after=dict(st,rev=st['rev']+1,nodes={**st['nodes'],str(n):updated})
+    put(T.journal(),json.dumps(dict(rev=st['rev'],undo={str(n):files})))
+    try:
+        N.nft(rules)
+        cmd(*tools,'set',iface,'listen-port',str(fresh['port']),masked=True,timeout=5)
+        # After a long outage AWG may wait 4–6 s before the next handshake.
+        # Stop on the first reply, allowing two complete retry intervals.
+        require(show('listen-port')==str(fresh['port']) and
+                any(cmd('ping','-4','-n','-I',iface,'-c','1','-W','2',N.other(n),timeout=4,soft=True) is not None
+                    for _ in range(6))
+                and show('endpoints').split()==[pub,row['ip']+':'+str(fresh['peerport'])]
+                and N.external_ip(n,row['ip'])==row['ip'],'Не удалось подтвердить подключение на новых портах.')
+        put(folder/'link.conf',link)
+        put(folder/'settings.json',json.dumps(fresh))
+        N.save(after)
+    except Exception:
+        for name in ('settings.json','link.conf'):put(folder/name,files[name])
+        cmd('systemctl','restart',managed_unit(n),timeout=55)
+        T.journal().unlink()
+        raise Reject('Проверка нового подключения не пройдена. На входе возвращены прежние порты.') from None
+    T.journal().unlink()
+    N.health.record(n,updated,row['ip'])
+    N.recheck.set()
+    P.log_ports(E.pair_message(index))
+    return dict(applied=True,node=n,slot=index,ip=row['ip'])
+
 def change_transport(q,st):
     """The installer can only switch the existing, pinned pair selected by the admin."""
     req=q.copy()
@@ -933,14 +1107,14 @@ def change_transport(q,st):
     n=d['node'];mode=d['change'];key=str(n)
     row=st['nodes'].get(key)
     require(row and row.get('ownerKey')==d['owner'] and row['ip']==d['ip'] and
-            row.get('externalPort')==54000+n and not row.get('imported'),'Привязка сервера изменилась.')
+            P.paired(n,row) and not row.get('imported'),'Привязка сервера изменилась.')
     folder=N.path(n)
     files={name:(folder/name).read_text() for name in T.LINK_FILES}
     old=json.loads(files['settings.json'])
     values=T.fields(files['link.conf'])
     require(pub==values['PublicKey'] and P.fingerprint(T.public_key(files['private'].strip()))==d['owner']
-            and old['transport']==row['transport'] and old['local']==N.src(n) and old['peerport']==54000+n
-            and old['port']==53200+n and old['exit4']==row['ip'],'Проверьте принадлежность туннеля.')
+            and old['transport']==row['transport'] and old['local']==N.src(n) and old['peerport']==row['externalPort']
+            and old['port']==53200+row.get('portPair',n) and old['exit4']==row['ip'],'Проверьте принадлежность туннеля.')
     result=dict(node=n,mode=mode,peer=d['peer'],ip=row['ip'],owner=d['owner'])
     if stage=='status':
         require(d.get('ready')==v6 and d.get('attempted'),'Нет результата переключения.')
@@ -953,6 +1127,7 @@ def change_transport(q,st):
         require(netparse(v6,scope)==v6 and ip.ip_address(v6).version==6,'Проверьте IPv6 выхода.')
     else:require(v6=='','Проверьте способ подключения.')
     fresh=P.ingress(n,addr,mode,v6 or None)
+    if 'portPair' in row:fresh=E.pair(fresh,row['portPair'])
     require(fresh.get('v6',fresh['v4'])==d['peer'],'Изменился адрес входа.')
     updated=dict(row,transport=mode,v6=v6 or None)
     if mode=='reverse4':
@@ -1376,6 +1551,8 @@ def server_status(st,only=None,*,routes=None):
             item['downSeconds']=N.health.downtime(n,row) if n in watching else None
             item.update(N.health.history(n,row,handshake=handshake))
             if n in watching and n in N._broken_bridges:item['health']='bridge'
+            if row.get('transport')=='reverse4':
+                item['tunnelDown']=item['health']=='down' and N.health.rows.get(n,{}).get('tunnel_down',False)
         if n in dns_watching:
             item['dnsHealth']=N.dns_health.read(n,row,N.dns_policy(st)['delay'])[0]
         nodes[k]=item
@@ -1447,11 +1624,11 @@ def public(st):
             v['ssh']['via']=[] if status.get('numberConflict') else T.path_for(st,'ssh:'+k)
         v['sshHosts']=[x for x in (v['ip'],v.pop('v6',None)) if x]
         if v.get('imported'):v['sshHosts']=[]
-        if v.get('ownerKey') and v.get('externalPort',0)==54000+int(k):
+        if v.get('ownerKey') and P.paired(int(k),v):
             v['cleanup']=P.command('leave',v['ownerKey'])
         if v.get('relocated'):
             cfg=json.loads((path(int(k))/'settings.json').read_text())
-            v['move']=P.command('move',k,cfg['transport'],cfg.get('v6') or cfg['v4'],v['ownerKey'])
+            v['move']=P.command('move',k,cfg['transport'],cfg.get('v6') or cfg['v4'],v['ownerKey'],v.get('portPair',int(k)))
     try:
         clients=N.client_rows(st)
         for client in clients:
@@ -2966,7 +3143,7 @@ def run(q):
             if roster and roster[0]==st['rev'] and time.monotonic()-roster[1]<35:
                 result['clientsAt'],result['clientStats']=N.client_stats(roster[2],result['observedAt'])
         return result
-    if op in I.KEENETIC_OPS or op in I.OUTBOUND_REPAIR or op in ('outbound_preview','outbound_lookup','outbound_path','outbound_add','outbound_refresh','xray_save','xray_remove','xray_link','xray_original','xray_pause','xray_resume','xray_test','xray_rotate','add','channel_add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','update_check','update_install','addresses','domains','domain_preview','route_probe','settings_restore','restore'):
+    if op in I.KEENETIC_OPS or op in I.OUTBOUND_REPAIR or op in ('outbound_preview','outbound_lookup','outbound_path','outbound_add','outbound_refresh','xray_save','xray_remove','xray_link','xray_original','xray_pause','xray_resume','xray_test','xray_rotate','add','channel_add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','ssh_repair','update_check','update_install','addresses','domains','domain_preview','route_probe','settings_restore','restore'):
         reserve_operation(op)
         notify_routers=False
         try:
@@ -2977,6 +3154,7 @@ def run(q):
                 try:return outbound(q)
                 except ValueError:raise Reject('Не удалось проверить адрес профиля. Нужен другой публичный сервер.') from None
             if op.startswith('xray_'):return xray_manage(q)
+            if op=='ssh_repair':return repair_ssh(q)
             if op.startswith('ssh_'):return manage_ssh(q)
             if op in ('settings_restore','restore'):return restore_routes(q)
             if op=='route_probe':return route_probe(q)
@@ -3159,9 +3337,24 @@ def routing_stamp(st):
     config={k:v for k,v in st.items() if k not in ('rev','next','nodes','_healthy','clientEntries','exitProfiles','clientExits','keenetic','telegram','servicePaths')}
     config['prefixes']=N.prefix_index(st)
     config['clientExits']=st.get('clientExits',{})
-    config['nodes']={k:{f:v for f,v in row.items() if f not in ('name','code','sshAccess','serverNumber')}
+    config['nodes']={k:{f:v for f,v in row.items() if f not in
+                        ('name','code','sshAccess','serverNumber','relocated','portPair','externalPort')}
                      for k,row in st['nodes'].items()}
     return R.hashof(json.dumps(config,sort_keys=True).encode())
+
+def confirm_moves(st):
+    # A console move has no SSH completion callback. Only a live observation
+    # of the expected external address proves the moved profile works.
+    pending=[(int(k),row) for k,row in st['nodes'].items() if row.get('relocated') and not row.get('disabled')]
+    if not pending or busy.locked() or U.running() or P.pending():return
+    done=[]
+    for n,row in pending:
+        state,addr=N.health.read(n,row)
+        if state in ('up','recovering') and addr==row['ip']:done.append(row)
+    if done:
+        for row in done:row.pop('relocated')
+        st['rev']+=1
+        N.save(st)
 
 def monitor():
     global _client_roster
@@ -3172,6 +3365,7 @@ def monitor():
             with lock:
                 st=N.settings()
                 if T.journal().exists():T.recover(st)
+                confirm_moves(st)
                 start_missing(st)
                 if st.get('endpoint',{}).get('useSite') and time.monotonic()>=renewal and not busy.locked():
                     renewal=time.monotonic()+ (3600 if (ROOT/'.site-error').exists() else 43200)

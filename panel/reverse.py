@@ -73,14 +73,21 @@ def pending():
     return data
 def view():
     d=pending()
-    return {k:d[k] for k in ('name','code','ip','until','id','change','node','owner') if k in d} if d else None
+    return {k:d[k] for k in ('name','code','ip','until','id','change','node','owner','repair','previous') if k in d} if d else None
 def revoke(q):
     d=pending()
     if d:
         check(q.get('id')==d['id'],'Приглашение изменилось. Обновите список.')
         store(None)
     return {'ok':True}
-def check_slot(st,n):
+def paired(n,row):
+    i=row.get('portPair',n)
+    return E.pair_ok(i) and row.get('externalPort')==E.port(i)
+def occupied_pairs(st):
+    return {row.get('portPair',int(k)) for k,row in st['nodes'].items() if not row.get('imported')}
+def check_slot(st,n,*,pair=None):
+    index=n if pair is None else pair
+    check(E.pair_ok(index) and index not in occupied_pairs(st),'Пара портов уже используется.')
     check(1<=n<=220 and len(st['nodes'])<32,'Достигнут лимит выходов.')
     check(not N.path(n).exists() and not (Path('/sys/class/net')/N.ifname(n)).exists(),'Номер интерфейса занят.')
     for d in json.loads(cmd('ip','-j','-4','route')):
@@ -88,13 +95,14 @@ def check_slot(st,n):
             net=ip.ip_network(d['dst'],strict=False)
             check(not any(net.overlaps(ip.ip_network(a+'/30',strict=False)) for a in (N.src(n),N.gate(n))),'Внутренняя сеть занята.')
     with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
-        try:sock.bind(('0.0.0.0',53200+n))
+        try:sock.bind(('0.0.0.0',53200+index))
         except OSError:raise PairError('Входной порт занят.')
 def candidates(st,*,trial=False):
     routes=[ip.ip_network(d['dst'],strict=False) for d in json.loads(cmd('ip','-j','-4','route')) if d.get('dst','default')!='default']
     result=[]
+    reserved=occupied_pairs(st)
     for n in range(1,221):
-        if str(n) in st['nodes'] or N.path(n).exists() or any((Path('/sys/class/net')/iface).exists() for iface in (N.ifname(n),N.a(n))):continue
+        if n in reserved or str(n) in st['nodes'] or N.path(n).exists() or any((Path('/sys/class/net')/iface).exists() for iface in (N.ifname(n),N.a(n))):continue
         if any(ip.ip_network(src+'/30',strict=False).overlaps(d) for src in (N.src(n),N.gate(n)) for d in routes):continue
         with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:
             try:s.bind(('0.0.0.0',53200+n))
@@ -127,8 +135,19 @@ def change_ticket(q,st,c):
     check(type(n) is int and 1<=n<=220 and str(n) in st['nodes'],'Выберите выходной сервер.')
     row=st['nodes'][str(n)]
     mode=q.get('mode')
+    if mode=='repair4':
+        check(set(q)=={'op','rev','id','mode','owner'},'Проверьте запрос восстановления.')
+        if c.repair_check(st,n,q['owner']):return dict(working=True)
+        secret=secrets.token_urlsafe(24)
+        peer=route4(row['ip'])[1]
+        d=dict(name=row['name'],code=row['code'],ip=row['ip'],until=int(time.time())+600,id=secrets.token_hex(10),
+               digest=hashlib.sha256(secret.encode()).hexdigest(),node=n,change='reverse4',owner=row['ownerKey'],
+               peer=peer,rev=st['rev'],repair=True,previous=row['externalPort'])
+        line=command('repair',row['ip'],n,d['owner'],d['id'])
+        store(d)
+        return dict(command=line,token=secret,pending=view())
     check(set(q)=={'op','rev','id','mode'} and parallel(row,mode) and row.get('ownerKey') and
-          row.get('externalPort')==54000+n and not N.exit_off(st,n),'Выберите включённый туннель MyProxy и другой способ подключения.')
+          paired(n,row) and not N.exit_off(st,n),'Выберите включённый туннель MyProxy и другой способ подключения.')
     addr=c.netparse(row['ip'],address_scope(st,mode))
     peer=route4(addr)[1] if mode=='reverse4' else c.ingress6()
     check(peer,'На входном сервере недоступен IPv6.')
@@ -177,18 +196,22 @@ def claim(q,st,c):
     stage=q.get('stage')
     if stage in ('check','apply','status'):return c.change_transport(q,st)
     req=q.copy()
-    if stage in ('ports','join','cancel_ports'):req.pop('stage')
+    if stage in ('ports','join','repair','cancel_ports'):req.pop('stage')
     if stage=='cancel_ports':
         message={'no_reply':E.NO_PAIR,'occupied':E.NO_SLOT,'timeout':E.PORT_TIMEOUT,
                  'cancel':'Проверка UDP остановлена до регистрации.'}
         reason=req.pop('reason',None)
         check(isinstance(reason,str) and reason in message,'Проверьте код завершения проверки.')
-    if stage=='join':
+    if stage in ('join','repair'):
         n=req.pop('slot',None)
         proof=req.pop('proof',None)
     d=pending()
     their_key=verify(req,d)
-    check(not d.get('change'),'Этот код предназначен для смены подключения.')
+    repair=d.get('repair') is True
+    if repair:
+        check(stage in ('ports','repair','cancel_ports') and st['rev']==d['rev'] and
+              d['peer']==gateway(),'Создайте новый код восстановления.')
+    else:check(not d.get('change') and stage!='repair','Этот код предназначен для другого действия.')
     used=q.get('used')
     check(type(used) is list and len(used)<=220 and all(type(i) is int and 1<=i<=220 for i in used) and len(set(used))==len(used),'Неверный список сетей.')
     identity=(d['id'],their_key,d['ip'],tuple(used))
@@ -197,17 +220,31 @@ def claim(q,st,c):
             log_ports(message[reason])
             stop_trial()
         return dict(ok=True)
-    addr=c.netparse(d['ip'],address_scope(st,'reverse4'))
-    check(not any(v['name'].lower()==d['name'].lower() for v in st['nodes'].values()),'Имя уже занято.')
+    if repair:
+        row=st['nodes'].get(str(d['node']))
+        check(row and row['ip']==d['ip'] and row['ownerKey']==d['owner'] and row['externalPort']==d['previous']
+              and fingerprint(their_key)==row.get('fingerprint'),'Проверьте принадлежность канала.')
+        addr=d['ip']
+        if stage=='ports' and c.repair_check(st,d['node'],d['owner']):
+            store(None)
+            return dict(working=True)
+    else:
+        addr=c.netparse(d['ip'],address_scope(st,'reverse4'))
+        check(not any(v['name'].lower()==d['name'].lower() for v in st['nodes'].values()),'Имя уже занято.')
     if stage=='ports':
         stop_trial()
-        slots=[i for i in candidates(st) if i not in used]
+        slots=[i for i in (c.repair_slots(st) if repair else candidates(st)) if i not in used]
         if not slots:return dict(slots=[])
         local=route4(addr)[1]
         try:offer=E.PortOffer(local,addr,slots,min(310,d['until']-time.time()),log_ports)
         except RuntimeError:return dict(slots=[])
         _trial=(identity,offer)
-        return offer.params()
+        return dict(offer.params(),previous=d['previous']) if repair else offer.params()
+    if stage=='repair':
+        check(_trial is not None and _trial[0]==identity and _trial[1].confirmed(n,proof) and n not in used,
+              'Проверка UDP не подтверждена.')
+        store(None)
+        return c.apply_pair(st,d['node'],d['owner'],n,their_key)
     if stage=='join':
         check(_trial is not None and _trial[0]==identity and _trial[1].confirmed(n,proof),
               'Проверка UDP не подтверждена. Повторите команду.')

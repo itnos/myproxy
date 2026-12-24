@@ -79,7 +79,7 @@ class PublicRequests(unittest.TestCase):
                 self.assertEqual(self.post('enroll',self.join,json={**self.packet,**extra}).status_code,403)
             rpc.assert_not_called()
             rpc.return_value=({'ok':True},200)
-            for extra in ({'stage':'ports'},{'stage':'cancel_ports','reason':'no_reply'},ok):
+            for extra in ({'stage':'ports'},{'stage':'cancel_ports','reason':'no_reply'},ok,dict(ok,stage='repair')):
                 self.assertEqual(self.post('enroll',self.join,json={**self.packet,**extra}).status_code,200)
                 rpc.assert_called_with({**self.packet,**extra,'op':'enroll','from':self.join['X-Real-IP']})
     def test_invitation(self):

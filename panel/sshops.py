@@ -55,9 +55,11 @@ def remote(tr,payload,sudo=False,timeout=380):
     with tr.open_session(timeout=10) as chan:
         chan.settimeout(timeout)
         command='python3 -IB -c \'import sys,json;payload=json.load(sys.stdin);exec(payload.pop("bootstrap"))\''
+        repair='repair' in payload
+        if repair:command=command.replace('json.load(sys.stdin)','json.loads(sys.stdin.readline())')
         chan.exec_command(('sudo -n ' if sudo else '')+command)
-        chan.sendall(json.dumps(payload).encode())
-        chan.shutdown_write()
+        chan.sendall(json.dumps(payload).encode()+b'\n')
+        if not repair:chan.shutdown_write()
         output=b''
         progress='probe' in payload
         while len(output)<4096:
@@ -72,6 +74,19 @@ def remote(tr,payload,sudo=False,timeout=380):
                     import exit_profile as E
                     log_ports(E.retry_message(int(match[1])))
                     output=rest
+            if repair and b'\n' in output:
+                line,_,rest=output.partition(b'\n')
+                if line==b'ERROR':return dict(repairFailed=True)
+                data=json.loads(line)
+                if data.get('ready') is True:
+                    if set(data)!={'ready','slot','proof','pub'} or len(line)>512:return None
+                    print(json.dumps(data),flush=True)
+                    response=sys.stdin.readline(1024)
+                    if not response:return None
+                    chan.sendall(response.encode())
+                    chan.shutdown_write()
+                    output=rest
+                repair=False
         if len(output)>2048 or chan.recv_exit_status()!=0:return None
         return json.loads(output)
 
@@ -79,7 +94,13 @@ def connect(req,connected=None):
     address=str(ipaddress.ip_address(req['host']))
     # A descriptor supplied by the controller is already connected and
     # pinned to its VPN interface. Never reconnect it via the default route.
-    with (connected if connected is not None else socket.create_connection((address,req['port']),timeout=9)) as sock:
+    automatic=req.get('via')=='direct-auto'
+    try:
+        stream=connected if connected is not None else socket.create_connection((address,req['port']),timeout=9)
+    except OSError:
+        if automatic:return {'retry':True}
+        raise
+    with stream as sock:
         if connected is not None:
             if sock.getpeername()[:2]!=(address,req['port']):raise ValueError()
             sock.settimeout(9)
@@ -91,7 +112,7 @@ def connect(req,connected=None):
             except (paramiko.SSHException,EOFError,OSError):
                 # Only the handshake can be retried. A mismatch, authentication
                 # failure or interrupted installer is always terminal.
-                if connected is not None:return {'retry':True}
+                if connected is not None or automatic:return {'retry':True}
                 raise
             fp='SHA256:'+base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip('=')
             if req['op']=='fingerprint':
@@ -117,6 +138,15 @@ def connect(req,connected=None):
                     if address not in pair:return {'error':'Адрес SSH не совпадает с адресами выходного VPS.'}
                     payload['expected']=pair
             payload.update(host=address,relay=(here/'relay.py').read_text(),profile=(here/'exit_profile.py').read_text())
+            if req['op']=='repair':
+                payload['repair']=(here/'reverse_exit.py').read_text()
+                payload['bootstrap']=bootstrap
+                data=remote(tr,payload,sudo=req['user']!='root')
+                if data and data.get('noPair'):return {'error':'Нет двусторонней связи на свободных UDP-портах. Порты не изменены.'}
+                if data and data.get('tunnelUp'):return {'error':'Туннель уже отвечает. Порты не изменены.'}
+                if data and data.get('repairFailed'):return {'error':'Связь по SSH установлена. Выход не подтвердил смену портов. Проверьте состояние туннеля.'}
+                if not data or not data.get('applied'):return {'error':'Не удалось подтвердить восстановление. Проверьте туннель и журнал службы.'}
+                return dict(kind=kind,ok=True)
             if req['op']=='move':
                 payload['move']=(here/'reverse_exit.py').read_text()
             else:
@@ -143,7 +173,7 @@ def connect(req,connected=None):
 if __name__=='__main__':
     try:
         stream=socket.socket(fileno=int(sys.argv[1])) if len(sys.argv)==2 else None
-        print(json.dumps(connect(json.load(sys.stdin),stream)))
+        print(json.dumps(connect(json.loads(sys.stdin.readline()),stream)))
     except BadKey as e: print(json.dumps({'error':str(e)}))
     except paramiko.AuthenticationException: print(json.dumps({'error':'Сервер отклонил вход SSH. Проверьте логин, пароль или ключ.'}))
     except Exception: print(json.dumps({'error':'Нет связи по SSH или VPS не поддерживает установку. Проверьте адрес, порт и доступность SSH.'}))
