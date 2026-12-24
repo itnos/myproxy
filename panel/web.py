@@ -107,16 +107,17 @@ def login_id():
     return digest(request.host+'|'+cookies[0])
 
 class SessionStoreError(Exception):pass
+class ShareStoreError(Exception):pass
 
 @contextmanager
-def session_store(create=False):
+def private_database(filename,create,error):
     # No migration at startup. The installer, health probe and public services
     # must not depend on a writable session database or a new system package.
     try:
         import sqlite3
     except ImportError as exc:
-        raise SessionStoreError() from exc
-    path=DB/'sessions.sqlite3'
+        raise error() from exc
+    path=DB/filename
     try:
         if create:
             try:os.close(os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600))
@@ -127,18 +128,23 @@ def session_store(create=False):
             yield None
             return
         if not stat.S_ISREG(info.st_mode) or info.st_mode&0o077 or info.st_uid!=os.geteuid():
-            raise SessionStoreError()
+            raise error()
         with closing(sqlite3.connect(path,timeout=.3)) as con,con:
             con.row_factory=sqlite3.Row
             con.execute('PRAGMA trusted_schema=OFF')
-            if create:
-                con.execute('''CREATE TABLE IF NOT EXISTS sessions(
-                    sid TEXT PRIMARY KEY, ref TEXT NOT NULL UNIQUE, epoch TEXT NOT NULL,
-                    started REAL NOT NULL, seen REAL NOT NULL, end REAL NOT NULL,
-                    remember INTEGER NOT NULL, device TEXT NOT NULL, ip TEXT NOT NULL, host TEXT NOT NULL)''')
             yield con
     except (OSError,sqlite3.Error) as exc:
-        raise SessionStoreError() from exc
+        raise error() from exc
+
+@contextmanager
+def session_store(create=False):
+    with private_database('sessions.sqlite3',create,SessionStoreError) as con:
+        if create:
+            con.execute('''CREATE TABLE IF NOT EXISTS sessions(
+                sid TEXT PRIMARY KEY, ref TEXT NOT NULL UNIQUE, epoch TEXT NOT NULL,
+                started REAL NOT NULL, seen REAL NOT NULL, end REAL NOT NULL,
+                remember INTEGER NOT NULL, device TEXT NOT NULL, ip TEXT NOT NULL, host TEXT NOT NULL)''')
+        yield con
 
 @app.errorhandler(SessionStoreError)
 def session_error(_):
@@ -275,7 +281,7 @@ def allowed_origin():
 
 @app.before_request
 def check():
-    if request.method=='POST':
+    if request.method in ('POST','PUT'):
         if (request.mimetype!='application/json' or request.query_string or
                 request.headers.get('Content-Encoding','identity').lower()!='identity'):return err()
         if request.endpoint=='enroll':
@@ -284,7 +290,7 @@ def check():
                     'Cookie' in request.headers or 'Sec-Fetch-Site' in request.headers or
                     request.headers.get('X-MP-Enroll')!='1'):return err()
         elif not allowed_origin():return err()
-        limit={'transfer':app.config['MAX_CONTENT_LENGTH'],'login':6144,'enroll':2048,
+        limit={'transfer':app.config['MAX_CONTENT_LENGTH'],'login':6144,'enroll':2048,'open_once':2048,
                'logout':256}.get(request.endpoint,12288)
         if request.content_length is None or request.content_length>limit:abort(413)
 
@@ -442,7 +448,7 @@ def manage():
     q=request_object() if active else None
     # A visible dashboard must still time out when the administrator is away.
     poll=isinstance(q,dict) and (q.get('op') in ('server_status','keenetic_progress','traffic','resources','telegram_result','session_check') or
-                                 (q.get('op') in ('state','session_list') and q.get('background') is True))
+                                 (q.get('op') in ('state','session_list','share_status') and q.get('background') is True))
     if not active or (not poll and not authorized()):
         res=err('Сеанс завершён. Войдите снова.',401)
         # Older admin tabs redirect to / on a 401 during a web restart.
@@ -453,6 +459,7 @@ def manage():
     if isinstance(q,dict) and q.get('op') in ('session_check','session_resume','session_list','session_end','session_end_others'):
         return manage_sessions(q)
     if isinstance(q,dict) and q.get('op')=='set_theme':return save_theme(q)
+    if isinstance(q,dict) and q.get('op') in ('share_status','share_revoke'):return manage_share(q)
     if isinstance(q,dict) and q.get('op') in ('telegram_save','telegram_test','telegram_result','telegram_delete'):
         field={'telegram_result':'id','telegram_delete':'confirm'}.get(q['op'],'config')
         if set(q)!={'op','rev',field}:return err('Проверьте параметры уведомлений Telegram.',400)
@@ -526,10 +533,215 @@ def enroll():
         return result
     finally:_enroll_slot.release()
 
+# A neutral GET shares the existing HTTPS location with the authenticated
+# transfer API. It has no token lookup, cookies or side effects. Only a
+# separate, credential-free PUT can redeem a delivery (never a link preview).
+@app.get('/api/transfer')
+def open_page():
+    if request.query_string or request.content_length:return '',404
+    return app.response_class('''<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer"><title>Доступ по паролю</title>
+<link rel="stylesheet" href="/studio.css"><script defer src="/studio.js"></script></head>
+<body><main id="mp-route-lab"><div class="mp-login">
+<section class="mp-passbox mp-plate mp-access" id="mpl-access">
+<div class="mp-access-heading"><svg width="24" height="24" viewBox="0 0 24 24" fill="none"
+ stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="4.5" y="10" width="15" height="11" rx="2"/>
+<path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></svg><h1 id="mpl-title">Введите пароль</h1></div>
+<form id="mpl-open" method="post" autocomplete="off">
+<div class="mp-access-entry"><input type="password" id="mpl-pass" placeholder="Пароль" aria-label="Пароль"
+ autocomplete="off" autocapitalize="none" spellcheck="false" data-bwignore="true" data-1p-ignore
+ maxlength="128" required><button type="button" id="mpl-reveal">Показать</button></div>
+<button type="submit" class="mp-mainbtn" id="mpl-go" disabled>Открыть</button></form>
+<div role="alert" class="mp-error" id="mpl-error" hidden></div>
+<noscript>Для продолжения включите JavaScript в браузере.</noscript>
+</section></div></main></body></html>''',mimetype='text/html',headers={
+        'X-Robots-Tag':'noindex, nofollow, noarchive, nosnippet','X-Frame-Options':'DENY',
+        'Content-Security-Policy':"default-src 'none'; base-uri 'none'; script-src 'self'; style-src 'self'; "
+                                  "connect-src 'self'; frame-ancestors 'none'; form-action 'none'"})
+
+SHARE_TTLS=(900,3600,86400)
+SHARE_TRIES=5
+_share_slot=threading.BoundedSemaphore(1)
+
+@app.errorhandler(ShareStoreError)
+def share_error(_):
+    return err('Временно недоступно. Попробуйте позже.',503)
+
+@contextmanager
+def share_store(create=False):
+    # Independent of sessions, routes and both backup formats. Expired,
+    # redeemed and revoked entries keep only the status for the admin card.
+    with private_database('shares.sqlite3',create,ShareStoreError) as con:
+        if con is not None:
+            con.execute('PRAGMA secure_delete=ON')
+            if create:
+                con.execute('''CREATE TABLE IF NOT EXISTS shares(
+                    kind TEXT NOT NULL, ref TEXT NOT NULL, handle TEXT NOT NULL UNIQUE,
+                    token TEXT UNIQUE, host TEXT NOT NULL, epoch TEXT NOT NULL, stamp TEXT NOT NULL,
+                    expires INTEGER NOT NULL, changed INTEGER NOT NULL, state TEXT NOT NULL,
+                    failures INTEGER NOT NULL, packed BLOB, PRIMARY KEY(kind,ref))''')
+            con.execute('BEGIN IMMEDIATE')
+            now=int(time.time())
+            con.execute("UPDATE shares SET token=NULL,packed=NULL,state='expired',changed=expires "
+                        "WHERE state='pending' AND expires<=?",(now,))
+            con.execute("DELETE FROM shares WHERE state!='pending' AND changed<=?",(now-7*86400,))
+        yield con
+
+def share_fields(row):
+    return {k:row[k] for k in ('kind','ref','handle','state','expires','changed')} if row else None
+
+def finish_share(con,row,state):
+    con.execute("UPDATE shares SET state=?,changed=?,token=NULL,packed=NULL WHERE handle=? AND state='pending'",
+                (state,int(time.time()),row['handle']))
+
+def check_source(row):
+    # On public requests the entire message comes from a password-verified
+    # stored row. Neither the URL nor the request body can select a client.
+    msg=dict(op='share_check',kind=row['kind'],ref=row['ref'],stamp=row['stamp'])
+    if request.endpoint=='open_once':g.share_check=msg.copy()
+    answer,code=send_control(msg)
+    if code!=200:raise ShareStoreError()
+    return answer.get_json().get('valid') is True
+
+def share_cipher(secret,salt):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    key=hashlib.scrypt(secret.encode(),salt=salt,n=65536,r=8,p=1,maxmem=128*1024*1024,dklen=32)
+    return AESGCM(key)
+
+def share_aad(row):
+    return json.dumps([row[k] for k in ('kind','ref','host','epoch','stamp','handle','token','expires')],
+                      separators=(',',':')).encode()
+
+def share_hex(value,size=64):
+    return isinstance(value,str) and len(value)==size and bool(re.fullmatch('[0-9a-f]+',value))
+
+def manage_share(q):
+    op=q['op']
+    extra={'share_status':{'background'} if q.get('background') is True else set(),
+           'share_revoke':{'handle'},'share_create':{'ttl','token','passcode','sealed','stamp'}}[op]
+    linked=q.get('linked',[])
+    if op=='share_status' and q.get('kind')=='amnezia' and 'linked' in q:
+        if type(linked) is not list or len(linked)>128 or not all(share_hex(x,24) for x in linked):
+            return err('Проверьте подписки клиента.',400)
+        extra.add('linked')
+    if (set(q)-{'rev'}!={'op','ref','kind'}|extra or not share_hex(q['ref'],24)
+            or q['kind'] not in ('amnezia','xray')):return err('Проверьте выбранное подключение.',400)
+    if op=='share_create':return create_share(q)
+    with share_store() as con:
+        if con is None:return jsonify(share=None)
+        # One read on opening a client card, even with many subscriptions.
+        # Prefer a waiting delivery, then the latest result. An explicit
+        # selection and a revocation always address exactly one profile.
+        query='SELECT kind,ref,handle,state,expires,changed,epoch FROM shares WHERE (kind=? AND ref=?)'
+        if linked:query+=" OR (kind='xray' AND ref IN ("+','.join('?' for _ in linked)+"))"
+        query+=" ORDER BY (state='pending') DESC,changed DESC,rowid DESC LIMIT 1"
+        row=con.execute(query,(q['kind'],q['ref'],*linked)).fetchone()
+        if row and row['state']=='pending' and row['epoch']!=g.session['epoch']:
+            finish_share(con,row,'revoked')
+            row=dict(row,state='revoked',changed=int(time.time()))
+        if op=='share_revoke':
+            if not row or row['handle']!=q['handle'] or row['state']!='pending':
+                return err('Статус ссылки изменился. Откройте карточку ещё раз.',409)
+            finish_share(con,row,'revoked')
+            row=dict(row,state='revoked',changed=int(time.time()))
+        return jsonify(share=share_fields(row))
+
+def create_share(q):
+    secret=q['passcode']
+    if not isinstance(secret,str) or not 12<=len(secret)<=128 or secret!=secret.strip() or not secret.isprintable():
+        return err('Введите отдельный пароль от 12 до 128 символов без пробелов по краям.',400)
+    if (type(q['ttl']) is not int or q['ttl'] not in SHARE_TTLS or not share_hex(q['token'])
+            or not share_hex(q['stamp']) or not isinstance(q['sealed'],str)
+            or not 40<=len(q['sealed'])<=180000 or not re.fullmatch('[A-Za-z0-9_-]+',q['sealed'])):
+        return err('Проверьте данные и срок действия ссылки.',400)
+    if not _share_slot.acquire(False):return err('Подождите несколько секунд и повторите.',429)
+    try:
+        account=login_account()
+        if not account or epoch(account)!=g.session['epoch']:return err(code=401)
+        try:ph.verify(account['hash'],secret)
+        except VerifyMismatchError:pass
+        else:return err('Для ссылки нужен отдельный пароль. Пароль панели использовать нельзя.',400)
+        if not check_source(q):return err('Подключение изменилось или приостановлено. Проверьте карточку клиента.',409)
+        now=int(time.time())
+        row=dict(kind=q['kind'],ref=q['ref'],stamp=q['stamp'],token=digest(q['token']),
+                 host=request.host,epoch=g.session['epoch'],handle=secrets.token_hex(16),
+                 state='pending',changed=now,expires=now+q['ttl'])
+        # Only the sender and recipient have the browser key in the fragment.
+        # Protect that ciphertext separately at rest with the delivery password.
+        salt,nonce=os.urandom(16),os.urandom(12)
+        row['packed']=salt+nonce+share_cipher(secret,salt).encrypt(nonce,q['sealed'].encode(),share_aad(row))
+        if not authorized(touch=False) or g.session['epoch']!=row['epoch']:return err(code=401)
+        with share_store(create=True) as con:
+            con.execute("UPDATE shares SET token=NULL,packed=NULL,state='revoked',changed=? "
+                        "WHERE state='pending' AND epoch<>?",(now,row['epoch']))
+            if con.execute("SELECT 1 FROM shares WHERE state='pending' AND kind=:kind AND ref=:ref",row).fetchone():
+                return err('Уже есть действующая ссылка. Сначала отзовите её.',409)
+            if con.execute("SELECT 1 FROM shares WHERE token=:token",row).fetchone():return err(code=409)
+            con.execute('DELETE FROM shares WHERE kind=:kind AND ref=:ref',row)
+            con.execute("INSERT INTO shares VALUES(:kind,:ref,:handle,:token,:host,:epoch,:stamp,"
+                        ":expires,:changed,'pending',0,:packed)",row)
+        return jsonify(share=share_fields(row))
+    except (ValueError,VerificationError,ImportError,MemoryError) as exc:
+        raise ShareStoreError() from exc
+    finally:_share_slot.release()
+
+@app.put('/api/transfer')
+def open_once():
+    from cryptography.exceptions import InvalidTag
+    def unavailable():return err('Ссылка недействительна. Попросите отправителя создать новую.',410)
+    if 'Cookie' in request.headers:return err()
+    q=request_object(public=True)
+    if (not q or set(q)!={'token','passcode'} or not share_hex(q['token'])
+            or not isinstance(q['passcode'],str) or not 1<=len(q['passcode'])<=128):return err(code=400)
+    token=digest(q['token'])
+    if not _share_slot.acquire(False):return err('Повторите чуть позже.',429)
+    try:
+        with share_store() as con:
+            if con is None:return unavailable()
+            row=con.execute("SELECT * FROM shares WHERE token=? AND host=? AND state='pending'",
+                            (token,request.host)).fetchone()
+            if not row:return unavailable()
+        # Never hold a DB transaction during the KDF or the read-only check.
+        packed=row['packed']
+        try:sealed=share_cipher(q['passcode'],packed[:16]).decrypt(packed[16:28],packed[28:],share_aad(row))
+        except InvalidTag:sealed=None
+        valid=sealed is not None and check_source(row)
+        with share_store() as con:
+            # Repeat the lookup under a write lock. Revoke, expiry or a second
+            # worker winning the race must prevent a second delivery.
+            if con is None or not con.execute(
+                    "SELECT 1 FROM shares WHERE handle=? AND token=? AND state='pending' AND expires>?",
+                    (row['handle'],token,time.time())).fetchone():return unavailable()
+            if sealed is None:
+                con.execute('UPDATE shares SET failures=failures+1 WHERE handle=?',(row['handle'],))
+                if con.execute('SELECT failures FROM shares WHERE handle=?',(row['handle'],)).fetchone()[0]>=SHARE_TRIES:
+                    finish_share(con,row,'locked')
+                    return unavailable()
+                return err('Неверный пароль. Попробуйте ещё раз.',403)
+            account=login_account()
+            if not account:raise ShareStoreError()
+            if not valid or epoch(account)!=row['epoch']:
+                finish_share(con,row,'revoked')
+                return unavailable()
+            finish_share(con,row,'received')
+        xray=row['kind']=='xray'
+        return jsonify(sealed=sealed.decode('ascii'),title='Подписка Xray' if xray else 'Конфигурация Amnezia',
+                       warning='Не закрывайте и не обновляйте страницу, пока не сохраните конфигурацию. '
+                               'Повторно открыть её по этой ссылке нельзя.',
+                       copy='Скопировать ссылку' if xray else 'Скопировать ключ',
+                       hint='Вставьте ссылку в приложение для Xray.' if xray else 'Вставьте ключ в AmneziaVPN.')
+    except (ValueError,MemoryError) as exc:
+        raise ShareStoreError() from exc
+    finally:_share_slot.release()
+
 @app.post('/api/transfer')
 def transfer():
     if not authorized():return err('Нужен вход в панель.',401)
     q=request_object()
+    if isinstance(q,dict) and q.get('op')=='share_create':return manage_share(q)
     if isinstance(q,dict) and q.get('op')=='domain_normalize':return normalize_draft(q)
     if isinstance(q,dict) and isinstance(q.get('op'),str) and (q['op'] in ingress.OUTBOUND_REPAIR or
             q['op'] in ('outbound_preview','outbound_add','outbound_refresh','outbound_path','outbound_lookup')):
@@ -585,17 +797,19 @@ def transfer():
 
 def send_control(q):
     # Проверяем границу привилегий ещё раз непосредственно перед отправкой.
-    # Публичным обработчикам доступны только два фиксированных сообщения.
+    # Публичным обработчикам доступны только фиксированные сообщения.
     if request.endpoint=='enroll':
         packet={k:v for k,v in q.items() if k not in ('op','from')}
         if q!=enrollment(packet,request.headers.get('X-Real-IP','')):return err()
     elif request.endpoint=='xray_sub':
         if q!={'op':'xray_sub','token':request.view_args.get('token')}:return err()
+    elif request.endpoint=='open_once':
+        if q.get('op')!='share_check' or q!=getattr(g,'share_check',None):return err()
     elif (request.endpoint not in ('manage','transfer') or not authorized(touch=False)
           or q.get('op') in ('enroll','xray_sub')):return err(code=401)
     try:
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
-            s.settimeout({'server_status':6,'traffic':6,'resources':5,'xray_sub':8,'enroll':80}.get(q['op'],440))
+            s.settimeout({'server_status':6,'traffic':6,'resources':5,'xray_sub':8,'share_check':12,'enroll':80}.get(q['op'],440))
             s.connect(SOCKET)
             s.sendall(json.dumps(q,ensure_ascii=False).encode()+b'\n')
             for field in ('password','credential','keyPass','source'):q.pop(field,None)

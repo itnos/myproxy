@@ -14,6 +14,118 @@
     say(key, text)
     el(key).hidden = !text
   }
+  // The password page is isolated from sign-in, including session resumption.
+  // All labels describing the contents arrive only with the successful reply.
+  if(el('access')){
+    const box=el('access'), form=el('open'), pass=el('pass'), go=el('go'), eye=el('reveal')
+    const unavailable='Ссылка недействительна. Попросите отправителя создать новую.'
+    let left=false
+    function stop(message){
+      pass.value=''
+      form.hidden=true
+      if(location.hash)try{history.replaceState(null,'',location.pathname)}catch{}
+      say('title','Доступ закрыт')
+      notice('error',message)
+    }
+    function show(data,value){
+      form.remove()
+      say('title',data.title)
+      const warning=make('p','mp-access-warning',data.warning)
+      const content=make('textarea','mp-copy')
+      content.readOnly=true
+      content.autocomplete='off'
+      content.spellcheck=false
+      content.setAttribute('aria-label',data.title)
+      content.value=value
+      content.rows=5
+      const copy=make('button','mp-mainbtn',data.copy)
+      const hint=make('p','mp-info',data.hint)
+      hint.setAttribute('role','status')
+      copy.onclick=async()=>{
+        try{
+          await navigator.clipboard.writeText(content.value)
+          copy.textContent='Скопировано'
+          hint.textContent=data.hint
+        }catch{
+          content.focus()
+          content.select()
+          hint.textContent='Текст выделен. Выберите «Скопировать» в меню устройства.'
+        }
+      }
+      box.append(warning,content,copy,hint)
+      box.classList.add('mp-opened')
+      copy.focus({preventScroll:true})
+    }
+    // Following a second link in the same tab can change just the fragment.
+    // Never submit the previous key or keep the previous text on that page.
+    window.addEventListener('hashchange',()=>{
+      left=true
+      box.replaceChildren()
+      location.reload()
+    })
+    const fragment=location.hash.slice(1)
+    if(!/^[a-f0-9]{64}$/.test(fragment))return stop(unavailable)
+    if(!window.isSecureContext||!crypto.subtle)return stop('Откройте ссылку в современном браузере по HTTPS.')
+    const raw=Uint8Array.from(fragment.match(/../g),s=>parseInt(s,16))
+    go.disabled=false
+    eye.onclick=()=>{
+      pass.type=pass.type==='password'?'text':'password'
+      eye.textContent=pass.type==='password'?'Показать':'Скрыть'
+    }
+    window.addEventListener('pagehide',()=>{
+      left=true
+      pass.value=''
+      raw.fill(0)
+      const content=box.querySelector('textarea')
+      if(content)content.value=''
+      box.replaceChildren(make('p','mp-info','Страница закрыта.'))
+    })
+    window.addEventListener('pageshow',e=>{if(e.persisted)location.reload()})
+    form.onsubmit=async e=>{
+      e.preventDefault()
+      if(go.disabled||left||!pass.value)return
+      go.disabled=pass.disabled=eye.disabled=true
+      go.textContent='Проверяю…'
+      notice('error','')
+      let received=false
+      try{
+        const key=await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['decrypt'])
+        const hash=new Uint8Array(await crypto.subtle.digest('SHA-256',raw))
+        const token=Array.from(hash,b=>b.toString(16).padStart(2,'0')).join('')
+        if(left)return
+        const reply=await fetch('/api/transfer',{method:'PUT',mode:'same-origin',credentials:'omit',
+          cache:'no-store',redirect:'error',referrerPolicy:'strict-origin',
+          headers:{'Content-Type':'application/json','X-MP':'1'},
+          body:JSON.stringify({token,passcode:pass.value})})
+        if(left)return
+        if(reply.status===410)return stop(unavailable)
+        if(reply.status===403){
+          pass.value=''
+          return notice('error','Неверный пароль. Попробуйте ещё раз.')
+        }
+        if(reply.status===429)return notice('error','Слишком много попыток. Подождите минуту.')
+        if(!reply.ok)throw Error()
+        received=true
+        pass.value=''
+        const data=await reply.json()
+        const bytes=Uint8Array.from(atob(data.sealed.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0))
+        const clear=await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes.slice(0,12)},key,bytes.slice(12))
+        if(left)return
+        raw.fill(0)
+        try{history.replaceState(null,'',location.pathname)}catch{}
+        show(data,new TextDecoder('utf-8',{fatal:true}).decode(clear))
+      }catch{
+        if(left)return
+        if(received)stop('Не удалось открыть данные. Попросите отправителя создать новую ссылку.')
+        else notice('error','Не удалось получить ответ. Повторите попытку.')
+      }finally{
+        go.disabled=pass.disabled=eye.disabled=false
+        go.textContent='Открыть'
+        if(!left&&form.isConnected&&!form.hidden)pass.focus()
+      }
+    }
+    return
+  }
   const state={art:true,model:0,material:0}
   const canvas = el('sculpt')
   const swatches = [...root.querySelectorAll('.mp-swatch')]

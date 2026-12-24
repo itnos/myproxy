@@ -2743,20 +2743,22 @@
 		summary(c.address+' → '+a.host+':'+a.port)
 		detail('На сервере нет закрытого ключа устройства. Выберите подходящий способ.')
 		option('У меня есть старый конфиг','Выберите .conf, .vpn или вставьте ключ vpn://. Браузер заменит адрес и порт, ключи останутся прежними.',()=>localSource(c))
-		option('Выпустить новый ключ','Если файл потерян. Сначала скачайте новый конфиг, затем подтвердите замену. Старый ключ перестанет работать.',()=>{
-			screen('Выпустить новый ключ',c.name)
-			say('back','← К способам');el('back').onclick=()=>clientConfig(c)
-			summary(c.address+' · '+a.host+':'+a.port)
-			detail('Имя, внутренний IP и маршрут сохранятся. Пока вы не подтвердите замену, будет работать только прежний ключ.')
-			const format=select('Формат подключения',[['app','AmneziaVPN · ключ и QR-код'],['router','Роутер · файл AmneziaWG (.conf)']])
-			const pass=adminPassword('Пароль администратора MyProxy')
-			main('Подготовить конфиг',()=>task(async()=>{
-				const info=await api({op:'client_prepare',...identity(c),password:pass.value},'/api/transfer')
-				pass.value=''
-				info.original=c
-				showProfile(info,format.value)
-			}))
-		})
+		option('Выпустить новый ключ','Если файл потерян. Сначала скачайте новый конфиг, затем подтвердите замену. Старый ключ перестанет работать.',()=>prepareReplacement(c))
+	}
+	function prepareReplacement(c){
+		const a=db.endpoint
+		screen('Выпустить новый ключ',c.name)
+		say('back','← К способам');el('back').onclick=()=>clientConfig(c)
+		summary(c.address+' · '+a.host+':'+a.port)
+		detail('Имя, внутренний IP и маршрут сохранятся. Пока вы не подтвердите замену, будет работать только прежний ключ.')
+		const format=select('Формат подключения',[['app','AmneziaVPN · ключ и QR-код'],['router','Роутер · файл AmneziaWG (.conf)']])
+		const pass=adminPassword('Пароль администратора MyProxy')
+		main('Подготовить конфиг',()=>task(async()=>{
+			const info=await api({op:'client_prepare',...identity(c),password:pass.value},'/api/transfer')
+			pass.value=''
+			info.original=c
+			showProfile(info,format.value)
+		}))
 	}
 	function localSource(c){
 		screen('Скачать конфиг',c.name)
@@ -2864,6 +2866,206 @@
 			view.setUint32(4,part.length);frame.set(part,8);info.qr.push(base64url(frame))
 		}
 		return info
+	}
+	const shareNames={pending:'Ожидает получения',received:'Получен',expired:'Срок истёк',revoked:'Ссылка отозвана',locked:'Ссылка заблокирована'}
+	const shareTime=t=>new Date(t*1000).toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})
+	const shareHex=bytes=>Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('')
+	const shareHash=async bytes=>shareHex(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)))
+	async function sealShare(value,binding){
+		// The fragment is the only copy of the browser key outside this tab.
+		// Neither the URL nor the guest credential is sent to the share store.
+		const raw=crypto.getRandomValues(new Uint8Array(32))
+		const iv=crypto.getRandomValues(new Uint8Array(12))
+		const key=await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['encrypt'])
+		const bytes=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv},key,utf8(value)))
+		const payload=new Uint8Array(iv.length+bytes.length)
+		payload.set(iv);payload.set(bytes,iv.length)
+		return {link:location.origin+'/api/transfer#'+shareHex(raw),
+			packet:{token:await shareHash(raw),stamp:await shareHash(utf8(binding)),sealed:base64url(payload)}}
+	}
+	function shareAction(kind,item,profile=null,issued=null){
+		const linked=kind==='amnezia'&&!profile?(db.xray||[]).filter(x=>x.client===item.ref):[]
+		const choices=[{kind,item},...linked.map(item=>({kind:'xray',item}))]
+		const source=({kind,item})=>({kind,ref:item.ref})
+		let selected=choices[0]
+		const caption=make('small')
+		const button=bt('',()=>choose(selected),'mp-share-action')
+		button.append(icon('link'),make('span','','Передать конфиг'),caption)
+		button.setAttribute('aria-label','Передать конфиг')
+		fields.append(button)
+		let sequence=0,timer,active=null,initial=true
+		function choose(next){
+			return task(async()=>{
+				initial=false
+				sequence++
+				const {share}=await api({op:'share_status',...source(next)})
+				selected=next
+				open(share)
+			})
+		}
+		function render(state){
+			sequence++
+			clearTimeout(timer)
+			if(!button.isConnected)return
+			const pending=state?.state==='pending'
+			const label=selected.kind==='xray'?'Xray':'Amnezia'
+			caption.textContent=state?(linked.length?label+' · ':'')+shareNames[state.state]:linked.length?'Amnezia + Xray':label
+			caption.classList.toggle('mp-delivered',state?.state==='received')
+			if(editor.open&&active?.isConnected&&(!pending||state.handle!==active.dataset.handle)){
+				if(!pending){
+					active=null
+					const body=openEditor('Одноразовая ссылка',label+' · '+selected.item.name)
+					body.append(txt(state?.state==='received'?'Конфигурация выдана. Повторно открыть ссылку нельзя.':
+						shareNames[state?.state]||'Ссылка недействительна.'))
+					editorActions.append(bt('Готово',closeEditor,'mp-mainbtn'))
+					return
+				}
+				open(state)
+				return
+			}
+			if(pending)timer=setTimeout(refresh,10000)
+		}
+		async function refresh(){
+			if(!button.isConnected)return
+			if((loading&&!initial)||document.hidden){timer=setTimeout(refresh,5000);return}
+			const version=sequence
+			try{
+				const related=initial&&linked.length?{linked:linked.map(v=>v.ref)}:{}
+				const {share}=await api({op:'share_status',...source(selected),...related,background:true})
+				if(version!==sequence)return
+				if(initial&&share)selected=choices.find(v=>v.kind===share.kind&&v.item.ref===share.ref)||selected
+				initial=false
+				render(share)
+			}catch{
+				if(button.isConnected&&version===sequence)timer=setTimeout(refresh,30000)
+			}
+		}
+		render(null)
+		refresh()
+		function open(state,link='',password=''){
+			active=null
+			render(state)
+			const {kind,item}=selected
+			const xray=kind==='xray',label=xray?'Xray':'Amnezia'
+			const paused=item.paused||(xray&&xrayOwner(item)?.paused)
+			const pending=state?.state==='pending'
+			const body=openEditor(pending?'Одноразовая ссылка':'Передать конфиг',label+' · '+item.name)
+			if(linked.length&&!link){
+				const index=String(choices.indexOf(selected))
+				const picker=select('Подключение',choices.map((v,i)=>[String(i),i?'Xray · '+v.item.name:'AmneziaVPN']),index,body)
+				picker.onchange=()=>{
+					const next=choices[Number(picker.value)]
+					picker.value=index
+					choose(next)
+				}
+			}
+			if(state){
+				const line=txt(shareNames[state.state]+' · '+(pending?'до '+shareTime(state.expires):shareTime(state.changed)),'mp-share-status')
+				if(state.state==='received')line.classList.add('mp-delivered')
+				body.append(line)
+				if(pending){active=line;line.dataset.handle=state.handle}
+			}
+			if(pending){
+				if(link){
+					function copyField(title,value,secret){
+						const line=make('div','mp-share-copy')
+						const out=make('input')
+						out.type=secret?'password':'text';out.value=value;out.readOnly=true
+						out.autocomplete='off';out.dataset.bwignore='true'
+						out.setAttribute('aria-label',title)
+						const action='Скопировать '+(secret?'пароль':'ссылку')
+						const copy=bt(action,async()=>{
+							try{
+								await navigator.clipboard.writeText(out.value)
+								copy.textContent=secret?'Пароль скопирован':'Ссылка скопирована'
+								setTimeout(()=>{copy.textContent=action},2200)
+							}
+							catch{out.type='text';out.focus();out.select();copy.textContent='Скопируйте выделенное'}
+						})
+						line.append(out,copy)
+						body.append(line)
+					}
+					copyField('Одноразовая ссылка',link,false)
+					copyField('Пароль для ссылки',password,true)
+					const passwordField=body.lastElementChild.querySelector('input')
+					const reveal=bt('Показать пароль',()=>{
+						passwordField.type=passwordField.type==='password'?'text':'password'
+						reveal.textContent=passwordField.type==='password'?'Показать пароль':'Скрыть пароль'
+					},'mp-action mp-share-reveal')
+					body.append(reveal)
+					body.append(txt('Отправьте пароль отдельно. После закрытия окна скопировать ссылку и пароль повторно не получится.'))
+				}else body.append(txt('Ссылка уже создана. Чтобы выдать новую, сначала отзовите предыдущую.'))
+				const revoke=bt('Отозвать ссылку',()=>task(async()=>{
+					const result=await api({op:'share_revoke',...source(selected),handle:state.handle})
+					open(result.share)
+				},'Отзываю ссылку…'),'mp-action mp-risk')
+				editorActions.append(row(revoke,bt('Готово',closeEditor,'mp-mainbtn')))
+				return
+			}
+			if(paused||(!xray&&!profile&&!db.endpoint?.ready)){
+				body.append(txt(paused?'Сначала возобновите доступ.':'Проверьте домен и порт в настройках.'))
+				editorActions.append(bt('Закрыть',closeEditor))
+				return
+			}
+			function labelHelp(title,explanation){
+				const line=make('div','mp-share-label')
+				line.append(make('span','',title),optionHelp(title,explanation))
+				return line
+			}
+			let sourceKey
+			if(!xray&&!profile){
+				const section=make('div')
+				sourceKey=make('textarea','mp-copy')
+				sourceKey.rows=2;sourceKey.placeholder='vpn://…';sourceKey.autocomplete='off'
+				sourceKey.spellcheck=false;sourceKey.autocapitalize='none';sourceKey.maxLength=131072
+				sourceKey.setAttribute('aria-label','Ключ AmneziaVPN')
+				section.append(labelHelp('Ключ AmneziaVPN','MyProxy не хранит закрытый ключ устройства. Вставьте действующий ключ vpn:// этого клиента. Браузер проверит его и подставит текущий адрес сервера. Если ключ потерян, можно отдельно подтвердить его замену.'),sourceKey,
+					bt('Выпустить новый ключ',()=>prepareReplacement(item),'mp-back'))
+				body.append(section)
+			}
+			const passwordRow=make('div')
+			const entry=make('div','mp-access-entry')
+			const pass=make('input')
+			pass.type='text';pass.maxLength=128;pass.autocomplete='off';pass.dataset.bwignore='true'
+			pass.spellcheck=false;pass.autocapitalize='none';pass.setAttribute('aria-label','Пароль для ссылки')
+			function generate(){pass.value=base64url(crypto.getRandomValues(new Uint8Array(12)))}
+			generate()
+			const regen=bt('Сгенерировать',generate)
+			entry.append(pass,regen)
+			passwordRow.append(labelHelp('Пароль для ссылки','Оставьте случайный пароль или введите свой, от 12 до 128 символов. Передайте его отдельно от ссылки. После пяти ошибок ссылка заблокируется.'),entry)
+			const period=make('div')
+			const ttl=select('Срок действия',[['900','15 минут'],['3600','1 час'],['86400','24 часа']],'3600',period)
+			period.replaceChildren(labelHelp('Срок действия','Ссылка сработает один раз и только до указанного срока. Предпросмотр в мессенджере не расходует ссылку. Полученная конфигурация продолжит работать после закрытия страницы.'),ttl)
+			body.append(passwordRow,period)
+			editorButtons(bt('Создать ссылку',()=>task(async()=>{
+				const passcode=pass.value
+				if([...passcode].length<12||passcode.trim()!==passcode)throw Error('Введите пароль от 12 до 128 символов без пробелов по краям.')
+				let value,binding,info=profile
+				if(xray){
+					value=(await api({op:'xray_link',ref:item.ref})).link
+					binding=value
+				}else{
+					if(!info){
+						if(!sourceKey.value.trim().startsWith('vpn://'))throw Error('Вставьте ключ vpn:// этого клиента.')
+						try{info=await rewriteLocal(sourceKey.value.trim(),item,db.endpoint)}
+						catch(e){throw e instanceof ProfileError?e:Error('Не удалось прочитать ключ AmneziaVPN.')}
+					}
+					value=info.vpn
+					binding=[info.ref,info.address,info.endpoint].join('\n')
+				}
+				if(!value)throw Error('Не удалось подготовить конфигурацию.')
+				const {link,packet}=await sealShare(value,binding)
+				const result=await api({op:'share_create',...source(selected),...packet,passcode,ttl:Number(ttl.value)},'/api/transfer')
+				pass.value=''
+				if(sourceKey)sourceKey.value=''
+				open(result.share,link,passcode)
+				if(issued)issued()
+				else if(info?.local){
+					try{await api({op:'client_issued',...identity(info),endpoint:info.endpoint});item.entry=info.endpoint}
+					catch{notice('editor-error','Ссылка создана. Не удалось обновить адрес в карточке клиента.')}
+				}
+			},'Создаю одноразовую ссылку…'),'mp-mainbtn'))
+		}
 	}
 	function clientUsage(c){
 		const table=make('table','mp-usage')
@@ -3322,6 +3524,7 @@
 		fields.lastElementChild.style.whiteSpace='pre-line'
 		option('Основной выход',exitName(c.exitId)+' · '+sourceLabel(c)+exitPolicy(c.exitId),()=>chooseExit(c))
 		clientUsage(c)
+		shareAction('amnezia',c)
 		option('Скачать конфиг','Для AmneziaVPN или роутера. Адрес и порт берутся из настроек.',()=>clientConfig(c))
 		keeneticOption(c)
 		const links=(db.xray||[]).filter(item=>item.client===c.ref)
@@ -3368,7 +3571,7 @@
 	function showProfile(info,mode){
 		const router=mode==='router'
 		const pending=info.replacement,original=info.original
-		screen(pending?'Новый ключ готов':info.local?'Скачать конфиг':'Клиент создан',pending?'Ещё не активирован':info.local?'Ключ сохранён':'Сохраните ключ')
+		screen(pending?'Новый ключ готов':info.activated?'Ключ заменён':info.local?'Скачать конфиг':'Клиент создан',pending?'Ещё не активирован':info.local?'Ключ сохранён':'Сохраните ключ')
 		// Locally rewritten profiles never leave this browser. Record only the
 		// address on export. A preview, a cancelled rotation or a rejected file
 		// must not replace the previously issued address.
@@ -3390,12 +3593,13 @@
 		const close=()=>task(async()=>{
 			if(info.recording)await info.recording
 			fields.replaceChildren()
-			await load(info.recordError||(pending?'Замена отменена. Прежний ключ сохранён.':info.local?'Ключ на сервере остался прежним.':'Клиент добавлен в Amnezia.'))
+			await load(info.recordError||(pending?'Замена отменена. Прежний ключ сохранён.':info.activated?'Ключ заменён.':info.local?'Ключ на сервере остался прежним.':'Клиент добавлен в Amnezia.'))
 		})
 		el('back').onclick=close
 		summary(info.name+' · '+info.address+'\n'+info.endpoint+' · '+(original?.paused||info.paused?'На паузе':gatewayLabel(exitTarget(original?.exitId??info.exitId??db.clients.find(v=>v.ref===info.ref)?.exitId??autoExit(info.name)))))
 		fields.lastElementChild.style.whiteSpace='pre-line'
-		if(pending)detail('Сначала сохраните конфиг. Для включения нового ключа подтвердите замену ниже в течение 10 минут. До этого работает прежний ключ.')
+		if(pending)detail('Сохраните конфиг и подтвердите замену ниже в течение 10 минут. После этого можно будет передать новый ключ по одноразовой ссылке. До замены работает прежний ключ.')
+		else if(info.activated)detail('Старый ключ отключён. Сохраните новый ключ или передайте его по ссылке сейчас.'+(info.paused?' Клиент остаётся на паузе.':''))
 		else if(info.local)detail('Адрес и порт подставлены. Скачайте файл и импортируйте его на устройстве. Прежние ключи сохранены.')
 		else detail('Сохраните подключение сейчас. После закрытия этой страницы получить ключ повторно нельзя. Оба формата предназначены для одного устройства.')
 		const tabs=make('div','mp-formats')
@@ -3419,6 +3623,7 @@
 			})
 			fields.append(bt('Скачать .vpn',()=>download(file+'.vpn',info.vpn),'mp-switch'))
 		}
+		if(info.vpn&&!pending)shareAction('amnezia',info,info,issued)
 		const codes=router?[info.conf]:info.qr
 		const area=make('div','mp-codes')
 		const holder=make('div')
@@ -3447,15 +3652,24 @@
 			const confirm=input('Для подтверждения введите '+info.name,'','text',128)
 			const activate=bt('Включить новый ключ и отключить старый',()=>task(async()=>{
 				await api({op:'client_rotate',...identity(original),...pending,confirm:confirm.value.trim()})
-				fields.replaceChildren()
-				await load('Ключ заменён. Импортируйте сохранённый конфиг в устройство.'+(original.paused?' Клиент остаётся на паузе.':''))
+				delete info.replacement
+				info.activated=true
+				info.paused=original.paused
+				showProfile(info,'app')
 			}),'mp-mainbtn mp-danger-fill')
 			activate.disabled=true
 			saved.onchange=confirm.oninput=()=>{activate.disabled=!saved.checked||confirm.value.trim()!==info.name}
 			fields.append(activate,bt('Отменить замену',close))
 		}else fields.append(bt('Готово',close))
 	}
-	window.addEventListener('pagehide',()=>fields.replaceChildren())
+	window.addEventListener('pagehide',()=>{
+		fields.replaceChildren()
+		if(editorFields.querySelector('.mp-share-copy,.mp-share-label')){
+			editorFields.replaceChildren()
+			editorActions.replaceChildren()
+			closeEditor()
+		}
+	})
 	const routeTargets=[['client','Основной маршрут клиента'],['direct','Напрямую с вашего сервера'],['block','Блокировать']]
 	function routeLabel(t){
 		if(t==='paused')return 'Приостановлено'
@@ -5343,6 +5557,7 @@
 		summary(owner.name+' · '+item.name+'\n'+(xrayStatus(item)==='Доступ разрешён'?target(owner.serverId):xrayStatus(item)))
 		fields.lastElementChild.style.whiteSpace='pre-line'
 		copyBox('Ссылка MyProxy для приложения',link)
+		shareAction('xray',item)
 		detail('В приложении выберите импорт подписки по ссылке. Приложение должно сохранять весь профиль Xray вместе с правилами.')
 		main('Открыть в Happ',()=>{location.href='happ://add/'+link})
 		detail('Ссылка даёт доступ к профилям стороннего VPN и к вашему серверу. Передавайте её только владельцу устройства.')
@@ -5360,6 +5575,7 @@
 		if(!owner)main('Привязать к клиенту',()=>xrayEdit(item))
 		else{
 			if(!item.paused)main('Ссылка для приложения',()=>task(()=>xrayShare(item)))
+			shareAction('xray',item)
 			option('Изменить подписку','Клиент, название подписки или ссылка от провайдера.',()=>xrayEdit(item))
 			option('Открыть клиента',owner.name+' · Amnezia и Xray',()=>clientCard(owner))
 			xrayTest(item)

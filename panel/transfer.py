@@ -1876,7 +1876,7 @@ def encode_profile(name,net,addr,head,files,host,port):
     payload=struct.pack('>I',len(raw))+zlib.compress(raw,8)
     parts=[payload[i:i+850] for i in range(0,len(payload),850)]
     qr=[url(struct.pack('>hBBI',1984,len(parts),i,len(part))+part) for i,part in enumerate(parts)]
-    guest=dict(name=name,address=addr,endpoint=f'{host}:{port}',vpn='vpn://'+url(payload),conf=conf,qr=qr)
+    guest=dict(name=name,ref=N._ref(public),address=addr,endpoint=f'{host}:{port}',vpn='vpn://'+url(payload),conf=conf,qr=qr)
     block=f'[Peer]\nPublicKey = {public}\nPresharedKey = {psk}\nAllowedIPs = {addr}/32\n\n'
     created=time.strftime('%a %b %e %H:%M:%S %Y').replace('  ',' ')
     row=dict(clientId=public,userData=dict(clientName=name,creationDate=created))

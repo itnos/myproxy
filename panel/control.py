@@ -1149,6 +1149,33 @@ def xray_public(st):
 def xray_host():
     return I.site_name() or P.gateway()
 
+def app_link(record):
+    return 'https://'+xray_host()+'/xray/'+record['token']+'/sub'
+
+def share_check(q):
+    # A one-time delivery is bound to the active device or subscription. Never
+    # return keys, subscription URLs, peer data or the provider's address here.
+    ref=q.get('ref')
+    require(set(q)=={'op','kind','ref','stamp'} and T.valid_ref(ref)
+            and q['kind'] in ('amnezia','xray') and isinstance(q['stamp'],str)
+            and re.fullmatch('[0-9a-f]{64}',q['stamp']),'Неверная проверка ссылки.')
+    with lock:
+        require(not T.journal().exists(),'Дождитесь завершения восстановления.')
+        st=N.settings()
+        peers={key:address for address,(_,key) in N.read_peers().items()}
+        if q['kind']=='xray':
+            record=T.open_xray(st).get(ref)
+            if not record or record['paused']:return dict(valid=False)
+            owner=record.get('client')
+            value=app_link(record)
+        else:
+            owner=ref
+            a=I.endpoint(st)
+            if not a['ready']:return dict(valid=False)
+            value=f"{ref}\n{peers.get(ref)}\n{a['host']}:{a['port']}"
+        return dict(valid=owner in peers and owner not in st.get('paused',()) and
+                    secrets.compare_digest(q['stamp'],hashlib.sha256(value.encode()).hexdigest()))
+
 def xray_source(st,ref,record,name):
     return dict(host=xray_host(),address=P.gateway(),uuid=record['uuid'],url=record['url'],
                 name=name+' · '+record['name'],ref=ref,stamp=xray_mark(st,ref,record),
@@ -1216,7 +1243,7 @@ def xray_manage(q):
                 return xray_source(st,ref,record,clients[owner])
             if op=='xray_link':
                 require(owner in clients,'Сначала привяжите подписку к клиенту.')
-                return dict(link='https://'+xray_host()+'/xray/'+record['token']+'/sub')
+                return dict(link=app_link(record))
         if op=='xray_save':
             client=q.get('client')
             require(T.valid_ref(client) and client in clients and client not in rows,
@@ -2923,6 +2950,7 @@ def run(q):
     if op=='xray_sub':
         require(set(q)=={'op','token'},'Нет доступа.')
         return xray_sub(q.get('token'))
+    if op=='share_check':return share_check(q)
     if op=='server_status':
         with lock:
             st=N.settings()
@@ -3210,7 +3238,7 @@ def read_request(stream):
     require(type(q) is dict and isinstance(q.get('op'),str) and
             re.fullmatch('[a-z][a-z_]{0,39}',q['op']),message)
     if 'rev' in q:require(type(q['rev']) is int and q['rev']>=0,message)
-    if q['op'] in ('enroll','xray_sub','xray_dial','xray_feedback'):require(len(line)<=4096,message)
+    if q['op'] in ('enroll','xray_sub','xray_dial','xray_feedback','share_check'):require(len(line)<=4096,message)
     return q
 
 class Handler(socketserver.StreamRequestHandler):
