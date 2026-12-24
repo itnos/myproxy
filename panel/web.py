@@ -500,7 +500,17 @@ def enrollment(q,source):
     import base64,ipaddress
     if not isinstance(q,dict):return None
     extra={}
-    if 'stage' in q:
+    if q.get('stage')=='ports':
+        extra=dict(stage='ports')
+    elif q.get('stage')=='cancel_ports':
+        if q.get('reason') not in ('no_reply','occupied','timeout','cancel'):return None
+        extra=dict(stage='cancel_ports',reason=q['reason'])
+    elif q.get('stage')=='join':
+        slot,proof=q.get('slot'),q.get('proof')
+        if type(slot) is not int or not 1<=slot<=220:return None
+        if not isinstance(proof,str) or not re.fullmatch('[0-9a-f]{64}',proof):return None
+        extra=dict(stage='join',slot=slot,proof=proof)
+    elif 'stage' in q:
         if q.get('stage') not in ('check','apply','status') or q.get('used')!=[]:return None
         v6=q.get('v6')
         if not isinstance(v6,str) or len(v6)>39 or '%' in v6:return None

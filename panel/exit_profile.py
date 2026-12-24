@@ -1,5 +1,6 @@
 """One independent exit-side installation per peer. Never reuse another ingress's directory."""
-import base64,fcntl,hashlib,ipaddress as ip,json,os,re,secrets,shutil,socket,subprocess as sp,sys
+import base64,fcntl,hashlib,hmac,ipaddress as ip,json,os,re,secrets,selectors,shutil,socket,subprocess as sp,sys,threading,time
+from contextlib import ExitStack
 from pathlib import Path
 import relay as R
 
@@ -14,6 +15,145 @@ def ident(n):
     require(type(n) is int and 1<=n<=220,'Invalid tunnel slot')
     return 'mpx'+str(n)
 def port(n):return 54000+n
+
+# Installation only. Two authenticated round trips on the actual UDP tuple.
+# A fresh session key travels over pinned SSH or HTTPS. Neither the invitation
+# code nor any AWG secrets are part of the datagrams.
+NO_PAIR='Нет двусторонней связи UDP на свободных парах портов. Сервер не добавлен. Проверьте доступность UDP между VPS.'
+NO_SLOT='Нет общей свободной пары портов и подсети на двух VPS.'
+PORT_TIMEOUT='Время проверки UDP истекло. Сервер не добавлен.'
+_SIZES=(96,1400)
+_WAITS=(.4,.6)
+_PAUSE=1.
+_PROBE_LIMIT=270
+def retry_message(n):
+    return f'Не удалось связаться напрямую по UDP через {port(n)} → {53200+n}. Пробую другие свободные порты по очереди.'
+def pair_message(n):
+    return f'Оба VPS подтвердили обмен UDP на портах {port(n)} → {53200+n}.'
+def _packet(key,n,kind,nonce,value,size):
+    payload=(kind+bytes([n])+nonce+value).ljust(size-32,b'\0')
+    return payload+hmac.digest(key,payload,'sha256')
+
+class PortOffer:
+    """Short-lived listener for exactly one installer, never an established tunnel."""
+    def __init__(self,local,peer,slots,ttl,report=None):
+        self.peer=str(ip.IPv4Address(peer))
+        self.report=report
+        self.retried=False
+        self.key=secrets.token_bytes(32)
+        self.secret=secrets.token_bytes(32)
+        self.until=time.monotonic()+ttl
+        self.stop=threading.Event()
+        self.slots=[]
+        self.poll=selectors.DefaultSelector()
+        self.thread=threading.Thread(target=self._serve,daemon=True,name='reverse4-setup')
+        with ExitStack() as stack:
+            stack.enter_context(self.poll)
+            for n in slots:
+                ident(n)
+                s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+                try:s.bind((local,53200+n))
+                except OSError:
+                    s.close()
+                    continue
+                stack.enter_context(s)
+                s.setblocking(False)
+                self.poll.register(s,selectors.EVENT_READ,n)
+                self.slots.append(n)
+            require(self.slots,NO_SLOT)
+            self.thread.start()
+            stack.pop_all()
+    def close(self):
+        self.stop.set()
+        self.thread.join()
+    def params(self):
+        return dict(slots=self.slots,probe=self.key.hex(),
+                    seconds=max(0,min(_PROBE_LIMIT,int(self.until-time.monotonic())-25)))
+    def _cookie(self,n,phase,nonce):
+        return hmac.digest(self.secret,bytes([n,phase])+nonce,'sha256')[:16]
+    def confirmed(self,n,proof):
+        if (type(n) is not int or n not in self.slots or self.stop.is_set() or time.monotonic()>=self.until
+                or not isinstance(proof,str) or not re.fullmatch('[a-f0-9]{64}',proof)):return False
+        data=bytes.fromhex(proof)
+        return hmac.compare_digest(data[16:],self._cookie(n,2,data[:16]))
+    def _reply(self,n,source,raw):
+        if source!=(self.peer,port(n)) or len(raw) not in _SIZES:return
+        size=len(raw)
+        nonce=raw[2:18]
+        phase=1 if size==_SIZES[0] else 2
+        # The next signed request also reports the last unsuccessful pair.
+        # Never depend on a final message over the path that just failed.
+        previous=raw[18] if phase==1 else 0
+        if previous and (previous==n or previous not in self.slots):return
+        value=bytes([previous])+bytes(15) if phase==1 else self._cookie(n,1,nonce)
+        if not hmac.compare_digest(raw,_packet(self.key,n,b'Q',nonce,value,size)):return
+        if previous and not self.retried:
+            self.retried=True
+            if self.report:self.report(retry_message(previous))
+        return _packet(self.key,n,b'A',nonce,self._cookie(n,phase,nonce),size)
+    def _serve(self):
+        try:
+            while not self.stop.is_set() and time.monotonic()<self.until:
+                for item,_ in self.poll.select(.1):
+                    if self.stop.is_set() or time.monotonic()>=self.until:return
+                    try:
+                        raw,src=item.fileobj.recvfrom(_SIZES[-1]+1)
+                        answer=self._reply(item.data,src,raw)
+                        if answer:item.fileobj.sendto(answer,src)
+                    except OSError:continue
+        finally:
+            self.stop.set()
+            for item in self.poll.get_map().values():item.fileobj.close()
+            self.poll.close()
+
+def _round(s,key,n,nonce,value,size,deadline):
+    packet=_packet(key,n,b'Q',nonce,value,size)
+    for delay in _WAITS:
+        if time.monotonic()>=deadline:return
+        end=min(deadline,time.monotonic()+delay)
+        try:
+            s.send(packet)
+            while (left:=end-time.monotonic())>0:
+                s.settimeout(left)
+                raw=s.recv(size+1)
+                if len(raw)!=size:continue
+                answer=raw[18:34]
+                if hmac.compare_digest(raw,_packet(key,n,b'A',nonce,answer,size)):return answer
+        except OSError:
+            # Even an immediate ICMP error must not accelerate port changes.
+            time.sleep(max(0,end-time.monotonic()))
+
+def choose_pair(local,gateway,offer,used,report=None,timeout=_PROBE_LIMIT):
+    slots=offer['slots']
+    require(type(slots) is list and len(slots)<=220 and all(type(n) is int and 1<=n<=220 for n in slots)
+            and len(set(slots))==len(slots) and re.fullmatch('[a-f0-9]{64}',offer['probe']),'Неверные параметры проверки UDP.')
+    key=bytes.fromhex(offer['probe'])
+    slots=[n for n in slots if n not in used]
+    require(slots,NO_SLOT)
+    deadline=time.monotonic()+min(_PROBE_LIMIT,timeout,offer['seconds'])
+    previous=missed=0
+    for n in slots:
+        if time.monotonic()>=deadline:raise RuntimeError(PORT_TIMEOUT)
+        # A single socket, closed before trying the next pair. The exit
+        # always goes first. Already installed profiles never call this.
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:
+            try:
+                s.bind((local,port(n)))
+                s.connect((gateway,53200+n))
+            except OSError:continue
+            if previous:
+                if missed==1 and report:report(previous)
+                if missed%5==0:time.sleep(min(_PAUSE,max(0,deadline-time.monotonic())))
+                if time.monotonic()>=deadline:raise RuntimeError(PORT_TIMEOUT)
+            nonce=secrets.token_bytes(16)
+            first=_round(s,key,n,nonce,bytes([previous])+bytes(15),_SIZES[0],deadline)
+            if first:
+                final=_round(s,key,n,nonce,first,_SIZES[1],deadline)
+                if final:return n,(nonce+final).hex()
+            previous=n
+            missed+=1
+    raise RuntimeError(NO_PAIR if missed else NO_SLOT)
+
 def service(n):return 'myproxy-exit-'+ident(n)+'.service'
 def net(n):return ip.ip_network(f'10.221.{n}.0/30')
 def init(n):
@@ -125,7 +265,7 @@ if __name__=='__main__':activate(int(sys.argv[2]),sys.argv[1])
 
 # Imported profiles are data. Never install a supplied wg-quick file, full Xray
 # configuration, DNS settings, shell hooks or routes on the ingress machine.
-import time,uuid,zlib
+import uuid,zlib
 from urllib.parse import parse_qsl,unquote,urljoin,urlsplit
 
 _MAX_SOURCE=4_000_000

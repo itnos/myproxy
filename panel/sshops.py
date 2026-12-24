@@ -7,6 +7,13 @@ logging.disable(logging.CRITICAL)
 here=Path(__file__).resolve().parent
 class BadKey(Exception):pass
 
+def log_ports(message):
+    # stdout is the controller RPC. Only local, fixed-format diagnostics
+    # belong in the service journal, never SSH output or credentials.
+    if sys.platform.startswith('linux'):
+        import syslog
+        syslog.syslog(syslog.LOG_INFO,'MyProxy · обратный IPv4 · '+message)
+
 def private_key(value,phrase):
     # Parse only in memory. Never try a rejected key or a public certificate as a password.
     value=value.strip()
@@ -52,10 +59,19 @@ def remote(tr,payload,sudo=False,timeout=380):
         chan.sendall(json.dumps(payload).encode())
         chan.shutdown_write()
         output=b''
+        progress='probe' in payload
         while len(output)<4096:
             piece=chan.recv(4096)
             if not piece:break
             output+=piece
+            if progress and b'\n' in output:
+                progress=False
+                line,_,rest=output.partition(b'\n')
+                match=re.fullmatch(rb'MP-RETRY ([1-9][0-9]{0,2})',line)
+                if match and int(match[1]) in payload['slots']:
+                    import exit_profile as E
+                    log_ports(E.retry_message(int(match[1])))
+                    output=rest
         if len(output)>2048 or chan.recv_exit_status()!=0:return None
         return json.loads(output)
 
@@ -106,7 +122,20 @@ def connect(req,connected=None):
             else:
                 payload['bin']={n:base64.b64encode((here/'bin'/n).read_bytes()).decode() for n in ('musl','awg','amneziawg-go')}
             payload['bootstrap']=bootstrap
-            data=remote(tr,payload,sudo=req['user']!='root')
+            if req['op']=='add' and 'peer4' in payload:
+                # Only after host key verification and login. The UDP path
+                # always connects the two VPS, even when SSH uses a relay.
+                import exit_profile as E
+                try:offer=E.PortOffer(payload['peer4'],address,payload['slots'],390)
+                except RuntimeError:return {'error':E.NO_SLOT}
+                try:
+                    data=remote(tr,{**payload,**offer.params()},sudo=req['user']!='root')
+                    if data is not None and data.get('error') in (E.NO_PAIR,E.NO_SLOT,E.PORT_TIMEOUT):
+                        log_ports(data['error'])
+                    if data is not None and 'error' not in data and not offer.confirmed(data.get('n'),data.pop('proof',None)):
+                        return {'error':'Выходной VPS не подтвердил обмен UDP. Проверьте установку перед повтором.'}
+                finally:offer.close()
+            else:data=remote(tr,payload,sudo=req['user']!='root')
             if data is None:
                 if req['op']=='move':return {'error':'Не удалось подтвердить переезд. Проверьте канал, адреса и права root или sudo -n на выходе.'}
                 return {'error':'Установка не завершилась. Проверьте root или sudo -n, TUN и наличие свободного канала.'}

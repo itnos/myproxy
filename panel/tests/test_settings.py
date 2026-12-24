@@ -580,7 +580,14 @@ def channel_tests(root,netparse):
             result=run('invite',**add)
             claim=dict(op='enroll',id=result['pending']['id'],token=result['token'],used=[5],
                        pub=public(key()),**{'from':add['host']})
-            assert C.run(claim)['node']==6
+            refused(C.run,claim)
+            with patch.object(P.E,'PortOffer') as ports:
+                trial=ports.return_value
+                trial.params.return_value=dict(slots=[6],probe='a'*64)
+                assert C.run(dict(claim,stage='ports'))['slots']==[6]
+                assert C.run(dict(claim,stage='join',slot=6,proof='b'*64))['node']==6
+                trial.confirmed.assert_called_once_with(6,'b'*64)
+                trial.close.assert_called_once()
             refused(run,'invite',**dict(add,name='IL-again'))
             refused(run,'transport_invite',id=1,mode='reverse4')
             for reverse in (True,False):

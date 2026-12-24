@@ -2,6 +2,7 @@
 import base64,hashlib,hmac,ipaddress as ip,json,re,secrets,socket,time,shlex
 from pathlib import Path
 import network as N
+import exit_profile as E
 from network import R,cmd,put
 
 class PairError(Exception):pass
@@ -48,7 +49,19 @@ def ipv6_command(peer):
     return ('(set -eu; umask 077; dir=$(mktemp -d); trap \'rm -f -- "$dir/ipv6.py"; rmdir -- "$dir"\' EXIT; '
             'cd "$dir"; wget -4 --https-only -T 15 -t 2 -nv -O ipv6.py '+shlex.quote(url)+'; '
             'echo "'+digest+'  ipv6.py" | sha256sum -c -; python3 -IB ipv6.py '+str(addr)+' --interactive)')
+# Access is serialized by the controller. The responder runs independently
+# and holds no panel lock while the exit waits for UDP replies.
+_trial=None
+def log_ports(message):
+    print('Обратный IPv4 · '+message,flush=True)
+
+def stop_trial():
+    global _trial
+    if _trial is not None:
+        _trial[1].close()
+        _trial=None
 def store(q):
+    stop_trial()
     f=N.ROOT/'pending.json'
     if q is None:f.unlink(missing_ok=True)
     else:put(f,json.dumps(q))
@@ -101,7 +114,7 @@ def invite(q,st,c):
     check(not p or p not in N.prefix_index(st),'Префикс уже используется.')
     candidates(st)
     secret=secrets.token_urlsafe(24)
-    d=dict(name=name,ip=addr,code=target,prefix=p,until=int(time.time())+600,id=secrets.token_hex(10),
+    d=dict(name=name,ip=addr,code=target,prefix=p,until=int(time.time())+600,id=secrets.token_hex(10),ports=True,
            digest=hashlib.sha256(secret.encode()).hexdigest())
     line=command('join',addr,d['id'])
     store(d)
@@ -160,16 +173,53 @@ def ingress(n,addr,transport,peer6=None):
         c.update(wan6=dev,v6=v6,peer6=peer6)
     return c
 def claim(q,st,c):
-    if 'stage' in q:return c.change_transport(q,st)
+    global _trial
+    stage=q.get('stage')
+    if stage in ('check','apply','status'):return c.change_transport(q,st)
+    req=q.copy()
+    if stage in ('ports','join','cancel_ports'):req.pop('stage')
+    if stage=='cancel_ports':
+        message={'no_reply':E.NO_PAIR,'occupied':E.NO_SLOT,'timeout':E.PORT_TIMEOUT,
+                 'cancel':'Проверка UDP остановлена до регистрации.'}
+        reason=req.pop('reason',None)
+        check(isinstance(reason,str) and reason in message,'Проверьте код завершения проверки.')
+    if stage=='join':
+        n=req.pop('slot',None)
+        proof=req.pop('proof',None)
     d=pending()
-    their_key=verify(q,d)
+    their_key=verify(req,d)
     check(not d.get('change'),'Этот код предназначен для смены подключения.')
     used=q.get('used')
     check(type(used) is list and len(used)<=220 and all(type(i) is int and 1<=i<=220 for i in used) and len(set(used))==len(used),'Неверный список сетей.')
-    n=next((i for i in candidates(st) if i not in used),None)
-    check(n is not None,'Не удалось выбрать общую свободную подсеть.')
+    identity=(d['id'],their_key,d['ip'],tuple(used))
+    if stage=='cancel_ports':
+        if _trial is not None and _trial[0]==identity:
+            log_ports(message[reason])
+            stop_trial()
+        return dict(ok=True)
     addr=c.netparse(d['ip'],address_scope(st,'reverse4'))
     check(not any(v['name'].lower()==d['name'].lower() for v in st['nodes'].values()),'Имя уже занято.')
+    if stage=='ports':
+        stop_trial()
+        slots=[i for i in candidates(st) if i not in used]
+        if not slots:return dict(slots=[])
+        local=route4(addr)[1]
+        try:offer=E.PortOffer(local,addr,slots,min(310,d['until']-time.time()),log_ports)
+        except RuntimeError:return dict(slots=[])
+        _trial=(identity,offer)
+        return offer.params()
+    if stage=='join':
+        check(_trial is not None and _trial[0]==identity and _trial[1].confirmed(n,proof),
+              'Проверка UDP не подтверждена. Повторите команду.')
+        stop_trial()
+        check(n not in used and n in candidates(st),'Проверенная пара уже занята. Повторите команду.')
+        log_ports(E.pair_message(n))
+    else:
+        # Only an outstanding invitation issued before the upgrade can use
+        # the old installer, and only until its original ten-minute expiry.
+        check(not d.get('ports') and _trial is None,'Обновите команду установки.')
+        n=next((i for i in candidates(st) if i not in used),None)
+        check(n is not None,E.NO_SLOT)
     check_slot(st,n)
     cfg=ingress(n,addr,'reverse4')
     private,pub=keypair()

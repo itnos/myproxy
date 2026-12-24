@@ -1,5 +1,5 @@
 """Interactive installer run by the owner on a foreign VPS."""
-import base64,getpass,http.client,ipaddress as ip,json,os,re,subprocess,sys,time
+import base64,getpass,http.client,ipaddress as ip,json,os,re,ssl,subprocess,sys,time
 from pathlib import Path
 import relay as R
 import exit_profile as E
@@ -11,8 +11,23 @@ def address(s):
     return str(a)
 
 def exchange(gateway,addr,ticket,pub,used,token,**extra):
-    conn=http.client.HTTPSConnection(gateway,443,source_address=(addr,0),timeout=80)
+    # A lost response to 'join' may mean the server is already registered.
+    # Retry only TCP/TLS establishment, never a request that could have run.
+    attempts={'ports':4,'join':4,'cancel_ports':1}.get(extra.get('stage'),1)
+    for i in range(attempts):
+        conn=http.client.HTTPSConnection(gateway,443,source_address=(addr,0),
+                                         timeout=5 if attempts>1 or extra.get('stage')=='cancel_ports' else 80)
+        try:
+            conn.connect()
+            break
+        except ssl.SSLCertVerificationError:
+            conn.close()
+            raise RuntimeError('Не удалось проверить сертификат HTTPS входного VPS.') from None
+        except OSError:
+            conn.close()
+            if i+1==attempts:raise RuntimeError('Нет связи по HTTPS с входным VPS на порту 443.') from None
     try:
+        if attempts>1:conn.sock.settimeout(80)
         body=json.dumps(dict(id=ticket,pub=pub,used=used,token=token,**extra))
         conn.request('POST','/api/enroll',body=body,headers={'Content-Type':'application/json','X-MP-Enroll':'1'})
         response=conn.getresponse()
@@ -21,9 +36,25 @@ def exchange(gateway,addr,ticket,pub,used,token,**extra):
         return json.loads(response.read(8192))
     finally:conn.close()
 def register(gateway,addr,ticket,pub,used,token):
-    result=exchange(gateway,addr,ticket,pub,used,token)
+    args=(gateway,addr,ticket,pub,used,token)
+    print('Проверяю доступ к панели по HTTPS…',flush=True)
+    offer=exchange(*args,stage='ports')
+    require(offer.get('slots'),E.NO_SLOT)
+    print('Проверяю обмен UDP в обе стороны…',flush=True)
+    try:
+        n,proof=E.choose_pair(addr,gateway,offer,used,lambda slot:print(E.retry_message(slot),flush=True))
+        require(n not in E.unavailable() and R.route('-4',gateway)[1]==addr,'Порт занят или изменился адрес выхода.')
+    except BaseException as e:
+        reason={E.NO_PAIR:'no_reply',E.NO_SLOT:'occupied',E.PORT_TIMEOUT:'timeout'}.get(str(e),'cancel')
+        try:exchange(*args,stage='cancel_ports',reason=reason)
+        except Exception:pass  # expiry also closes the temporary sockets
+        raise
+    print(E.pair_message(n),flush=True)
+    try:result=exchange(*args,stage='join',slot=n,proof=proof)
+    except (OSError,http.client.HTTPException,ValueError):
+        raise RuntimeError('Не получен ответ на регистрацию. Проверьте список серверов в панели перед повторной установкой.') from None
     require(result['ip']==addr and result['gateway']==gateway and result['fingerprint']==E.fingerprint(pub),'Проверьте параметры узла.')
-    require(type(result['node']) is int and result['node'] not in used,'Канал уже занят.')
+    require(type(result['node']) is int and result['node']==n,'Панель не подтвердила проверенную пару портов.')
     E.ident(result['node'])
     R.key(result['pub'])
     require(len(result['shared'].splitlines())==2,'Secrets')

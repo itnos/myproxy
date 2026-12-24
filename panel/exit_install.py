@@ -1,5 +1,5 @@
 """Remote bootstrap for a verified SSH server. Ignore existing profiles and allocate a fresh slot."""
-import base64,ipaddress,json,os,subprocess,sys,tempfile,types
+import base64,ipaddress,json,os,subprocess,sys,tempfile,time,types
 from pathlib import Path
 def check_ipv6(q):
     # Diagnostic only. This path runs without root and before sending tunnel keys or binaries.
@@ -63,9 +63,23 @@ def boot(q):
             M.move(M.address(q['gateway']),q['n'],q['transport'],q['peer'],q['owner'],verified_exit=M.address(q['exit']))
         return dict(moved=True)
     with E.lock(), tempfile.TemporaryDirectory() as tmp:
+        started=time.monotonic()
         E.deps()
         used=E.unavailable()
-        n=next(i for i in q['slots'] if i not in used)
+        proof={}
+        if 'peer4' in q:
+            # Do not send probes to any third party or probe from another address.
+            source=R.route('-4',q['peer4'])[1]
+            E.require(source==q['host'],'SSH address mismatch')
+            # One fixed progress line travels over SSH even if *all* UDP
+            # traffic is lost. The regular installer result remains JSON.
+            def progress(slot):print('MP-RETRY',slot,flush=True)
+            try:n,receipt=E.choose_pair(source,q['peer4'],q,used,progress,timeout=300-(time.monotonic()-started))
+            except RuntimeError as e:
+                if str(e) in (E.NO_PAIR,E.NO_SLOT,E.PORT_TIMEOUT):return dict(error=str(e))
+                raise
+            proof['proof']=receipt
+        else:n=next(i for i in q['slots'] if i not in used)
         c=E.config(n,'reverse4',q['peer4']) if 'peer4' in q else E.config(n,'ssh6',q['peer6'])
         E.require(q['host'] and q['host'] in (c['v4'],c.get('v6')),'SSH address mismatch')
         if 'expected' in q:E.require(q['expected']==[c['v4'],c['v6']],'Address changed')
@@ -77,7 +91,7 @@ def boot(q):
             files[name]=binary
         sk,pk=E.keypair(Path(tmp))
         E.install(n,c,sk,q['peerkey'],q['shared'],files)
-        return dict(n=n,v4=c['v4'],v6=c.get('v6'),pub=pk)
+        return dict(n=n,v4=c['v4'],v6=c.get('v6'),pub=pk,**proof)
 if 'payload' in globals():
     try:print(json.dumps(boot(payload)))
     except Exception:

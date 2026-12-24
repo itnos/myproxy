@@ -2015,8 +2015,8 @@
 		const body=openEditor('Добавить сервер','Способ подключения')
 		option('Импорт конфига или подписки','AmneziaWG, Xray или ссылка HTTPS',importServers,false,body)
 		option('IPv6 через SSH','Подойдёт IPv4 или IPv6. Перед установкой MyProxy проверит доступность входного сервера по IPv6.',()=>serverForm(false),false,body)
-		option('Обратное подключение по IPv4 через SSH','MyProxy установит туннель по SSH. Выходной VPS сам подключится к входному по UDP.',()=>serverForm(false,{reverse4:true}),false,body)
-		if(!db.pending)option('Обратное подключение по приглашению','Запустите команду из GitHub на выходном VPS. Нужны HTTPS и двусторонний обмен UDP.',()=>serverForm(true),false,body)
+		option('Обратное подключение по IPv4 через SSH','При установке MyProxy подберёт пару портов и проверит обмен UDP в обе стороны.',()=>serverForm(false,{reverse4:true}),false,body)
+		if(!db.pending)option('Обратное подключение по приглашению','Запустите команду на выходном VPS. Нужен доступ к панели по HTTPS. Порты UDP подберутся автоматически.',()=>serverForm(true),false,body)
 		else body.append(txt('Сначала завершите приглашение для '+db.pending.name+' или отзовите его в списке серверов.'))
 		editorActions.append(bt('Отмена',closeEditor,'mp-editor-cancel'))
 	}
@@ -2495,7 +2495,7 @@
 				await load(second?'Второй канал добавлен. Для автоматического резерва выберите оба канала в нужном выходе.':
 					'Сервер добавлен. Проверьте IP выхода перед назначением маршрутов.')
 				if(second)el('servers').querySelector('[data-server="'+answer.added+'"]')?.scrollIntoView({block:'nearest'})
-			},reverse4?'Настраиваю обратное подключение…':'Проверяю IPv6. При успехе начнётся установка…')
+			},reverse4?'Подбираю порты UDP и настраиваю обратное подключение…':'Проверяю IPv6. При успехе начнётся установка…')
 		}
 	}
 	function sshKind(kind){return ({password:'пароль',key:'ключ',certificate:'ключ и сертификат'})[kind]||'доступ'}

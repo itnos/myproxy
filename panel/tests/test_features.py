@@ -49,7 +49,13 @@ def main(d):
     denied(C.run,dict(claim,token='0'*32))
     denied(C.run,dict(claim,**{'from':'1.1.1.1'}))
     denied(C.run,dict(claim,id='expired'))
-    res=C.run(claim)
+    denied(C.run,claim)
+    with patch.object(P.E,'PortOffer') as ports:
+        ports.return_value.params.return_value=dict(slots=[2],probe='0'*64)
+        assert C.run(dict(claim,stage='ports'))['slots']==[2]
+        res=C.run(dict(claim,stage='join',slot=2,proof='b'*64))
+        ports.return_value.confirmed.assert_called_once_with(2,'b'*64)
+        ports.return_value.close.assert_called_once()
     denied(C.run,claim)
     assert res['node']==2 and not N.gateways(N.settings()) and not P.pending()
     assert 'Endpoint' not in (N.path(2)/'link.conf').read_text()

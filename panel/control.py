@@ -900,6 +900,8 @@ def add(request):
                 and netparse(request['host'],scope) in (v4,v6),'Проверьте адреса сервера.')
         n=data['n']
         require(type(n) is int and n in slots and str(n) not in st['nodes'],'Неверный номер канала.')
+        if reverse:require(n in P.candidates(st),'Проверенный порт или подсеть уже заняты. Проверьте установку на выходном VPS.')
+        if reverse:P.log_ports(E.pair_message(n))
         cfg=P.ingress(n,v4,mode,v6)
         if reverse:require(cfg['v4']==peer['peer4'],'Проверьте исходный IPv4.')
         else:require(cfg['v6']==local6,'Проверьте исходный IPv6.')

@@ -9,13 +9,17 @@ from pathlib import Path
 if not __debug__: raise SystemExit('Assertions required')
 base=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(base))
-import relay as R
+import relay as R, exit_profile as E
 from relay import cmd,put
 
 def nsid(which,pid='self'):
     return os.readlink(f'/proc/{pid}/ns/{which}')
 def offline(prefix):
-    return [d['ifname'] for d in json.loads(cmd(*prefix,'ip','-j','link'))]==['lo']
+    links=json.loads(cmd(*prefix,'ip','-j','addr'))
+    # Some kernels precreate dormant tunnel devices in each new namespace.
+    return (any(d['ifname']=='lo' for d in links) and
+            all(d['ifname']=='lo' or (d['operstate']=='DOWN' and not d['addr_info']) for d in links)
+            and not any(cmd(*prefix,'ip',family,'route','show','default') for family in ('-4','-6')))
 assert nsid('net')!=nsid('net',1) and nsid('mnt')!=nsid('mnt',1) and offline([])
 assert not any('shared:' in line.split(' - ')[0] for line in Path('/proc/self/mountinfo').read_text().splitlines() if line.split()[4]=='/')
 cmd('mount','--make-rprivate','/')
@@ -69,19 +73,21 @@ try:
     cmd(*out,'nft','-f','-',data="""table ip lab_nat {
       chain post {
         type nat hook postrouting priority srcnat; policy accept;
-        iifname "elab" oifname "wan" ip saddr 10.221.225.1 snat to 198.51.100.1
+        iifname "elab" oifname "wan" ip saddr 10.221.48.1 snat to 198.51.100.1
       }
     }
     """)
     # The ingress may only reply to UDP flows already initiated from the exit.
     cmd('nft','-f','-',data="""table ip ingress_test {
       counter from_peer {}
+      counter lost_replies {}
       chain observe {
         type filter hook input priority filter; policy accept;
-        iifname "under1" udp sport 51910 udp dport 53518 counter name from_peer
+        iifname "under1" udp sport 54048 udp dport 53248 counter name from_peer
       }
       chain restrict {
         type filter hook output priority filter; policy accept;
+        oifname "under1" udp sport 53208 udp dport 54008 counter name lost_replies drop
         oifname "under1" meta l4proto udp ct state established counter accept
         oifname "under1" meta l4proto udp counter drop
       }
@@ -93,6 +99,22 @@ try:
         except PermissionError:pass
     assert 'counter packets 1 ' in cmd('nft','list','chain','ip','ingress_test','restrict')
     line('PASS unsolicited outbound UDP blocked at ingress')
+    events=[]
+    offer=E.PortOffer('192.0.2.1','192.0.2.2',[8,48,62],90,events.append)
+    try:
+        before=time.monotonic()
+        n,proof=json.loads(cmd(*out,sys.executable,'-B','-c',"""
+import sys,json
+sys.path.insert(0,sys.argv[1])
+import exit_profile as E
+print(json.dumps(E.choose_pair('192.0.2.2','192.0.2.1',json.load(sys.stdin),[])))
+""",base,data=json.dumps(offer.params()),masked=True))
+        assert time.monotonic()-before>=sum(E._WAITS)
+        assert n==48 and offer.confirmed(n,proof) and events==[E.retry_message(8)]
+    finally:offer.close()
+    lost=cmd('nft','list','counter','ip','ingress_test','lost_replies')
+    assert 'packets '+str(len(E._WAITS))+' ' in lost,lost
+    line('PASS first pair one-way, retries paced, second pair confirmed in both directions')
     with tempfile.TemporaryDirectory(dir='/run') as folder:
         paths=[Path(folder)/d for d in ('in','exit')]
         pubs=[]
@@ -104,17 +126,32 @@ try:
         shared=''.join(base64.b64encode(secrets.token_bytes(32)).decode()+'\n' for _ in range(2))
         for i,path in enumerate(paths):
             R.D=path
-            config=dict(role=('ru','eu')[i],port=(53518,51910)[i],other='10.221.225.'+str(2-i),transport='reverse4',peer4='192.0.2.'+str(2-i),peerport=(51910,53518)[i])
+            config=dict(role=('ru','eu')[i],port=(53248,54048)[i],other='10.221.48.'+str(2-i),transport='reverse4',peer4='192.0.2.'+str(2-i),peerport=(54048,53248)[i])
             cfg=R.render(config,pubs[1-i],shared)
             assert ('Endpoint = ' in cfg)==bool(i) and ('PersistentKeepalive' in cfg)==bool(i)
             put(path/'lab.conf',cfg)
-        tun(ru,'rlab','10.221.225.1',paths[0]/'lab.conf')
+        tun(ru,'rlab','10.221.48.1',paths[0]/'lab.conf')
         assert endpoint()=='(none)'
         line('PASS ingress has no configured address for the exit peer')
-        tun(out,'elab','10.221.225.2',paths[1]/'lab.conf')
-        # A startup connectivity check at the foreign node initiates the tunnel.
-        cmd(*out,'ping','-4','-n','-I','elab','-c','3','-W','2','10.221.225.1')
-        assert endpoint()=='192.0.2.2:51910'
+        tun(out,'elab','10.221.48.2',paths[1]/'lab.conf')
+        # Model both directions of the installer's startup ping. An unanswered
+        # datagram can trigger a separate keepalive from the receiving peer.
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as recv:
+            recv.bind(('10.221.48.1',41010))
+            recv.settimeout(6)
+            echo=sp.Popen(out+[sys.executable,'-B','-c',"""
+import socket
+with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as send:
+    send.bind(('10.221.48.2',41011))
+    send.settimeout(8)
+    send.sendto(b'reverse4'*160,('10.221.48.1',41010))
+    assert send.recvfrom(1500)==(b'reply'*256,('10.221.48.1',41010))
+"""])
+            procs.append(echo)
+            assert recv.recvfrom(1500)==(b'reverse4'*160,('10.221.48.2',41011))
+            recv.sendto(b'reply'*256,('10.221.48.2',41011))
+            assert echo.wait(timeout=9)==0
+        assert endpoint()=='192.0.2.2:54048'
         assert int(cmd(*awg,'show','rlab','latest-handshakes').split()[-1])>0
         line('PASS exit initiated over IPv4, ingress learned the authenticated peer endpoint')
         def from_peer():
@@ -126,7 +163,7 @@ try:
         idle_packets=from_peer()-before
         assert idle_packets>0
         line('PASS packets from exit during 30s of application idle time: '+str(idle_packets))
-        cmd('ip','route','add','198.51.100.2/32','dev','rlab','src','10.221.225.1')
+        cmd('ip','route','add','198.51.100.2/32','dev','rlab','src','10.221.48.1')
         cmd('ip','route','add','unreachable','198.51.100.2/32','metric','500')
         cmd('ip','route','add','198.51.100.2/32','via','192.0.2.2','dev','under1','metric','900')
         assert 'dev rlab' in cmd('ip','route','get','198.51.100.2')

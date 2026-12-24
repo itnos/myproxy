@@ -70,6 +70,18 @@ class PublicRequests(unittest.TestCase):
             rpc.return_value=({'ok':True},200)
             self.assertEqual(self.post('enroll',self.join,json=self.packet).status_code,200)
             rpc.assert_called_once_with({**self.packet,'op':'enroll','from':self.join['X-Real-IP']})
+    def test_ports_envelope(self):
+        with patch.object(W,'send_control') as rpc:
+            ok=dict(stage='join',slot=33,proof='a'*64)
+            for extra in ({'stage':'ports','slot':33},{'stage':'cancel_ports','v6':''},{'stage':'cancel_ports','reason':'x'},
+                          {'stage':'join'},dict(ok,slot=True),dict(ok,slot=0),dict(ok,slot=221),
+                          dict(ok,proof='a'*63),dict(ok,proof='x'*64),dict(ok,proof=None),dict(ok,host='127.0.0.1')):
+                self.assertEqual(self.post('enroll',self.join,json={**self.packet,**extra}).status_code,403)
+            rpc.assert_not_called()
+            rpc.return_value=({'ok':True},200)
+            for extra in ({'stage':'ports'},{'stage':'cancel_ports','reason':'no_reply'},ok):
+                self.assertEqual(self.post('enroll',self.join,json={**self.packet,**extra}).status_code,200)
+                rpc.assert_called_with({**self.packet,**extra,'op':'enroll','from':self.join['X-Real-IP']})
     def test_invitation(self):
         q=W.enrollment(self.packet,self.join['X-Real-IP'])
         d=dict(ip=q['from'],id=q['id'],until=time.time()+300,

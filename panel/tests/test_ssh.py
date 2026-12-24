@@ -3,7 +3,7 @@ import sys, json, socket, threading, secrets, hashlib, base64
 from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-import sshops as S, relay
+import sshops as S, relay, exit_profile as E, control as C
 from cryptography.hazmat.primitives.asymmetric import ed25519,rsa,ec
 from cryptography.hazmat.primitives import serialization as ser
 P=S.paramiko
@@ -72,7 +72,16 @@ def accept(sock):
                 continue
             assert all(hashlib.sha256(base64.b64decode(data['bin'][n])).hexdigest()==h for n,h in relay.HASH.items())
             assert 'E.install' in data['bootstrap'] and 'def install(' in data['profile']
-            chan.sendall(b'{"ok": true}\n')
+            answer=dict(ok=True)
+            if 'peer4' in data:
+                assert data['host']==data['peer4']=='127.0.0.1'
+                def progress(slot):
+                    chan.sendall(b'MP-RE')
+                    chan.sendall(('TRY '+str(slot)+'\n').encode())
+                n,proof=E.choose_pair(data['host'],data['peer4'],data,[],progress)
+                assert n==48
+                answer.update(n=n,proof=proof)
+            chan.sendall(json.dumps(answer).encode())
             chan.send_exit_status(0);chan.shutdown_write();chan.close()
             t.join(3)
 with socket.socket() as s:
@@ -89,7 +98,27 @@ with socket.socket() as s:
     req.update(fingerprint=fp,occupied=['9.9.9.9'])
     assert S.connect(dict(req))['ok'] and len(authenticated)==1
     assert S.connect(dict(req,password=password,payload={'peer6':'2606:4700:4700::2'},allowUnverified=True))=={'ipv6':'missing_gateway'}
-    assert via(dict(req,payload={'peer4':'192.0.2.1'}))['ok']
+    reply=E.PortOffer._reply
+    # The first eligible relay cannot connect. The second supplies a real
+    # SSH stream. The UDP handshake must still happen between the two peers.
+    order=[]
+    st=dict(dnsOrder=[1,2,3,4],nodes={'1':dict(name='off',disabled=True),
+            '2':dict(name='self'),'3':dict(name='offline'),'4':dict(name='fallback')})
+    def dial(state,n,host,port,timeout):
+        order.append(n)
+        if n==3:raise TimeoutError()
+        assert n==4 and host=='127.0.0.1'
+        return socket.create_connection((host,port),timeout=timeout)
+    def attempt(request,stream):
+        with patch.object(socket,'create_connection',side_effect=AssertionError('direct SSH fallback')):
+            return S.connect(request,stream)
+    with patch.object(S,'log_ports') as report,patch.object(E.PortOffer,'_reply',
+            lambda o,n,s,r:None if n==8 else reply(o,n,s,r)),patch.object(C.N,'settings',return_value=st), \
+            patch.object(C,'service_socket',side_effect=dial),patch.object(C,'ssh_attempt',side_effect=attempt):
+        result=C.user_ssh(dict(req,via='auto',exclude=[2],payload={'peer4':'127.0.0.1','slots':[8,48]}))
+        report.assert_called_once_with(E.retry_message(8))
+        assert order==[3,4] and result['viaName']=='fallback'
+    assert result['ok'] and result['n']==48 and 'proof' not in result
     req.update(op='check',password=text,keyPass=phrase)
     assert via(dict(req))==dict(kind='key') and authenticated[-1]=='key'
     req.update(op='move',payload={'n':1})
