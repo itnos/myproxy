@@ -1095,7 +1095,7 @@ def route_plan(data,st,c,*,local):
         if not local:check(n in places and n not in ids.values(),'Нет свободного места для исходной подсети.')
         ids[oldn]=n
         name=row['name']
-        check(re.fullmatch(r'[A-Za-zА-Яа-яЁё0-9 _.-]{1,32}',name),'Недопустимое имя сервера.')
+        check(P.valid_server_name(name),'Недопустимое имя сервера.')
         check(name.strip() and name.lower() not in names,'Проверьте имена серверов.')
         names.add(name.lower())
         mode=row.get('transport','ssh6')

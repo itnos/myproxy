@@ -133,6 +133,9 @@ def pinned(request,st):
     if 'via' in request:
         require(request.get('rev')==st['rev'],'Настройки изменились. Повторите проверку SSH.')
         result['via']=T.validate_path(st,request['via'])
+        if result['via']=='auto':
+            # Do not try the VPS itself as a relay for its second channel.
+            result['exclude']=[int(k) for k,node in st['nodes'].items() if node['ip']==host]
     return result
 def ssh_login(q):
     value=q.pop('credential',q.pop('password',''))
@@ -769,9 +772,32 @@ def ipv6_issue(request,status):
                        'invalid_source','no_reply','no_ping','check_failed'),'Не удалось проверить IPv6.')
     return {'ipv6':{'status':status}}
 
+def channel_request(q,st):
+    """Use a saved login only on its own VPS and with its original SSH host key."""
+    require(set(q)=={'op','rev','id','owner','name','code','reverse4','via','remember','keyPass','allowUnverified'}
+            and type(q['id']) is int and q['id']>0 and type(q['reverse4']) is bool
+            and isinstance(q['name'],str) and isinstance(q['keyPass'],str),'Проверьте параметры второго канала.')
+    source=st['nodes'].get(str(q['id']))
+    mode='reverse4' if q['reverse4'] else 'ssh6'
+    require(q['rev']==st['rev'] and source and source.get('ownerKey') and source['ownerKey']==q['owner']
+            and P.parallel(source,mode),
+            'Исходное подключение изменилось. Откройте сервер заново.')
+    require('sshAccess' in source,'На этом VPS нет сохранённого доступа SSH. Введите его вручную.')
+    via=T.validate_path(st,q['via'],[q['id']])
+    entry=T.open_ssh(source)
+    require(bool(q['keyPass'])==entry['locked'],'Проверьте пароль закрытого ключа SSH.')
+    # SSH may originally have used IPv6. The public IPv4 is bound to the
+    # encrypted record too, and sshops checks the pin before authenticating.
+    return dict(op='add',rev=st['rev'],host=source['ip'],port=entry['port'],user=entry['user'],
+                fingerprint=entry['fingerprint'],credential=entry['secret'],keyPass=q['keyPass'],
+                name=q['name'],code=q['code'],via=via,remember=q['remember'],reverse4=q['reverse4'],
+                checkIPv6=not q['reverse4'],allowUnverified=q['allowUnverified'])
+
 def add(request):
     with lock:
         st=N.settings()
+        if request['op']=='channel_add':
+            request=channel_request(request,st)
         reverse=request.get('reverse4',False)
         require(type(reverse) is bool,'Проверьте способ подключения.')
         mode='reverse4' if reverse else 'ssh6'
@@ -781,7 +807,7 @@ def add(request):
         ssh=pinned(request,st)
         pending=P.pending()
         if pending:
-            require(not (reverse and pending['ip']==ssh['host']) and
+            require(not (pending.get('change','reverse4')==mode and pending['ip']==ssh['host']) and
                     pending['name'].lower()!=request['name'].strip().lower(),
                     'Сначала завершите подключение по коду или отзовите код.')
         if reverse:
@@ -790,7 +816,7 @@ def add(request):
             peer=dict(peer4=P.route4(ssh['host'])[1])
         else:peer=dict(peer6=local6)
         title=request['name'].strip()
-        require(re.fullmatch(r'[A-Za-zА-Яа-яЁё0-9 _.-]{1,32}',title) and all(x['name'].lower()!=title.lower() for x in st['nodes'].values()),'Укажите уникальное имя сервера.')
+        require(P.valid_server_name(title) and all(x['name'].lower()!=title.lower() for x in st['nodes'].values()),'Укажите уникальное имя сервера.')
         target=code(request['code'])
         p=prefix(request['prefix']) if request.get('prefix') else None
         require(not p or p not in N.prefix_index(st),'Этот префикс уже используется.')
@@ -1387,8 +1413,8 @@ def edit_server(st,n,q):
     require(set(q)=={'op','rev','id','name','code'} and isinstance(q['name'],str),
             'Укажите имя и страну сервера.')
     name=q['name'].strip()
-    require(re.fullmatch(r'[A-Za-zА-Яа-яЁё0-9 _.-]{1,32}',name),
-            'Для имени используйте до 32 букв, цифры, пробел, точку, дефис или подчёркивание.')
+    require(P.valid_server_name(name),
+            'До 32 символов. Разрешены буквы, цифры, пробел, точка, дефис, подчёркивание и круглые скобки.')
     region=code(q['code'])
     row=st['nodes'][str(n)]
     if name!=row['name']:
@@ -1952,7 +1978,7 @@ def outbound_action(q):
                     all(isinstance(v,str) for v in item.values()),'Проверьте выбранные серверы.')
             uid=item['uid'];name=item['name'].strip()
             require(uid in records and uid not in taken,'Этот профиль уже добавлен или отсутствует в списке.')
-            require(re.fullmatch(r'[A-Za-zА-Яа-яЁё0-9 _.-]{1,32}',name) and name.lower() not in names,
+            require(P.valid_server_name(name) and name.lower() not in names,
                     'Проверьте имя сервера. Имена должны отличаться.')
             taken.add(uid);names.add(name.lower())
             rec=records[uid]
@@ -2787,7 +2813,7 @@ def run(q):
             if roster and roster[0]==st['rev'] and time.monotonic()-roster[1]<35:
                 result['clientsAt'],result['clientStats']=N.client_stats(roster[2],result['observedAt'])
         return result
-    if op in I.KEENETIC_OPS or op in I.OUTBOUND_REPAIR or op in ('outbound_preview','outbound_lookup','outbound_path','outbound_add','outbound_refresh','xray_save','xray_remove','xray_link','xray_original','xray_pause','xray_resume','xray_test','xray_rotate','add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','update_check','update_install','addresses','domains','domain_preview','route_probe','settings_restore','restore'):
+    if op in I.KEENETIC_OPS or op in I.OUTBOUND_REPAIR or op in ('outbound_preview','outbound_lookup','outbound_path','outbound_add','outbound_refresh','xray_save','xray_remove','xray_link','xray_original','xray_pause','xray_resume','xray_test','xray_rotate','add','channel_add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','update_check','update_install','addresses','domains','domain_preview','route_probe','settings_restore','restore'):
         reserve_operation(op)
         notify_routers=False
         try:

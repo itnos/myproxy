@@ -574,7 +574,7 @@ def channel_tests(root,netparse):
         assert N.settings()==before and all((N.path(1)/f).read_bytes()==data for f,data in original.items())
         assert not P.pending() and not T.journal().exists()
         print('PASS IPv6 -> reverse IPv4 -> IPv6, binding, replay, lost reply and failed probe rollback')
-        add=dict(host='1.1.1.1',name='IL-IPv4',code='IL')
+        add=dict(host='1.1.1.1',name='IL (IPv4)',code='IL')
         sk=key()
         with patch.object(P,'candidates',return_value=[5,6]),patch.object(P,'keypair',return_value=(sk,public(sk))):
             result=run('invite',**add)
@@ -597,7 +597,7 @@ def channel_tests(root,netparse):
                 with patch.object(C,'user_ssh',return_value=account):
                     args=dict(host=host,port=22,reverse4=mode=='reverse4')
                     run('fingerprint',**args)
-                    assert run('add',name='new'+str(n),code='IL',user='root',credential='fixture',
+                    assert run('add',name='new ('+str(n)+')',code='IL',user='root',credential='fixture',
                                fingerprint='SHA256:'+key()[:-1],**args)['added']==n
         paired=N.settings()
         paired.update(default='chain:1,6',rules={'WORK':'chain:3,5@180'})
@@ -619,7 +619,102 @@ def channel_tests(root,netparse):
             refused(T.route_plan,invalid,paired,C,local=True)
         print('PASS simultaneous native tunnels, SSH, invitation, duplicate guards, JSON/encrypted restore and migration')
 
+def saved_channels(root,netparse):
+    original,events,_,_=fixture(root)
+    C.netparse=netparse
+    N.BASE=Path(__file__).resolve().parents[1]
+    def run(op,**kwargs):return C.run(dict(op=op,rev=N.settings()['rev'],**kwargs))
+    def command(*args,**kw):
+        assert args==('ip','-j','addr')
+        return '[{"addr_info":[{"local":"8.8.8.8"}]}]'
+    pin='SHA256:'+key()[:-1]
+    unlock=secrets.token_hex(12)
+    original['next']=41
+    for k,kind in [('1','password'),('3','key')]:
+        row=original['nodes'][k]
+        T.store_ssh(row,dict(user='deploy',port=2222,kind=kind,host=row['v6'] or row['ip'],
+                    fingerprint=pin,locked=kind=='key',secret=secrets.token_hex(27)))
+    T.set_path(original,'ssh:1',[3,4])
+    N.save(original)
+    original=N.settings()
+    def channel(n):
+        source=original['nodes'][str(n)]
+        return dict(id=n,owner=source['ownerKey'],reverse4=n==1,code='IL',name='Тест (IPv4)' if n==1 else 'Тест (IPv6)',
+                    keyPass='' if n==1 else unlock,via=[4,3] if n==1 else 'auto',remember=True,allowUnverified=False)
+    keys=T.link_keys(original)
+    def pair():
+        sk=key()
+        return sk,public(sk)
+    with patch.object(C,'cmd',side_effect=command),patch.object(C,'ingress6',return_value='2606:4700:4700::1001'),\
+         patch.object(P,'candidates',return_value=[5,6]),patch.object(P,'keypair',side_effect=pair),\
+         patch.object(C,'user_ssh') as send,patch.object(N,'apply',side_effect=AssertionError('Changed routing')):
+        for bad in (dict(id=True),dict(id=4,owner=original['nodes']['4']['ownerKey']),dict(id=123),dict(owner='other'),
+                    dict(host='1.0.0.1'),dict(port=23),dict(user='root'),dict(credential='other'),dict(fingerprint=pin),
+                    dict(keyPass='test'),dict(via=[1]),dict(via=[]),dict(reverse4=False),dict(reverse4=1),
+                    dict(allowUnverified=True),dict(name='bad/name'),dict(name='IL-01'),dict(name='x'*33)):
+            refused(run,'channel_add',**dict(channel(1),**bad))
+        refused(run,'channel_add',**dict(channel(3),keyPass=''))
+        refused(C.run,dict(channel(1),op='channel_add',rev=original['rev']-1))
+        send.assert_not_called()
+        send.side_effect=C.Reject('SSH pin mismatch')
+        refused(run,'channel_add',**channel(1))
+        assert N.settings()==original and not events
+        send.side_effect=None
+        for n,target in [(1,5),(3,6)]:
+            source=original['nodes'][str(n)]
+            entry=T.open_ssh(source)
+            if n==3:
+                before=N.settings()
+                send.return_value=dict(ipv6='missing_gateway')
+                assert run('channel_add',**channel(n))==dict(ipv6=dict(status='missing_gateway'))
+                assert N.settings()==before
+            send.return_value=dict(n=target,v4=source['ip'],v6='2606:4700:4700::9999' if n==3 else None,
+                                   pub=public(key()),kind=entry['kind'])
+            assert run('channel_add',**channel(n))=={'added':target}
+            sent=send.call_args.args[0]
+            assert sent['op']=='add' and sent['host']==source['ip'] and sent['port']==2222 and sent['user']=='deploy'
+            assert sent['fingerprint']==pin and sent['password']==entry['secret'] and sent['keyPass']==channel(n)['keyPass']
+            assert sent['via']==channel(n)['via']
+            if sent['via']=='auto':assert sent['exclude']==[n]
+            assert ('peer4' in sent['payload'])==(n==1) and ('peer6' in sent['payload'])==(n==3)
+            assert all(value not in str(sent['payload']) for value in (entry['secret'],unlock))
+            state=N.settings()
+            new=state['nodes'][str(target)]
+            assert new['transport']!=source['transport'] and new['ip']==source['ip'] and new['ownerKey']!=source['ownerKey']
+            assert new['sshAccess']['box']!=source['sshAccess']['box'] and T.open_ssh(new)==dict(entry,host=source['ip'])
+            assert entry['secret'] not in N.CONF.read_text() and unlock not in N.CONF.read_text()
+            assert T.path_for(state,'ssh:'+str(target))==channel(n)['via']
+            assert state['nodes'][str(n)]==source and T.link_keys(state)[str(n)]==keys[str(n)]
+            assert all(state[k]==original[k] for k in ('rules','default'))
+            assert N.server_numbers(state)[target]==41+(target-5)
+            send.reset_mock()
+            refused(run,'channel_add',**dict(channel(n),name='Повтор'))
+            send.assert_not_called()
+        assert T.path_for(N.settings(),'ssh:1')==[3,4]
+        run('server_edit',id=1,code='IL',name='Израиль (IPv6)')
+        for invalid in ('A/B','A;B','A(B)<x>','z'*33):refused(run,'server_edit',id=1,code='IL',name=invalid)
+        state=N.settings()
+        with patch.object(N,'status',return_value=1),patch.object(P,'command',return_value='ok'),\
+             patch.object(C.I,'endpoint',return_value=None),patch.object(C.U,'status',return_value={}):
+            view=json.dumps(run('state'))
+        assert all(x not in view for x in (unlock,'sshAccess',T.open_ssh(state['nodes']['5'])['secret']))
+        for fmt in (dict(format='json'),dict(phrase=secrets.token_urlsafe(24))):
+            archive=run('export',**fmt)['archive']
+            data=T.read_archive(dict(archive=archive,**fmt))
+            assert unlock not in str(data)
+            fresh,_=T.route_plan(data,state,C,local=True)
+            T.restore_ssh(data,fresh,data['ssh'])
+            for k in ('1','3','5','6'):
+                assert T.open_ssh(fresh['nodes'][k])==T.open_ssh(state['nodes'][k])
+                assert fresh['nodes'][k]['name']==state['nodes'][k]['name']
+                assert T.path_for(fresh,'ssh:'+k)==T.path_for(state,'ssh:'+k)
+        run('ssh_forget',id=1,confirm=state['nodes']['1']['name'])
+        assert T.open_ssh(N.settings()['nodes']['5'])==T.open_ssh(state['nodes']['5'])
+    print('PASS saved SSH channels in both directions, pin, locked key, independent paths, backup and name validation')
+
 if __name__=='__main__':
+    with tempfile.TemporaryDirectory() as d,patch('subprocess.run',side_effect=AssertionError('External command')):
+        saved_channels(Path(d),C.netparse)
     with tempfile.TemporaryDirectory() as d,patch('subprocess.run',side_effect=AssertionError('External command')):
         channel_tests(Path(d),C.netparse)
     with tempfile.TemporaryDirectory() as d,patch('subprocess.run',side_effect=AssertionError('External command')):

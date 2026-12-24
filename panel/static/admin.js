@@ -1193,6 +1193,16 @@
 		}
 		preview()
 	}
+	// Group only the displayed rows. DNS, service paths and exit priority keep their own order.
+	function serverRowsByAddress(){
+		const groups=new Map()
+		for(const entry of Object.entries(db.nodes)){
+			const address=entry[1].ip||entry[0]
+			if(!groups.has(address))groups.set(address,[])
+			groups.get(address).push(entry)
+		}
+		return groups.values()
+	}
 	function renderServers(){
 		if(!Object.hasOwn(db.nodes,selectedRow.server))selectedRow.server=null
 		const servers=el('servers');servers.replaceChildren()
@@ -1216,7 +1226,23 @@
 			head.append(traffic)
 			servers.append(head)
 		}
-		for(const [key,s] of Object.entries(db.nodes)){
+		for(const group of serverRowsByAddress()){
+			let list=servers
+			if(group.length>1){
+				// A new channel can reuse a lower interface slot than the original.
+				group.sort(([a,x],[b,y])=>(x.serverNumber??+a)-(y.serverNumber??+b))
+				const block=make('div','mp-ip-group')
+				block.setAttribute('role','group')
+				const ip=group[0][1].ip
+				block.setAttribute('aria-label',(group.some(([,s])=>s.imported)?'Подключения с общим IP ':'Подключения к VPS ')+ip)
+				list=make('div','mp-ip-channels')
+				block.append(list)
+				servers.append(block)
+			}
+			for(const [key,s] of group)appendServer(list,key,s)
+		}
+		if(!Object.keys(db.nodes).length)servers.append(txt('Добавьте сервер по SSH, из конфига или подписки.'))
+		function appendServer(list,key,s){
 			const n=Number(key), off=!!s.disabled
 			const line=make('div','mp-srow')
 			line.dataset.server=key
@@ -1369,14 +1395,15 @@
 			if(s.subscription)acts.append(bt('Восстановить подключение',()=>repairSubscription(n),'mp-switch'),
 				bt('Способ загрузки подписки',()=>subscriptionPath(n),'mp-switch'))
 			acts.append(bt('Изменить имя и страну',()=>editServer(n),'mp-switch'))
+			if(!s.imported&&s.ip&&['ssh6','reverse4'].includes(s.transport||'ssh6')&&!otherChannel(s))
+				acts.append(bt('Добавить '+secondLabel(s),()=>secondChannel(n),'mp-switch'))
 			if(n&&!s.imported&&s.ownerKey&&s.externalPort===54000+n)acts.append(bt('Способ подключения',()=>connectionMode(n),'mp-switch'))
 			if(n&&!s.imported&&s.sshHosts?.length)acts.append(bt(s.ssh?'SSH · '+sshKind(s.ssh.kind):'SSH',()=>sshSettings(n),'mp-switch'))
 			if(s.move)acts.append(bt('Переезд',()=>moveExit(n)))
 			acts.append(bt('Удалить',()=>remove(n),'mp-danger'))
 			drawer.append(meta,acts)
-			line.append(drawer);servers.append(line)
+			line.append(drawer);list.append(line)
 		}
-		if(!Object.keys(db.nodes).length)servers.append(txt('Добавьте сервер по SSH, из конфига или подписки.'))
 	}
 	async function load(msg,keepPosition=false){db=await api({op:'state'});render(msg,keepPosition)}
 	const updating=u=>u&&['queued','running'].includes(u.phase)
@@ -1890,25 +1917,42 @@
 	}
 	const clock=t=>new Date(t*1000).toLocaleTimeString('ru-RU')
 	const revoke=p=>change({op:'revoke',id:p.id},'Приглашение закрыто.')
+	const secondLabel=s=>s.transport==='reverse4'?'IPv6':'обратный IPv4'
+	const otherChannel=s=>Object.values(db.nodes).find(v=>!v.imported&&v.ip===s.ip&&
+		(v.transport||'ssh6')===(s.transport==='reverse4'?'ssh6':'reverse4'))
+	function channelName(s){
+		const version=s.transport==='reverse4'?'IPv6':'IPv4'
+		const base=s.name.replace(/(?:^|\s+)(?:\(IPv[46]\)|IPv[46])$/i,'').trim()||'VPS'
+		const taken=new Set(Object.values(db.nodes).map(v=>v.name.toLowerCase()))
+		if(db.pending)taken.add(db.pending.name.toLowerCase())
+		for(let i=1;;i++){
+			const suffix=' ('+version+')'+(i===1?'':' '+i)
+			const name=base.slice(0,32-suffix.length).trimEnd()+suffix
+			if(!taken.has(name.toLowerCase()))return name
+		}
+	}
+	function secondChannel(id,invite=false){
+		const s=db.nodes[id]
+		serverForm(invite,{sourceId:id,owner:s.ownerKey,host:s.ip,name:channelName(s),code:s.code,
+			reverse4:s.transport!=='reverse4',port:s.ssh?.port,user:s.ssh?.user,via:s.ssh?.via})
+	}
 	function connectionMode(id){
 		const s=db.nodes[id],reverse4=s.transport!=='reverse4'
-		const mode=reverse4?'reverse4':'ssh6',label=reverse4?'обратный IPv4':'IPv6'
+		const mode=reverse4?'reverse4':'ssh6',label=secondLabel(s)
 		screen('Способ подключения',s.name)
 		summary(s.ip+' · '+transport(s))
-		const other=Object.values(db.nodes).find(v=>!v.imported&&v.ip===s.ip&&v.transport===mode)
+		const other=otherChannel(s)
 		if(other){
 			detail('Уже настроен '+label+' · '+other.name+'. Оба подключения можно выбрать в одном выходе.')
 			main('К серверам',()=>task(()=>load()))
 			return
 		}
 		if(!reverse4&&!db.ingress6){summary(ipv6Issues.no_ingress);return}
-		const suffix=reverse4?' IPv4':' IPv6'
-		const draft={host:s.ip,name:s.name.slice(0,32-suffix.length).trimEnd()+suffix,code:s.code,reverse4}
 		fields.append(row(make('b','','Добавить второй канал'),optionHelp('Добавить второй канал',
 			'Текущий туннель продолжит работать. Для нового создаются отдельный номер, порт и ключи.',
 			'Чтобы настроить резерв, выберите оба сервера в нужном выходе или правиле.')))
-		fields.append(bt('Добавить '+label+' через SSH',()=>serverForm(false,draft)))
-		if(reverse4&&!db.pending)fields.append(bt('Добавить по приглашению',()=>serverForm(true,draft)))
+		fields.append(bt('Добавить '+label+' через SSH',()=>secondChannel(id)))
+		if(reverse4&&!db.pending)fields.append(bt('Добавить по приглашению',()=>secondChannel(id,true)))
 		fields.append(row(make('b','','Сменить способ'),optionHelp('Сменить способ',
 			'Заменит транспорт текущего туннеля. Номер, ключи, выходы и правила сохранятся. Во время проверки возможен краткий перерыв.',
 			'Команду нужно выполнить на выходном VPS. MyProxy проверит внешний IP через новый канал. При неудачной проверке вернутся прежние настройки.')))
@@ -2061,7 +2105,7 @@
 					item.warning.textContent=message
 					throw Error(message)
 				}
-				if(!/^[A-Za-zА-Яа-яЁё0-9 _.-]{1,32}$/.test(name))fail(item.name,'Для имени используйте буквы, цифры, пробел, точку, дефис и подчёркивание.')
+				if(!/^[A-Za-zА-Яа-яЁё0-9 _.()-]{1,32}$/.test(name))fail(item.name,'Для имени используйте буквы, цифры, пробел, точку, дефис, подчёркивание и круглые скобки.')
 				if(occupied.has(name.toLowerCase()))fail(item.name,'Имя «'+name+'» уже занято. Выберите другое.')
 				occupied.add(name.toLowerCase())
 				add.push({uid:item.uid,name,code})
@@ -2101,7 +2145,7 @@
 			}
 			const name=control('Имя сервера',make('input'),edits)
 			name.autocomplete='off';name.maxLength=32
-			const short=base.replace(/[^A-Za-zА-Яа-яЁё0-9 _.-]+/g,' ').trim().slice(0,32).trim()||importKind(item.kind)+'-'+(i+1)
+			const short=base.replace(/[^A-Za-zА-Яа-яЁё0-9 _.()-]+/g,' ').trim().slice(0,32).trim()||importKind(item.kind)+'-'+(i+1)
 			let unique=short
 			for(let k=2;taken.has(unique.toLowerCase());k++)unique=short.slice(0,31-String(k).length)+'-'+k
 			taken.add(unique.toLowerCase())
@@ -2278,29 +2322,91 @@
 		},false,parent)
 	}
 	function serverForm(reverse,draft={}){
-		screen('Новый выходной VPS',reverse?'Обратное подключение по IPv4':'1 из 2 · Подключение')
 		const reverse4=!!draft.reverse4
+		const source=db.nodes[draft.sourceId]
+		screen(source?'Добавить '+secondLabel(source):'Новый выходной VPS',
+			source?source.name:reverse?'Обратное подключение по IPv4':'1 из 2 · Подключение')
+		if(draft.sourceId!==undefined&&(!source||source.ip!==draft.host||source.ownerKey!==draft.owner||
+			(source.transport==='reverse4')===reverse4||otherChannel(source))){
+			summary('Подключения изменились. Откройте сервер заново.')
+			return
+		}
+		if(source&&db.pending?.ip===source.ip&&(db.pending.change||'reverse4')===(reverse4?'reverse4':'ssh6')){
+			summary('Для этого подключения уже создано приглашение. Завершите установку или отзовите код в списке серверов.')
+			return
+		}
 		if(!reverse&&!reverse4&&!db.ingress6){
-			summary(ipv6Issues.no_ingress)
-			ipv4Options(fields,{...draft,host:draft.host||''})
+			summary(source?'У входного сервера MyProxy нет исходящего IPv6. Проверьте его сеть.':ipv6Issues.no_ingress)
+			if(!source)ipv4Options(fields,{...draft,host:draft.host||''})
 			main('Повторить проверку',()=>task(async()=>{db=await api({op:'state'});serverForm(false,draft)}))
 			return
 		}
-		const geo=select('Страна',countries,draft.code||'')
-		const name=input('Имя сервера',draft.name||'','text',32)
+		if(source){
+			const info=make('div','mp-tg-label')
+			info.append(make('b','','Второй канал · '+source.ip),optionHelp('Второй канал',
+				'Текущее подключение ('+transport(source)+') и правила сохранятся. У второго канала будут свои номер, порты и ключи.',
+				'Для автоматического резерва добавьте оба канала в нужный выход и расставьте их в порядке приоритета.'))
+			fields.append(info)
+		}
+		const identity=source?make('div','mp-formgroup'):fields
+		if(source)fields.append(identity)
+		const geo=select('Страна',countries,draft.code||'',identity)
+		const name=input('Имя сервера',draft.name||'','text',32,identity)
 		name.placeholder='Название для панели'
+		const stored=source?.ownerKey&&source.ssh
+		const saved=stored&&!reverse&&!draft.manual
+		let port,user,via
+		if(source){
+			const choices=[]
+			if(stored)choices.push(['saved','Сохранённый доступ SSH'])
+			choices.push(['manual',stored?'Другой доступ SSH':'Ввести данные SSH'])
+			if(reverse4&&!db.pending)choices.push(['invite','По приглашению'])
+			if(choices.length>1){
+				const method=select('Способ установки',choices,reverse?'invite':saved?'saved':'manual')
+				method.onchange=()=>{
+					serverForm(method.value==='invite',{...draft,manual:method.value==='manual',code:geo.value,name:name.value,
+						port:port?.value??draft.port,user:user?.value??draft.user,via:via?via({draft:true}):draft.via})
+				}
+			}
+		}
 		if(reverse){
-			const host=input('Публичный IPv4 выходного VPS',draft.host||'')
+			const host=source?null:input('Публичный IPv4 выходного VPS',draft.host||'')
 			detail('Одноразовый код будет привязан к этому адресу на 10 минут. Нужны Linux x86_64, systemd, TUN и прямой публичный IPv4.')
-			main('Создать приглашение',()=>task(async()=>ticket(await api({op:'invite',host:host.value.trim(),code:geo.value,name:name.value.trim()}))))
+			main('Создать приглашение',()=>task(async()=>ticket(await api({op:'invite',host:source?source.ip:host.value.trim(),code:geo.value,name:name.value.trim()}))))
 			return
 		}
-		const host=input(reverse4?'Публичный IPv4 выходного VPS':draft.ssh4?'IPv4 этого же VPS для SSH':'Публичный IPv4 или IPv6 для SSH',draft.host||'')
-		detail(reverse4?'Выходной VPS будет подключаться к входному по IPv4. Для работы туннеля нужен двусторонний обмен UDP.':'Можно указать IPv4 даже при проблемах с IPv6. По SSH MyProxy проверит маршрут с этого VPS до '+db.ingress6+'.')
-		const port=input('Порт SSH',String(draft.port||22),'text',5);port.inputMode='numeric'
-		const user=input('Пользователь с правами root или sudo -n',draft.user||'root','text',31)
-		const via=servicePicker('Подключаться через',draft.via,sshPurpose)
-		if(!reverse4){
+		if(saved){
+			const access=make('div','mp-tg-label mp-ssh-summary')
+			access.append(make('span','',stored.user+'@'+source.ip+':'+stored.port+' · '+sshKind(stored.kind)),
+				optionHelp('Сохранённый доступ SSH',
+					'Для установки MyProxy подключится по IPv4 этого VPS и сверит отпечаток SSH до входа. Пароль или ключ останется на сервере.',
+					'Если изменились пользователь, порт или ключ сервера, выберите «Другой доступ SSH».'))
+			fields.append(access)
+			via=servicePicker('Подключаться через',draft.via,sshPurpose,[draft.sourceId])
+			const options=make('div','mp-sync-options mp-tg-enable')
+			const remember=optionWithHelp(options,'Сохранить доступ SSH',true,
+				'У второго канала будет своя зашифрованная запись. Удаление первого канала её не затронет. В открытой копии JSON будет виден пароль или закрытый ключ.')
+			fields.append(options)
+			const unlock=stored.locked?separatePassword('Пароль ключа',512):null
+			const admin=adminPassword('Пароль администратора MyProxy')
+			installActions(reverse4,true,allowUnverified=>{
+				if(!admin.value)throw Error('Введите пароль администратора MyProxy.')
+				if(unlock&&!unlock.value)throw Error('Введите пароль закрытого ключа SSH.')
+				const request=api({op:'channel_add',id:draft.sourceId,owner:draft.owner,reverse4,via:via(),
+					code:geo.value,name:name.value.trim(),remember:remember.checked,allowUnverified,
+					password:admin.value,keyPass:unlock?.value||''},'/api/transfer')
+				admin.value=''
+				if(unlock)unlock.value=''
+				return request
+			})
+			return
+		}
+		const host=source?null:input(reverse4?'Публичный IPv4 выходного VPS':draft.ssh4?'IPv4 этого же VPS для SSH':'Публичный IPv4 или IPv6 для SSH',draft.host||'')
+		if(!source)detail(reverse4?'Выходной VPS будет подключаться к входному по IPv4. Для работы туннеля нужен двусторонний обмен UDP.':'Можно указать IPv4 даже при проблемах с IPv6. По SSH MyProxy проверит маршрут с этого VPS до '+db.ingress6+'.')
+		port=input('Порт SSH',String(draft.port||22),'text',5);port.inputMode='numeric'
+		user=input('Пользователь с правами root или sudo -n',draft.user||'root','text',31)
+		via=servicePicker('Подключаться через',draft.via,sshPurpose,source?[draft.sourceId]:[])
+		if(!reverse4&&!source){
 			const help=make('details','mp-ip-help')
 			help.append(make('summary','','Как узнать IPv6 на Debian или Ubuntu?'))
 			help.append(txt('Выполните команду на выходном VPS. Вставьте полученный адрес без скобок и длины сети. Если адреса нет, для SSH укажите IPv4.'))
@@ -2312,7 +2418,7 @@
 		const options=make('div','mp-stack')
 		main('Получить отпечаток SSH',()=>task(async()=>{
 			options.replaceChildren()
-			const q={host:host.value.trim(),port:Number(port.value),user:user.value.trim(),code:geo.value,name:name.value.trim(),via:via(),reverse4}
+			const q={host:source?source.ip:host.value.trim(),port:Number(port.value),user:user.value.trim(),code:geo.value,name:name.value.trim(),via:via(),reverse4}
 			if((draft.ssh4||reverse4)&&q.host.includes(':'))throw Error('Укажите IPv4 этого же VPS.')
 			let key
 			try{key=await api({op:'fingerprint',host:q.host,port:q.port,via:q.via,reverse4})}
@@ -2320,11 +2426,15 @@
 				if(e instanceof MissingReply)throw e
 				options.append(txt(e.message,'mp-backup-warning'))
 				if(q.host.includes(':'))options.append(txt('По IPv6 не удалось получить отпечаток SSH. MyProxy ещё не проверял сеть на VPS.'))
-				ipv4Options(options,q)
+				if(!source)ipv4Options(options,q)
 				options.scrollIntoView({block:'nearest'})
 				return
 			}
 			screen('Подтверждение VPS','2 из 2 · Проверка и установка')
+			if(source){
+				say('back','← К параметрам канала')
+				el('back').onclick=()=>serverForm(false,{...draft,...q})
+			}
 			summary(q.name+(q.code?' · '+country(q.code):'')+' · '+q.user+'@'+q.host+' · '+q.port+(key.viaName?' · через '+key.viaName:''))
 			detail(reverse4?'Сверьте отпечаток ключа с консолью хостинга. MyProxy установит AmneziaWG и настроит обратное подключение по IPv4.':'Сверьте отпечаток ключа с консолью хостинга. После успешной проверки IPv6 MyProxy установит AmneziaWG и настроит туннель.')
 			fields.append(txt(key.algorithm+' · '+key.fingerprint,'mp-readout mp-mono'))
@@ -2333,45 +2443,51 @@
 			const login=sshInput()
 			const remember=toggle('Сохранить доступ SSH','На сервере пароль или ключ хранится зашифрованным. В открытой копии он будет виден. Снимите галочку для разового входа.',true)
 			if(!reverse4)detail('Если проверка не пройдёт, установка остановится. MyProxy не меняет шлюз IPv6 по SSH.')
-			const result=make('div','mp-stack')
-			result.setAttribute('aria-live','polite')
-			const start=bt(reverse4?'Подключить по IPv4':'Проверить IPv6 и добавить',()=>install(false),'mp-mainbtn')
-			fields.append(start,result)
-			function install(allowUnverified){
-				return task(async()=>{
-					if(!agree.checked)throw Error('Сверьте и подтвердите отпечаток SSH.')
-					const auth=login.read()
-					result.replaceChildren()
-					let answer
-					try{
-						answer=await api({...q,op:'add',checkIPv6:!reverse4,allowUnverified,fingerprint:key.fingerprint,remember:remember.checked,...auth})
-					}catch(e){
-						login.clear()
-						if(e instanceof MissingReply)throw Error(e.message+' Проверьте список серверов перед повторной установкой.')
-						result.append(txt(e.message,'mp-backup-warning'))
-						ipv4Options(result,q,login.clear)
-						result.scrollIntoView({block:'nearest'})
-						return
-					}
-					if(answer.ipv6){
-						const reason=answer.ipv6.status
-						start.textContent='Повторить проверку и добавить'
-						result.append(make('b','','Установка не началась'),txt(ipv6Issues[reason]||ipv6Issues.check_failed,'mp-readout'))
-						if(reason!=='no_ingress')ipv6Help(result)
-						if(reason==='no_reply'||reason==='no_ping'){
-							option('Продолжить по IPv6 без ответа на ping','Только если вы уверены, что IPv6 работает. После установки проверьте IP выхода.',()=>install(true),false,result)
-						}
-						ipv4Options(result,q,login.clear)
-						result.scrollIntoView({block:'nearest'})
-						return
-					}
-					login.clear()
-					if(!Number.isInteger(answer.added))throw Error('Установка не подтверждена. Проверьте список серверов.')
-					await load('Сервер добавлен. Проверьте IP выхода перед назначением маршрутов.')
-				},reverse4?'Настраиваю обратное подключение…':'Проверяю IPv6. При успехе начнётся установка…')
-			}
+			installActions(reverse4,!!source,allowUnverified=>{
+				if(!agree.checked)throw Error('Сверьте и подтвердите отпечаток SSH.')
+				return api({...q,op:'add',checkIPv6:!reverse4,allowUnverified,fingerprint:key.fingerprint,remember:remember.checked,...login.read()})
+			},login.clear,q)
 		}))
 		fields.append(options)
+	}
+	function installActions(reverse4,second,send,clear=()=>{},q=null){
+		const result=make('div','mp-stack')
+		result.setAttribute('aria-live','polite')
+		const start=bt(reverse4?'Подключить по IPv4':'Проверить IPv6 и добавить',()=>install(false),'mp-mainbtn')
+		fields.append(start,result)
+		function install(allowUnverified){
+			return task(async()=>{
+				const request=send(allowUnverified)
+				result.replaceChildren()
+				let answer
+				try{answer=await request}
+				catch(e){
+					clear()
+					if(e instanceof MissingReply)throw Error(e.message+' Проверьте список серверов перед повторной установкой.')
+					result.append(txt(e.message,'mp-backup-warning'))
+					if(!second)ipv4Options(result,q,clear)
+					result.scrollIntoView({block:'nearest'})
+					return
+				}
+				if(answer.ipv6){
+					const reason=answer.ipv6.status
+					start.textContent='Повторить проверку и добавить'
+					result.append(make('b','','Установка не началась'),txt(ipv6Issues[reason]||ipv6Issues.check_failed,'mp-readout'))
+					if(reason!=='no_ingress')ipv6Help(result)
+					if(reason==='no_reply'||reason==='no_ping'){
+						option('Продолжить по IPv6 без ответа на ping','Только если вы уверены, что IPv6 работает. После установки проверьте IP выхода.',()=>install(true),false,result)
+					}
+					if(!second)ipv4Options(result,q,clear)
+					result.scrollIntoView({block:'nearest'})
+					return
+				}
+				clear()
+				if(!Number.isInteger(answer.added))throw Error('Установка не подтверждена. Проверьте список серверов.')
+				await load(second?'Второй канал добавлен. Для автоматического резерва выберите оба канала в нужном выходе.':
+					'Сервер добавлен. Проверьте IP выхода перед назначением маршрутов.')
+				if(second)el('servers').querySelector('[data-server="'+answer.added+'"]')?.scrollIntoView({block:'nearest'})
+			},reverse4?'Настраиваю обратное подключение…':'Проверяю IPv6. При успехе начнётся установка…')
+		}
 	}
 	function sshKind(kind){return ({password:'пароль',key:'ключ',certificate:'ключ и сертификат'})[kind]||'доступ'}
 	function moveExit(id){
@@ -4878,8 +4994,8 @@
 		}
 		mode.onchange=()=>render()
 		render()
-		return ()=>{
-			if(route&&mode.value==='selected'&&!selected.length)throw Error('Выберите хотя бы один сервер.')
+		return ({draft=false}={})=>{
+			if(!draft&&route&&mode.value==='selected'&&!selected.length)throw Error('Выберите хотя бы один сервер.')
 			return mode.value==='selected'?[...selected]:route?(mode.value==='direct'?'direct':'auto'):null
 		}
 	}

@@ -258,7 +258,7 @@ def main():
             assert send.call_args.args[0]=={'op':'export','format':'json','theme':'dark'}
             assert api('transfer',op='clients_preview',password=pw,format='json',archive='{}').status_code==200
             assert 'password' not in send.call_args.args[0]
-            for action in ('ssh_store','ssh_test','ssh_forget','ssh_move'):
+            for action in ('ssh_store','ssh_test','ssh_forget','ssh_move','channel_add'):
                 assert api('manage',op=action,password=pw).status_code==403
                 assert api('transfer',op=action,password='wrong'*4).status_code==403
                 assert api('transfer',op=action,password=pw).status_code==200

@@ -634,8 +634,21 @@ body.private{background:light-dark(#f5f7fb,#101724)}
   display:grid;grid-template-columns:44px max-content max-content repeat(3,minmax(max-content,auto));column-gap:12px;min-width:max-content
 }
 #mp-route-lab #mpl-servers>.mp-info,#mp-route-lab #mpl-pending>.mp-byline{padding:12px var(--inset);border-top:1px solid var(--edge)}
-#mp-route-lab .mp-srow,#mp-route-lab .mp-sline{display:grid;grid-template-columns:subgrid;grid-column:1/-1}
+#mp-route-lab :is(.mp-srow,.mp-sline,.mp-ip-group,.mp-ip-channels){display:grid;grid-template-columns:subgrid;grid-column:1/-1}
 #mp-route-lab .mp-srow{border-top:1px solid var(--edge);min-width:0}
+/* Only the narrow brace stays visible while all the data columns scroll. */
+#mp-route-lab .mp-ip-group{background:color-mix(in srgb,var(--ac) 5%,var(--sheet));min-width:0;isolation:isolate}
+#mp-route-lab .mp-ip-channels{grid-row:1;min-width:0}
+#mp-route-lab .mp-ip-group::before{
+  content:"";grid-column:1/-1;grid-row:1;justify-self:start;align-self:stretch;
+  position:sticky;left:0;z-index:1;pointer-events:none;margin:24px 0 24px 3px;width:6px;box-sizing:border-box;
+  border:2px solid var(--ac);border-right:0;border-radius:6px 0 0 6px
+}
+#mp-route-lab .mp-ip-channels .mp-srow+.mp-srow{border-top:0;position:relative}
+#mp-route-lab .mp-ip-channels .mp-srow+.mp-srow::before{
+  content:"";position:absolute;inset:0 12px auto 54px;border-top:1px dashed var(--line);pointer-events:none
+}
+#mp-route-lab #mpl-servers:has(.mp-ip-group) .mp-sline{padding-left:12px}
 #mp-route-lab .mp-sline{
   grid-template-areas:"power title proto traffic traffic traffic" "power info proto traffic traffic traffic";
   align-items:center;min-height:57px;padding:6px 7px;color:var(--soft);font-size:12.5px;font-variant-numeric:tabular-nums
@@ -789,6 +802,7 @@ html:has(#mpl-editor[open]){overflow:hidden}
 #mp-route-lab .mp-tg-label{display:flex;align-items:center;min-width:0;color:var(--soft);font-size:13px;font-weight:550}
 #mp-route-lab .mp-tg-label .mp-ip-question{width:34px;height:34px;min-width:34px;min-height:34px;margin:0}
 #mp-route-lab .mp-tg-label .mp-ip-question span{width:19px;height:19px;font-size:13px}
+#mp-route-lab .mp-ssh-summary{overflow-wrap:anywhere;margin-block:-6px}
 #mp-route-lab .mp-tg-list{max-height:220px;overflow:auto;border:1px solid var(--edge);border-radius:10px;padding-inline:10px;margin-top:5px;overscroll-behavior:contain}
 #mp-route-lab .mp-tg-list:empty{display:none}
 #mp-route-lab .mp-tg-server{display:flex;align-items:center;gap:5px;min-height:43px}

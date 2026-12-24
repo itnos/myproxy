@@ -19,6 +19,8 @@ def route4(addr):
     wan,src=R.route('-4',addr)
     check(src==gateway(),'Для выхода к этому VPS используется другой IP входа.')
     return wan,src
+def valid_server_name(value):
+    return isinstance(value,str) and bool(re.fullmatch(r'[A-Za-zА-Яа-яЁё0-9 _.()-]{1,32}',value))
 def parallel(node,mode):
     # The SSH address is not the identity of a managed tunnel. Imports
     # and unknown transports keep their previous address restrictions.
@@ -91,7 +93,7 @@ def invite(q,st,c):
     check(not pending(),'Есть открытое приглашение. Завершите подключение или отмените его.')
     target=c.code(q.get('code'))
     name=q.get('name','').strip()
-    check(re.fullmatch(r'[A-Za-zА-Яа-яЁё0-9 _.-]{1,32}',name) and not any(v['name'].lower()==name.lower() for v in st['nodes'].values()),'Введите уникальное имя.')
+    check(valid_server_name(name) and not any(v['name'].lower()==name.lower() for v in st['nodes'].values()),'Введите уникальное имя.')
     addr=c.netparse(q.get('host'),address_scope(st,'reverse4'))
     check(ip.ip_address(addr).version==4,'Введите публичный IPv4 выходного VPS.')
     route4(addr)

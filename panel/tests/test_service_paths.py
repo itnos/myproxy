@@ -283,6 +283,12 @@ class ServicePaths(unittest.TestCase):
         self.assertNotIn(SOURCE,json.dumps(preview))
         self.assertNotIn(SOURCE,N.CONF.read_text())
         return T.subscription_key(SOURCE)
+    def test_import_server_name_with_parentheses(self):
+        self.replace(E,'subscription_text',return_value='vless://'+str(uuid.uuid4())+'@example.org:443?security=tls#East')
+        preview=run('outbound_preview',source=SOURCE,via=[4,1])
+        item=dict(uid=preview['items'][0]['uid'],name='Восток (резерв)',code='CZ')
+        self.assertEqual(run('outbound_add',token=preview['token'],items=[item])['added'],[5])
+        self.assertEqual(N.settings()['nodes']['5']['name'],item['name'])
     def trial_lab(self):
         self.replace(P,'check_slot')
         self.replace(E,'outbound_addresses',side_effect=lambda host:[E.resolve_outbound(host)])

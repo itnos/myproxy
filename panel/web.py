@@ -377,7 +377,7 @@ def transfer():
         return send_control(q)
     if not isinstance(q,dict) or q.get('op') not in ('export','preview','restore','clients_preview','clients_restore',
                                                     'settings_preview','settings_plan','settings_restore','settings_reset',
-                                                    'addresses','client_delete','client_prepare','ssh_store','ssh_test','ssh_forget','ssh_move','transport_invite'):return err()
+                                                    'addresses','client_delete','client_prepare','ssh_store','ssh_test','ssh_forget','ssh_move','transport_invite','channel_add'):return err()
     password=q.pop('password',None)
     if not isinstance(password,str) or not 15<=len(password)<=192:return err('Укажите пароль администратора.')
     with guard:
@@ -385,7 +385,7 @@ def transfer():
         if db['must_change']:return err()
         try:ph.verify(db['hash'],password)
         except VerifyMismatchError:return err('Неверный пароль администратора.')
-    if q['op'] in ('addresses','client_delete','client_prepare','ssh_store','ssh_test','ssh_forget','ssh_move','transport_invite'):return send_control(q)
+    if q['op'] in ('addresses','client_delete','client_prepare','ssh_store','ssh_test','ssh_forget','ssh_move','transport_invite','channel_add'):return send_control(q)
     if q['op']=='settings_reset':
         if q.get('confirm')!='ОЧИСТИТЬ':return err('Введите ОЧИСТИТЬ для подтверждения.',400)
         return send_control(q)
