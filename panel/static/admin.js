@@ -1369,6 +1369,7 @@
 			if(s.subscription)acts.append(bt('Восстановить подключение',()=>repairSubscription(n),'mp-switch'),
 				bt('Способ загрузки подписки',()=>subscriptionPath(n),'mp-switch'))
 			acts.append(bt('Изменить имя и страну',()=>editServer(n),'mp-switch'))
+			if(n&&!s.imported&&s.ownerKey&&s.externalPort===54000+n)acts.append(bt('Способ подключения',()=>connectionMode(n),'mp-switch'))
 			if(n&&!s.imported&&s.sshHosts?.length)acts.append(bt(s.ssh?'SSH · '+sshKind(s.ssh.kind):'SSH',()=>sshSettings(n),'mp-switch'))
 			if(s.move)acts.append(bt('Переезд',()=>moveExit(n)))
 			acts.append(bt('Удалить',()=>remove(n),'mp-danger'))
@@ -1889,13 +1890,57 @@
 	}
 	const clock=t=>new Date(t*1000).toLocaleTimeString('ru-RU')
 	const revoke=p=>change({op:'revoke',id:p.id},'Приглашение закрыто.')
+	function connectionMode(id){
+		const s=db.nodes[id],reverse4=s.transport!=='reverse4'
+		const mode=reverse4?'reverse4':'ssh6',label=reverse4?'обратный IPv4':'IPv6'
+		screen('Способ подключения',s.name)
+		summary(s.ip+' · '+transport(s))
+		const other=Object.values(db.nodes).find(v=>!v.imported&&v.ip===s.ip&&v.transport===mode)
+		if(other){
+			detail('Уже настроен '+label+' · '+other.name+'. Оба подключения можно выбрать в одном выходе.')
+			main('К серверам',()=>task(()=>load()))
+			return
+		}
+		if(!reverse4&&!db.ingress6){summary(ipv6Issues.no_ingress);return}
+		const suffix=reverse4?' IPv4':' IPv6'
+		const draft={host:s.ip,name:s.name.slice(0,32-suffix.length).trimEnd()+suffix,code:s.code,reverse4}
+		fields.append(row(make('b','','Добавить второй канал'),optionHelp('Добавить второй канал',
+			'Текущий туннель продолжит работать. Для нового создаются отдельный номер, порт и ключи.',
+			'Чтобы настроить резерв, выберите оба сервера в нужном выходе или правиле.')))
+		fields.append(bt('Добавить '+label+' через SSH',()=>serverForm(false,draft)))
+		if(reverse4&&!db.pending)fields.append(bt('Добавить по приглашению',()=>serverForm(true,draft)))
+		fields.append(row(make('b','','Сменить способ'),optionHelp('Сменить способ',
+			'Заменит транспорт текущего туннеля. Номер, ключи, выходы и правила сохранятся. Во время проверки возможен краткий перерыв.',
+			'Команду нужно выполнить на выходном VPS. MyProxy проверит внешний IP через новый канал. При неудачной проверке вернутся прежние настройки.')))
+		if(s.disabled){detail('Для смены способа включите сервер.');return}
+		if(db.pending){detail('Сначала завершите подключение по коду или отзовите его.');return}
+		const pass=adminPassword()
+		main('Перейти на '+label,()=>task(async()=>{
+			try{ticket(await api({op:'transport_invite',id,mode,password:pass.value},'/api/transfer'))}
+			finally{pass.value=''}
+		}))
+	}
 	function ticket(result){
 		const p=result.pending
-		screen(p.name+' · '+p.ip,'Обратный IPv4')
+		db.pending=p
+		screen(p.name+' · '+p.ip,p.change?'Переход на '+transport({transport:p.change}):'Обратный IPv4')
 		summary('Код действует один раз до '+clock(p.until)+' по времени устройства. После закрытия этой страницы код больше не показывается.')
 		detail('В консоли выходного VPS выполните команду от root. Дождитесь запроса кода, затем вставьте его отдельно.')
-		copyBox('1. Команда установки',result.command)
+		copyBox(p.change?'1. Команда переключения':'1. Команда установки',result.command)
 		copyBox('2. Одноразовый код',result.token)
+		if(p.change){
+			detail('Дождитесь сообщения «Подключение изменено» в консоли. Затем проверьте результат здесь.')
+			main('Проверить подключение',()=>task(async()=>{
+				const fresh=await api({op:'state'}),s=fresh.nodes[p.node]
+				if(fresh.pending?.id===p.id)throw Error('Ожидаем выполнения команды на выходном VPS.')
+				db=fresh
+				if(s?.ip!==p.ip||s.transport!==p.change||s.ownerKey!==p.owner)
+					return render('Смена подключения не подтверждена. Проверьте сообщение в консоли VPS.')
+				render(s.name+' · '+transport(s)+' · номер и правила сохранены.')
+			}))
+			fields.append(bt('Отозвать код',()=>revoke(p),'mp-danger'))
+			return
+		}
 		detail('После установки сравните отпечаток из консоли с отпечатком на следующем экране.')
 		main('Проверить подключение',()=>task(async()=>{
 			db=await api({op:'state'})
@@ -2270,7 +2315,7 @@
 			const q={host:host.value.trim(),port:Number(port.value),user:user.value.trim(),code:geo.value,name:name.value.trim(),via:via(),reverse4}
 			if((draft.ssh4||reverse4)&&q.host.includes(':'))throw Error('Укажите IPv4 этого же VPS.')
 			let key
-			try{key=await api({op:'fingerprint',host:q.host,port:q.port,via:q.via})}
+			try{key=await api({op:'fingerprint',host:q.host,port:q.port,via:q.via,reverse4})}
 			catch(e){
 				if(e instanceof MissingReply)throw e
 				options.append(txt(e.message,'mp-backup-warning'))

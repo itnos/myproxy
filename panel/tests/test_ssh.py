@@ -50,10 +50,11 @@ def accept(sock):
             data=json.load(chan.makefile('rb'))
             assert all(x not in json.dumps(data) for x in (password,phrase,text.splitlines()[1]))
             if data.get('diagnose'):
-                assert set(data)=={'bootstrap','diagnose','peer6'}
+                assert set(data)=={'bootstrap','diagnose','peer6','addresses'} and data['addresses'] is True
                 assert 'def check_ipv6(' in data['bootstrap'] and 'def repair(' not in data['bootstrap']
                 blocked=data['peer6']=='2606:4700:4700::2'
-                chan.sendall(json.dumps(dict(status='missing_gateway' if blocked else 'ok')).encode())
+                pair=['127.0.0.1','2606:4700:4700::1234']
+                chan.sendall(json.dumps(dict(status='missing_gateway' if blocked else 'ok',v4=pair[0],v6=pair[1])).encode())
                 chan.send_exit_status(0);chan.shutdown_write();chan.close()
                 chan=t.accept(5)
                 if blocked:
@@ -61,6 +62,7 @@ def accept(sock):
                     continue
                 assert chan is not None
                 data=json.load(chan.makefile('rb'))
+                assert data['expected']==pair and 'occupied' not in data
                 assert all(x not in json.dumps(data) for x in (password,phrase,text.splitlines()[1]))
             if 'move' in data:
                 assert 'def move(' in data['move'] and 'bin' not in data
@@ -84,7 +86,7 @@ with socket.socket() as s:
     fp=via(req)['fingerprint']
     req.update(op='add',fingerprint='mismatch',user='root',password=password,payload={'peer6':'2606:4700:4700::1'})
     assert 'error' in via(dict(req)) and not authenticated
-    req.update(fingerprint=fp)
+    req.update(fingerprint=fp,occupied=['9.9.9.9'])
     assert S.connect(dict(req))['ok'] and len(authenticated)==1
     assert S.connect(dict(req,password=password,payload={'peer6':'2606:4700:4700::2'},allowUnverified=True))=={'ipv6':'missing_gateway'}
     assert via(dict(req,payload={'peer4':'192.0.2.1'}))['ok']

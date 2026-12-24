@@ -42,7 +42,13 @@ def check_ipv6(q):
     except (OSError,subprocess.SubprocessError,ValueError,KeyError,IndexError,TypeError):return 'check_failed'
 
 def boot(q):
-    if q.get("diagnose"):return dict(status=check_ipv6(q))
+    if q.get("diagnose"):
+        status=check_ipv6(q)
+        if not q.get('addresses') or status not in ('ok','no_ping','no_reply'):return dict(status=status)
+        def source(family,address):
+            raw=subprocess.check_output(['ip','-j',family,'route','get',address],timeout=5)
+            return str(ipaddress.ip_address(json.loads(raw)[0]['prefsrc']))
+        return dict(status=status,v4=source('-4','1.1.1.1'),v6=source('-6',q['peer6']))
     os.umask(0o077)
     R=types.ModuleType('relay')
     sys.modules['relay']=R
@@ -62,6 +68,7 @@ def boot(q):
         n=next(i for i in q['slots'] if i not in used)
         c=E.config(n,'reverse4',q['peer4']) if 'peer4' in q else E.config(n,'ssh6',q['peer6'])
         E.require(q['host'] and q['host'] in (c['v4'],c.get('v6')),'SSH address mismatch')
+        if 'expected' in q:E.require(q['expected']==[c['v4'],c['v6']],'Address changed')
         files={'relay.py':q['relay'].encode(),'exit_profile.py':q['profile'].encode()}
         for name,h in R.HASH.items():
             binary=base64.b64decode(q['bin'][name])

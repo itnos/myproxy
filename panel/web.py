@@ -320,7 +320,18 @@ _enroll_slot=threading.BoundedSemaphore(1)
 
 def enrollment(q,source):
     import base64,ipaddress
-    if not isinstance(q,dict) or set(q)!={'id','pub','token','used'}:return None
+    if not isinstance(q,dict):return None
+    extra={}
+    if 'stage' in q:
+        if q.get('stage') not in ('check','apply','status') or q.get('used')!=[]:return None
+        v6=q.get('v6')
+        if not isinstance(v6,str) or len(v6)>39 or '%' in v6:return None
+        if v6:
+            try:
+                if str(ipaddress.IPv6Address(v6))!=v6:return None
+            except ValueError:return None
+        extra=dict(stage=q['stage'],v6=v6)
+    if set(q)!={'id','pub','token','used'}|set(extra):return None
     for name,pattern in [('id','[0-9a-f]{20}'),('token','[a-zA-Z0-9_-]{32}'),('pub','[A-Za-z0-9+/]{43}=')]:
         if not isinstance(q[name],str) or not re.fullmatch(pattern,q[name]):return None
     used=q['used']
@@ -331,7 +342,7 @@ def enrollment(q,source):
         key=base64.b64decode(q['pub'],validate=True)
     except ValueError:return None
     if len(key)!=32 or not any(key) or base64.b64encode(key).decode()!=q['pub']:return None
-    return {'op':'enroll','from':source,'id':q['id'],'pub':q['pub'],'token':q['token'],'used':used}
+    return {'op':'enroll','from':source,'id':q['id'],'pub':q['pub'],'token':q['token'],'used':used,**extra}
 
 @app.post('/api/enroll')
 def enroll():
@@ -366,7 +377,7 @@ def transfer():
         return send_control(q)
     if not isinstance(q,dict) or q.get('op') not in ('export','preview','restore','clients_preview','clients_restore',
                                                     'settings_preview','settings_plan','settings_restore','settings_reset',
-                                                    'addresses','client_delete','client_prepare','ssh_store','ssh_test','ssh_forget','ssh_move'):return err()
+                                                    'addresses','client_delete','client_prepare','ssh_store','ssh_test','ssh_forget','ssh_move','transport_invite'):return err()
     password=q.pop('password',None)
     if not isinstance(password,str) or not 15<=len(password)<=192:return err('Укажите пароль администратора.')
     with guard:
@@ -374,7 +385,7 @@ def transfer():
         if db['must_change']:return err()
         try:ph.verify(db['hash'],password)
         except VerifyMismatchError:return err('Неверный пароль администратора.')
-    if q['op'] in ('addresses','client_delete','client_prepare','ssh_store','ssh_test','ssh_forget','ssh_move'):return send_control(q)
+    if q['op'] in ('addresses','client_delete','client_prepare','ssh_store','ssh_test','ssh_forget','ssh_move','transport_invite'):return send_control(q)
     if q['op']=='settings_reset':
         if q.get('confirm')!='ОЧИСТИТЬ':return err('Введите ОЧИСТИТЬ для подтверждения.',400)
         return send_control(q)
@@ -405,7 +416,8 @@ def send_control(q):
     # Проверяем границу привилегий ещё раз непосредственно перед отправкой.
     # Публичным обработчикам доступны только два фиксированных сообщения.
     if request.endpoint=='enroll':
-        if q.get('op')!='enroll' or set(q)!={'op','from','id','pub','token','used'}:return err()
+        packet={k:v for k,v in q.items() if k not in ('op','from')}
+        if q!=enrollment(packet,request.headers.get('X-Real-IP','')):return err()
     elif request.endpoint=='xray_sub':
         if q!={'op':'xray_sub','token':request.view_args.get('token')}:return err()
     elif (request.endpoint not in ('manage','transfer') or not authorized(touch=False)

@@ -527,7 +527,101 @@ def access_roundtrip(root):
         assert not N.settings()['nodes']['1'].get('relocated') and N.settings()['nodes']['3']['relocated']
     print('PASS SSH save, metadata only, pinning, access-only recovery, encrypted move, fresh vault, explicit channel change')
 
+def channel_tests(root,netparse):
+    st,events,_,_=fixture(root)
+    N.BASE=Path(__file__).resolve().parents[1]
+    C.netparse=netparse
+    commands=[]
+    peer=T.link_keys(st)['1']['pub']
+    v6=st['nodes']['1']['v6']
+    def command(*args,**kw):
+        if args[0]=='ip':return '[{"addr_info":[{"local":"8.8.8.8"}]}]'
+        if args[:2]==('systemctl','is-active'):return 'active'
+        if args[:2]==('systemctl','restart'):commands.append('restart');return ''
+        if args[2]=='set':commands.append(args[-1]);return ''
+        if args[2]=='show':return peer+' '+commands[-1]
+        raise AssertionError(args[:2])
+    def run(op,**kwargs):return C.run(dict(op=op,rev=N.settings()['rev'],**kwargs))
+    def ticket(mode):
+        result=run('transport_invite',id=1,mode=mode)
+        assert result['token'] not in result['command']+str(P.view()) and ' switch ' in result['command']
+        return dict(op='enroll',id=result['pending']['id'],token=result['token'],used=[],pub=peer,
+                    v6=v6 if mode=='ssh6' else '',**{'from':'1.1.1.1'})
+    with patch.object(C,'cmd',side_effect=command),patch.object(N,'external_ip',return_value='1.1.1.1') as probe:
+        base=T.link_keys(st)
+        for mode in ('reverse4','ssh6'):
+            q=ticket(mode)
+            refused(C.run,{k:v for k,v in q.items() if k!='v6'})
+            for bad in (dict(pub=public(key())),dict(token='A'*32),{'from':'8.8.4.4'}):
+                refused(C.run,dict(q,stage='check',**bad))
+            refused(C.run,dict(q,stage='apply'))
+            assert C.run(dict(q,stage='check'))['ready']
+            assert C.run(dict(q,stage='apply'))['applied']
+            assert C.run(dict(q,stage='status'))['applied']
+            refused(C.run,dict(q,stage='apply'))
+            saved=N.settings()
+            assert saved['nodes']['1']['transport']==mode and T.link_keys(saved)==base
+            assert all(saved[k]==st[k] for k in ('rules','default','next'))
+            assert ('Endpoint =' in (N.path(1)/'link.conf').read_text())==(mode=='ssh6')
+            assert not T.journal().exists() and not P.pending()
+        before=N.settings()
+        original={f:(N.path(1)/f).read_bytes() for f in T.LINK_FILES}
+        q=ticket('reverse4')
+        C.run(dict(q,stage='check'))
+        probe.return_value='8.8.4.4'
+        refused(C.run,dict(q,stage='apply'))
+        assert not C.run(dict(q,stage='status'))['applied'] and commands[-1]=='restart'
+        assert N.settings()==before and all((N.path(1)/f).read_bytes()==data for f,data in original.items())
+        assert not P.pending() and not T.journal().exists()
+        print('PASS IPv6 -> reverse IPv4 -> IPv6, binding, replay, lost reply and failed probe rollback')
+        add=dict(host='1.1.1.1',name='IL-IPv4',code='IL')
+        sk=key()
+        with patch.object(P,'candidates',return_value=[5,6]),patch.object(P,'keypair',return_value=(sk,public(sk))):
+            result=run('invite',**add)
+            claim=dict(op='enroll',id=result['pending']['id'],token=result['token'],used=[5],
+                       pub=public(key()),**{'from':add['host']})
+            assert C.run(claim)['node']==6
+            refused(run,'invite',**dict(add,name='IL-again'))
+            refused(run,'transport_invite',id=1,mode='reverse4')
+            for reverse in (True,False):
+                refused(C.pinned,dict(op='fingerprint',host=add['host'],port=22,reverse4=reverse),N.settings())
+            for addr in ('127.0.0.1','8.8.8.8'):
+                refused(run,'invite',**dict(add,host=addr,name='IL-local'))
+            assert T.link_keys(N.settings())['1']==base['1']
+            assert N.settings()['rules']==st['rules'] and N.settings()['default']==st['default']
+            for mode,n,host,other in [('ssh6',5,'9.9.9.9','2606:4700:4700::2222'),
+                                      ('reverse4',7,'1.0.0.1',None)]:
+                sk=key();P.keypair.return_value=(sk,public(sk))
+                P.candidates.return_value=[n]
+                account=dict(n=n,v4=host,v6=other,pub=public(key()),kind='password')
+                with patch.object(C,'user_ssh',return_value=account):
+                    args=dict(host=host,port=22,reverse4=mode=='reverse4')
+                    run('fingerprint',**args)
+                    assert run('add',name='new'+str(n),code='IL',user='root',credential='fixture',
+                               fingerprint='SHA256:'+key()[:-1],**args)['added']==n
+        paired=N.settings()
+        paired.update(default='chain:1,6',rules={'WORK':'chain:3,5@180'})
+        N.save(paired)
+        for fmt in (dict(format='json'),dict(phrase=secrets.token_urlsafe(24))):
+            archive=run('export',**fmt)['archive']
+            data=T.read_archive(dict(archive=archive,**fmt))
+            fresh,links=T.route_plan(data,paired,C,local=True)
+            assert fresh['default']==paired['default'] and fresh['rules']==paired['rules']
+            opts=T.compare_nodes(paired,fresh,data['peers'])
+            assert all(i['action']=='same' and not i['conflicts'] for i in opts.values())
+            missing=copy.deepcopy(paired);del missing['nodes']['6']
+            assert T.compare_nodes(missing,fresh,data['peers'])['6']['action']=='add'
+            with patch.object(P,'candidates',return_value=list(range(1,10))):
+                moved,_=T.route_plan(data,dict(nodes={},rev=1),C,local=False)
+                assert N.server_numbers(moved)==N.server_numbers(paired)
+            invalid=copy.deepcopy(data)
+            invalid['routes']['nodes']['7']['ip']='1.1.1.1'
+            refused(T.route_plan,invalid,paired,C,local=True)
+        print('PASS simultaneous native tunnels, SSH, invitation, duplicate guards, JSON/encrypted restore and migration')
+
 if __name__=='__main__':
+    with tempfile.TemporaryDirectory() as d,patch('subprocess.run',side_effect=AssertionError('External command')):
+        channel_tests(Path(d),C.netparse)
     with tempfile.TemporaryDirectory() as d,patch('subprocess.run',side_effect=AssertionError('External command')):
         add_with_ssh(Path(d))
     with tempfile.TemporaryDirectory() as d,patch('subprocess.run',side_effect=AssertionError('External command')):

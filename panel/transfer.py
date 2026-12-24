@@ -1086,6 +1086,7 @@ def route_plan(data,st,c,*,local):
     fresh=dict(rev=st['rev'],nodes={},routingVersion=2,default=old['default'],rules={},
                next=max(numbers.values(),default=0)+1)
     ids={};links=[];names=set();addresses=set();uids=set();places=None if local else P.candidates(st)
+    owners=set();remote_keys=set()
     for key,row in sorted(old['nodes'].items(),key=lambda item:item[0]=='0'):
         oldn=int(key)
         check(str(oldn)==key and 0<=oldn<=220,'Неверный номер выхода.')
@@ -1120,14 +1121,19 @@ def route_plan(data,st,c,*,local):
         addr=global_ip(row['ip'],4)
         check(mode in ('reverse4','ssh6'),'Неизвестный транспорт.')
         v6=global_ip(row['v6'],6) if mode=='ssh6' else None
-        check(addr not in addresses and (not v6 or v6 not in addresses),'В копии повторяется адрес сервера.')
-        addresses.update((addr,v6))
-        if not local:
-            managed={k:v for k,v in fresh['nodes'].items() if not v.get('imported')}
-            check(c.netparse(addr,{'nodes':managed})==addr,'Адрес уже используется.')
         if v6 and not local:
             try:R.route('-6',v6)
-            except Exception:mode='reverse4';v6=None
+            except Exception:
+                check(not any(s.get('transport')=='reverse4' and s['ip']==addr for s in old['nodes'].values()),
+                      'На новом входе нет маршрута IPv6. Для этого VPS в копии уже есть обратное подключение IPv4.')
+                mode='reverse4';v6=None
+        check((addr,mode) not in addresses and (not v6 or v6 not in addresses),
+              'В копии повторяется адрес и способ подключения сервера.')
+        addresses.add((addr,mode))
+        if v6:addresses.add(v6)
+        if not local:
+            check(c.netparse(addr,{'nodes':{}})==addr,'Адрес уже используется.')
+            if v6:check(c.netparse(v6,{'nodes':{}})==v6,'Адрес уже используется.')
         check(type(peer['oldport']) is int and peer['oldport'] in (51822,54000+n),'Проверьте порт выхода.')
         # Local preview must also work when an unselected exit has no route.
         cfg={} if local else P.ingress(n,addr,mode,v6)
@@ -1137,6 +1143,8 @@ def route_plan(data,st,c,*,local):
         shared=''.join(R.key(k)+'\n' for k in peer['keys'])
         check(all(any(base64.b64decode(k)) for k in [sk,pk,*peer['keys']]),'Пустой ключ туннеля.')
         owner=P.fingerprint(public_key(sk))
+        check(owner not in owners and pk not in remote_keys,'В копии повторяются ключи туннеля.')
+        owners.add(owner);remote_keys.add(pk)
         if local:
             check(peer['local']==N.src(n) and row.get('externalPort',cfg['peerport'])==cfg['peerport'] and
                   row.get('ownerKey',owner)==owner and row.get('fingerprint',P.fingerprint(pk))==P.fingerprint(pk),
@@ -1295,7 +1303,10 @@ def compare_nodes(st,source,peers,access=None,profiles=None,*,clients_only=False
         matches=[k for k,v in st['nodes'].items() if k==key
                  or (node.get('imported') and v.get('uid')==node['uid'])
                  or (not node.get('imported') and not v.get('imported') and
-                     (v['ip']==node['ip'] or node['v6'] and v.get('v6')==node['v6']))]
+                     ((v.get('ownerKey') and v['ownerKey']==node.get('ownerKey')) or
+                      (k in current and key in peers and current[k]['pub']==peers[key]['pub']) or
+                      (not P.parallel(v,node.get('transport','ssh6')) and
+                       (v['ip']==node['ip'] or node['v6'] and v.get('v6')==node['v6']))))]
         if node.get('imported') and st['nodes'].get(key,{}).get('imported'):
             try:
                 profile,url=open_outbound(st['nodes'][key])
@@ -1524,7 +1535,8 @@ def merge_selection(selection,st,source,options,links,c,bindings=None,routers=No
     else:N.check_targets(fresh)
     pending=P.pending()
     if pending:
-        check(not any(v['ip']==pending['ip'] or v['name'].lower()==pending['name'].lower() for v in fresh['nodes'].values())
+        check(not pending.get('change') and not any((v['ip']==pending['ip'] and not P.parallel(v,'reverse4'))
+              or v['name'].lower()==pending['name'].lower() for v in fresh['nodes'].values())
               and pending.get('prefix') not in N.prefix_index(fresh),'Есть совпадение с открытым приглашением. Завершите его или отзовите.')
     prepared=[]
     for n,cfg,sk,pk,shared in links:

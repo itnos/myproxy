@@ -19,6 +19,13 @@ def route4(addr):
     wan,src=R.route('-4',addr)
     check(src==gateway(),'Для выхода к этому VPS используется другой IP входа.')
     return wan,src
+def parallel(node,mode):
+    # The SSH address is not the identity of a managed tunnel. Imports
+    # and unknown transports keep their previous address restrictions.
+    return not node.get('imported') and (node.get('transport','ssh6'),mode) in (
+        ('ssh6','reverse4'),('reverse4','ssh6'))
+def address_scope(st,mode):
+    return {'nodes':{k:v for k,v in st['nodes'].items() if not parallel(v,mode)}}
 def gateway():return str(ip.IPv4Address((N.ROOT/'gateway').read_text().strip()))
 def release():
     meta=json.loads((N.BASE/'repository.json').read_text())
@@ -51,7 +58,7 @@ def pending():
     return data
 def view():
     d=pending()
-    return {k:d[k] for k in ('name','code','ip','until','id')} if d else None
+    return {k:d[k] for k in ('name','code','ip','until','id','change','node','owner') if k in d} if d else None
 def revoke(q):
     d=pending()
     if d:
@@ -85,7 +92,7 @@ def invite(q,st,c):
     target=c.code(q.get('code'))
     name=q.get('name','').strip()
     check(re.fullmatch(r'[A-Za-zА-Яа-яЁё0-9 _.-]{1,32}',name) and not any(v['name'].lower()==name.lower() for v in st['nodes'].values()),'Введите уникальное имя.')
-    addr=c.netparse(q.get('host'),st)
+    addr=c.netparse(q.get('host'),address_scope(st,'reverse4'))
     check(ip.ip_address(addr).version==4,'Введите публичный IPv4 выходного VPS.')
     route4(addr)
     p=c.prefix(q.get('prefix')) if q.get('prefix') else None
@@ -95,6 +102,26 @@ def invite(q,st,c):
     d=dict(name=name,ip=addr,code=target,prefix=p,until=int(time.time())+600,id=secrets.token_hex(10),
            digest=hashlib.sha256(secret.encode()).hexdigest())
     line=command('join',addr,d['id'])
+    store(d)
+    return dict(command=line,token=secret,pending=view())
+
+def change_ticket(q,st,c):
+    """Only an authenticated administrator can choose the slot and transport."""
+    check(not pending(),'Сначала завершите подключение по коду или отзовите код.')
+    n=q.get('id')
+    check(type(n) is int and 1<=n<=220 and str(n) in st['nodes'],'Выберите выходной сервер.')
+    row=st['nodes'][str(n)]
+    mode=q.get('mode')
+    check(set(q)=={'op','rev','id','mode'} and parallel(row,mode) and row.get('ownerKey') and
+          row.get('externalPort')==54000+n and not N.exit_off(st,n),'Выберите включённый туннель MyProxy и другой способ подключения.')
+    addr=c.netparse(row['ip'],address_scope(st,mode))
+    peer=route4(addr)[1] if mode=='reverse4' else c.ingress6()
+    check(peer,'На входном сервере недоступен IPv6.')
+    secret=secrets.token_urlsafe(24)
+    d=dict(name=row['name'],code=row['code'],ip=addr,until=int(time.time())+600,id=secrets.token_hex(10),
+           digest=hashlib.sha256(secret.encode()).hexdigest(),node=n,change=mode,owner=row['ownerKey'],
+           peer=peer,rev=st['rev'])
+    line=command('switch',addr,n,mode,peer,d['owner'],d['id'])
     store(d)
     return dict(command=line,token=secret,pending=view())
 def verify(q,d):
@@ -131,13 +158,15 @@ def ingress(n,addr,transport,peer6=None):
         c.update(wan6=dev,v6=v6,peer6=peer6)
     return c
 def claim(q,st,c):
+    if 'stage' in q:return c.change_transport(q,st)
     d=pending()
     their_key=verify(q,d)
+    check(not d.get('change'),'Этот код предназначен для смены подключения.')
     used=q.get('used')
     check(type(used) is list and len(used)<=220 and all(type(i) is int and 1<=i<=220 for i in used) and len(set(used))==len(used),'Неверный список сетей.')
     n=next((i for i in candidates(st) if i not in used),None)
     check(n is not None,'Не удалось выбрать общую свободную подсеть.')
-    addr=c.netparse(d['ip'],st)
+    addr=c.netparse(d['ip'],address_scope(st,'reverse4'))
     check(not any(v['name'].lower()==d['name'].lower() for v in st['nodes'].values()),'Имя уже занято.')
     check_slot(st,n)
     cfg=ingress(n,addr,'reverse4')

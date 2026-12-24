@@ -88,10 +88,18 @@ def connect(req,connected=None):
             bootstrap=(here/'exit_install.py').read_text()
             if req['op']=='add' and 'peer4' not in payload:
                 # One pinned connection. Check as the SSH user before setup or key transfer.
-                result=remote(tr,dict(diagnose=True,peer6=payload['peer6'],bootstrap=bootstrap),timeout=30)
+                diagnostic=dict(diagnose=True,peer6=payload['peer6'],bootstrap=bootstrap)
+                if 'occupied' in req:diagnostic['addresses']=True
+                result=remote(tr,diagnostic,timeout=40)
                 status=result.get('status') if isinstance(result,dict) else 'check_failed'
                 if status!='ok' and not (status in ('no_reply','no_ping') and req.get('allowUnverified') is True):
                     return {'ipv6':status}
+                if 'occupied' in req:
+                    pair=[str(ipaddress.IPv4Address(result['v4'])),str(ipaddress.IPv6Address(result['v6']))]
+                    if any(a in req['occupied'] for a in pair):
+                        return {'error':'Подключение по IPv6 с таким адресом уже существует.'}
+                    if address not in pair:return {'error':'Адрес SSH не совпадает с адресами выходного VPS.'}
+                    payload['expected']=pair
             payload.update(host=address,relay=(here/'relay.py').read_text(),profile=(here/'exit_profile.py').read_text())
             if req['op']=='move':
                 payload['move']=(here/'reverse_exit.py').read_text()

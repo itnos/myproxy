@@ -1,5 +1,5 @@
 """Interactive installer run by the owner on a foreign VPS."""
-import base64,getpass,http.client,ipaddress as ip,json,os,re,sys,time
+import base64,getpass,http.client,ipaddress as ip,json,os,re,subprocess,sys,time
 from pathlib import Path
 import relay as R
 import exit_profile as E
@@ -10,16 +10,18 @@ def address(s):
     require(a.is_global and not a.is_multicast,'Нужен публичный IPv4.')
     return str(a)
 
-def register(gateway,addr,ticket,pub,used,token):
+def exchange(gateway,addr,ticket,pub,used,token,**extra):
     conn=http.client.HTTPSConnection(gateway,443,source_address=(addr,0),timeout=80)
     try:
-        body=json.dumps(dict(id=ticket,pub=pub,used=used,token=token))
+        body=json.dumps(dict(id=ticket,pub=pub,used=used,token=token,**extra))
         conn.request('POST','/api/enroll',body=body,headers={'Content-Type':'application/json','X-MP-Enroll':'1'})
         response=conn.getresponse()
         if response.status==429:raise RuntimeError('Слишком много запросов. Повторите позже.')
         if response.status!=200:raise RuntimeError('Панель отклонила регистрацию. Проверьте срок, код, IP и список серверов.')
-        result=json.loads(response.read(8192))
+        return json.loads(response.read(8192))
     finally:conn.close()
+def register(gateway,addr,ticket,pub,used,token):
+    result=exchange(gateway,addr,ticket,pub,used,token)
     require(result['ip']==addr and result['gateway']==gateway and result['fingerprint']==E.fingerprint(pub),'Проверьте параметры узла.')
     require(type(result['node']) is int and result['node'] not in used,'Канал уже занят.')
     E.ident(result['node'])
@@ -69,6 +71,66 @@ def locate(fp):
     state=R.state()
     require(state['role']=='eu' and R.UNIT.read_text().startswith('# '+R.OWNER+'\n'),'Проверьте службу выхода.')
     return n,pk,state
+def switch(gateway,addr,n,mode,peer,fp,ticket):
+    E.ident(n)
+    require(mode in ('ssh6','reverse4') and re.fullmatch('[0-9a-f]{20}',ticket),'Проверьте команду.')
+    if mode=='ssh6':
+        a=ip.IPv6Address(peer)
+        require(not a.scope_id and a.is_global and str(a)==peer and a in ip.ip_network('2000::/3'),'Проверьте IPv6 входа.')
+    else:require(peer==gateway,'Проверьте IPv4 входа.')
+    slot,pk,old=locate(fp)
+    require(slot==n and old['v4']==addr and old['port']==E.port(n) and old['peerport']==53200+n
+            and old['local']==str(E.net(n)[2]) and old['other']==str(E.net(n)[1]),'Неверный VPS или номер туннеля.')
+    require(R.route('-4',gateway)[1]==addr,'Проверьте IPv4 выхода.')
+    new=E.config(n,mode,peer)
+    require(new['v4']==addr and new['wan']==old['wan'],'Изменился внешний интерфейс VPS.')
+    require(R.cmd('systemctl','is-active',R.UNIT.name)=='active' and R.awg('show',R.IF,'peers')==pk,
+            'Проверьте службу и ключи выхода.')
+    pub=R.awg('show',R.IF,'public-key')
+    require(pub==R.awg('pubkey',data=(R.D/'private').read_text(),masked=True),'Ключи выхода не совпадают.')
+    cfg=R.render(new,pk,(R.D/'shared').read_text())
+    previous=R.CFG.read_text()
+    R.nft(new,True)
+    print('Выход',addr,'· канал',n,'· новый способ',('обратный IPv4' if mode=='reverse4' else 'IPv6'),'· вход',peer)
+    with open('/dev/tty','w') as term:
+        token=getpass.getpass('Одноразовый код смены подключения (ввод скрыт) ',stream=term).strip()
+    require(re.fullmatch('[a-zA-Z0-9_-]{32}',token),'Проверьте код.')
+    def request(stage):
+        result=exchange(gateway,addr,ticket,pub,[],token,stage=stage,v6=new.get('v6',''))
+        require(all(result.get(k)==v for k,v in dict(node=n,owner=fp,mode=mode,peer=peer,ip=addr).items()),
+                'Панель не подтвердила параметры канала.')
+        return result
+    require(request('check').get('ready') is True,'Проверка не пройдена.')
+    print('Проверяю туннель. Не закрывайте терминал до завершения.')
+    try:
+        R.put(R.CFG,cfg);R.save(new);R.nft(new)
+        endpoint=(peer if mode=='reverse4' else '['+peer+']')+':'+str(new['peerport'])
+        R.awg('set',R.IF,'peer',pk,'endpoint',endpoint,masked=True,timeout=5)
+        # Initiate from this end while the ingress switches its packet filter.
+        # A single packet sent before the request can hit the old filter.
+        with subprocess.Popen(['ping','-4','-I',R.IF,'-c','12','-W','1',new['other']],
+                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL) as pulse:
+            try:applied=request('apply')
+            except (OSError,ValueError,http.client.HTTPException,RuntimeError):applied=None
+            finally:
+                if pulse.poll() is None:pulse.terminate()
+        if applied is None:
+            # The panel may already have committed. Never repeat a write.
+            for delay in (1,3,6):
+                time.sleep(delay)
+                try:
+                    applied=request('status')
+                    break
+                except (OSError,ValueError,http.client.HTTPException,RuntimeError):continue
+            else:raise RuntimeError('Нет подтверждения. Проверьте способ подключения в панели и повторите команду с новым кодом.')
+        require(applied.get('applied') is True,'Проверка выхода не пройдена.')
+    except BaseException:
+        R.put(R.CFG,previous);R.save(old);R.nft(old)
+        R.cmd('systemctl','restart',R.UNIT.name,timeout=60)
+        print('На выходном VPS возвращены прежние настройки.')
+        raise
+    print('Подключение изменено. Вернитесь в панель и нажмите «Проверить подключение».')
+
 def move(gateway,n,transport,peer,fp,*,verified_exit=None):
     E.ident(n)
     slot,pk,old=locate(fp)
@@ -126,6 +188,7 @@ def main():
     action=sys.argv[2]
     with E.lock():
         if action=='join':join(gateway,address(sys.argv[3]),sys.argv[4])
+        elif action=='switch':switch(gateway,address(sys.argv[3]),int(sys.argv[4]),*sys.argv[5:])
         elif action=='move':move(gateway,int(sys.argv[3]),*sys.argv[4:])
         elif action=='leave':leave(sys.argv[3])
         else:raise SystemExit('Используйте команду, выданную панелью.')

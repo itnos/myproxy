@@ -39,8 +39,11 @@ def netparse(value,st):
             (addr.version==4 or (addr in ip.ip_network('2000::/3') and not addr.sixtofour and not addr.teredo)),
             'Нужен публичный IP нового VPS.')
     blocked={a['local'] for it in json.loads(cmd('ip','-j','addr')) for a in it['addr_info']}
-    blocked.update(addr for v in st['nodes'].values() for addr in (v['ip'],v['v6']))
-    require(str(addr) not in blocked,'Адрес уже используется.')
+    require(str(addr) not in blocked,'Это адрес входного сервера. Укажите другой VPS.')
+    for row in st['nodes'].values():
+        if str(addr) in (row['ip'],row.get('v6')):
+            mode='обратный IPv4' if row.get('transport')=='reverse4' else 'IPv6'
+            raise Reject('Адрес уже используется в «'+row['name']+'»'+('' if row.get('imported') else ' · '+mode)+'.')
     dev,_=R.route('-6' if addr.version==6 else '-4',str(addr))
     main,_=R.route('-6','2606:4700:4700::1111') if addr.version==6 else R.route('-4','1.1.1.1')
     require(dev==main,'Для SSH требуется публичный маршрут.')
@@ -120,7 +123,11 @@ def user_ssh(payload):
     raise Reject('Не удалось установить соединение SSH через выбранные серверы. Проверьте адрес, порт и способ подключения.')
 
 def pinned(request,st):
-    host=netparse(request.get('host',''),st); port=request.get('port')
+    reverse=request.get('reverse4',False)
+    require(type(reverse) is bool,'Проверьте способ подключения.')
+    scope=P.address_scope(st,'reverse4' if reverse else 'ssh6')
+    host=netparse(request.get('host',''),scope); port=request.get('port')
+    require(not reverse or ip.ip_address(host).version==4,'Для обратного подключения нужен IPv4.')
     require(type(port)==int and 1<=port<=65535,'Проверьте порт SSH.')
     result={'host':host,'port':port,'op':request['op']}
     if 'via' in request:
@@ -772,6 +779,11 @@ def add(request):
             local6=ingress6()
             if not local6:return ipv6_issue(request,'no_ingress')
         ssh=pinned(request,st)
+        pending=P.pending()
+        if pending:
+            require(not (reverse and pending['ip']==ssh['host']) and
+                    pending['name'].lower()!=request['name'].strip().lower(),
+                    'Сначала завершите подключение по коду или отзовите код.')
         if reverse:
             require(ip.ip_address(ssh['host']).version==4 and not request.get('allowUnverified'),
                     'Для обратного подключения укажите публичный IPv4 выходного VPS.')
@@ -793,15 +805,21 @@ def add(request):
         slots=P.candidates(st)
         private,pub=P.keypair()
         keys=P.shared()
+        if not reverse:
+            # The SSH host may only identify one of the two addresses. Keep
+            # this set on the ingress and check both before installing.
+            ssh['occupied']=[ip for row in P.address_scope(st,mode)['nodes'].values()
+                             for ip in (row['ip'],row.get('v6')) if ip]
         ssh.update(**login,allowUnverified=allow,payload=dict(**peer,slots=slots,peerkey=pub,shared=keys))
     data=user_ssh(ssh)
     if 'ipv6' in data:return ipv6_issue(request,data['ipv6'])
     with lock:
         st=N.settings()
-        v4=netparse(data['v4'],st)
-        v6=None if reverse else netparse(data['v6'],st)
+        scope=P.address_scope(st,mode)
+        v4=netparse(data['v4'],scope)
+        v6=None if reverse else netparse(data['v6'],scope)
         require(ip.ip_address(v4).version==4 and (reverse or ip.ip_address(v6).version==6)
-                and netparse(request['host'],st) in (v4,v6),'Проверьте адреса сервера.')
+                and netparse(request['host'],scope) in (v4,v6),'Проверьте адреса сервера.')
         n=data['n']
         require(type(n) is int and n in slots and str(n) not in st['nodes'],'Неверный номер канала.')
         cfg=P.ingress(n,v4,mode,v6)
@@ -823,6 +841,84 @@ def add(request):
             P.clear(n)
             raise
     return {'added':n}
+def change_transport(q,st):
+    """The installer can only switch the existing, pinned pair selected by the admin."""
+    req=q.copy()
+    stage=req.pop('stage')
+    v6=req.pop('v6','')
+    receipt=N.ROOT/'.transport-result.json'
+    d=json.loads(receipt.read_text()) if stage=='status' and receipt.exists() else P.pending()
+    pub=P.verify(req,d)
+    require(d.get('change') and not req['used'] and stage in ('check','apply','status'),'Неверный код переключения.')
+    n=d['node'];mode=d['change'];key=str(n)
+    row=st['nodes'].get(key)
+    require(row and row.get('ownerKey')==d['owner'] and row['ip']==d['ip'] and
+            row.get('externalPort')==54000+n and not row.get('imported'),'Привязка сервера изменилась.')
+    folder=N.path(n)
+    files={name:(folder/name).read_text() for name in T.LINK_FILES}
+    old=json.loads(files['settings.json'])
+    values=T.fields(files['link.conf'])
+    require(pub==values['PublicKey'] and P.fingerprint(T.public_key(files['private'].strip()))==d['owner']
+            and old['transport']==row['transport'] and old['local']==N.src(n) and old['peerport']==54000+n
+            and old['port']==53200+n and old['exit4']==row['ip'],'Проверьте принадлежность туннеля.')
+    result=dict(node=n,mode=mode,peer=d['peer'],ip=row['ip'],owner=d['owner'])
+    if stage=='status':
+        require(d.get('ready')==v6 and d.get('attempted'),'Нет результата переключения.')
+        return dict(result,applied=row['transport']==mode and (not v6 or old.get('peer6')==v6))
+    require(st['rev']==d['rev'] and not N.exit_off(st,n) and P.parallel(row,mode),
+            'Настройки изменились. Создайте новый код.')
+    scope=P.address_scope(st,mode)
+    addr=netparse(row['ip'],scope)
+    if mode=='ssh6':
+        require(netparse(v6,scope)==v6 and ip.ip_address(v6).version==6,'Проверьте IPv6 выхода.')
+    else:require(v6=='','Проверьте способ подключения.')
+    fresh=P.ingress(n,addr,mode,v6 or None)
+    require(fresh.get('v6',fresh['v4'])==d['peer'],'Изменился адрес входа.')
+    updated=dict(row,transport=mode,v6=v6 or None)
+    if mode=='reverse4':
+        updated['fingerprint']=P.fingerprint(pub)
+        if row.get('sshAccess',{}).get('host')==row.get('v6'):updated['v6']=row.get('v6')
+    else:updated.pop('fingerprint',None)
+    if 'sshAccess' in row:T.open_ssh(updated)
+    unit=f'mp-tunnel@{n}.service'
+    require(cmd('systemctl','is-active',unit,soft=True)=='active','Включите туннель.')
+    rules=N.outbound_guard(n,fresh)
+    N.nft(rules,check=True)
+    if stage=='check':
+        P.store(dict(d,ready=v6))
+        return dict(result,ready=True)
+    require(d.get('ready')==v6,'Повторите проверку параметров.')
+    # Never accept a replay as a second switch. A lost reply can be checked
+    # with the same credential, but cannot authorize any further action.
+    put(receipt,json.dumps(dict(d,attempted=True,until=int(time.time())+600)))
+    P.store(None)
+    endpoint=('['+v6+']' if v6 else addr)+':'+str(fresh['peerport'])
+    link=re.sub(r'(?m)^Endpoint\s*=.*\n?', '', files['link.conf'])
+    if mode=='ssh6':link=link.rstrip()+'\nEndpoint = '+endpoint+'\n'
+    after=dict(st,rev=st['rev']+1,nodes={**st['nodes'],key:updated})
+    # This is the same journal as a selective restore. The controller lock
+    # protects the short trial and routes.json is the atomic commit point.
+    put(T.journal(),json.dumps(dict(rev=st['rev'],undo={key:files})))
+    try:
+        N.nft(rules)
+        awg=[B/'musl',B/'awg']
+        cmd(*awg,'set',N.ifname(n),'peer',pub,'endpoint',endpoint,masked=True,timeout=5)
+        require(N.external_ip(n,addr)==addr and
+                cmd(*awg,'show',N.ifname(n),'endpoints',masked=True,timeout=3).split()==[pub,endpoint],
+                'Выход не подтвердил новый маршрут.')
+        put(folder/'link.conf',link)
+        put(folder/'settings.json',json.dumps(fresh))
+        N.save(after)
+    except Exception:
+        for name in ('settings.json','link.conf'):put(folder/name,files[name])
+        cmd('systemctl','restart',unit,timeout=55)
+        T.journal().unlink()
+        raise
+    T.journal().unlink()
+    N.health.record(n,updated,addr)
+    N.recheck.set()
+    return dict(result,applied=True)
+
 def probe_issue(n,row):
     # A failed HTTPS probe alone does not prove a disconnected VPN.
     # Never send raw command output, profile fields or key material to a browser.
@@ -2739,6 +2835,8 @@ def run(q):
         if op in T.CLIENT_OPS:return T.manage_client(q,st,sys.modules[__name__])
         if op=='invite':
             return P.invite(q,st,sys.modules[__name__])
+        if op=='transport_invite':
+            return P.change_ticket(q,st,sys.modules[__name__])
         if op=='revoke':return P.revoke(q)
         if op in ('export','preview','clients_preview','clients_restore',
                   'settings_preview','settings_plan','settings_reset'):

@@ -81,6 +81,18 @@ class PublicRequests(unittest.TestCase):
         with patch.object(P,'pending',return_value=d),patch.object(P,'candidates') as find:
             self.assertRaises(P.PairError,P.claim,dict(q,used=[True]),{},C)
             find.assert_not_called()
+    def test_switch_envelope_and_socket(self):
+        packet=dict(self.packet,used=[],stage='check',v6='')
+        with patch.object(W.socket,'socket') as connection:
+            sock=connection.return_value.__enter__.return_value
+            sock.makefile.return_value.__enter__.return_value.readline.return_value=b'{"ready":true}\n'
+            for stage,v6 in [('check',''),('apply','2606:4700:4700::1111'),('status','')]:
+                message=dict(packet,stage=stage,v6=v6)
+                self.assertEqual(self.post('enroll',self.join,json=message).status_code,200)
+                self.assertEqual(json.loads(sock.sendall.call_args.args[0]),{**message,'from':self.join['X-Real-IP'],'op':'enroll'})
+            for fields in ({'used':[1]},{'id':'test'},{'stage':'move'},{'v6':'not-ip'},{'v6':'fe80::1%em0'},{'mode':'ssh6'}):
+                self.assertEqual(self.post('enroll',self.join,json=dict(packet,**fields)).status_code,403)
+            self.assertEqual(sock.sendall.call_count,3)
     def test_subscription_credentials(self):
         with patch.object(W,'send_control') as rpc,patch.object(W,'fetch_xray') as fetch:
             self.assertEqual(self.web.get(self.url+'?extra=1').status_code,404)
