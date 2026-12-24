@@ -832,6 +832,12 @@ def domain_enabled(st):
     return st.get('domainRouting',{}).get('enabled',False)
 
 class DomainError(Exception):pass
+class AddressError(DomainError):
+    """Full validation error and a shorter reason beside an omitted IP."""
+    def __init__(self,message,reason):
+        super().__init__(message)
+        self.reason=reason
+
 def domain_check(ok,message='Проверьте настройки маршрутизации по доменам.'):
     if not ok:raise DomainError(message)
 
@@ -854,17 +860,25 @@ def public_v4(value,allow_network=False):
     # Require canonical CIDR. Never silently expand a host into a subnet.
     address,slash,bits=value.partition('/')
     domain_check(not slash or allow_network,'Для проверки укажите один адрес из подсети.')
-    domain_check(not slash or re.fullmatch(r'(?:[0-9]|[12][0-9]|3[0-2])',bits),
-                 'Длина префикса IPv4 должна быть числом от 0 до 32.')
+    if slash and not re.fullmatch(r'(?:[0-9]|[12][0-9]|3[0-2])',bits):
+        raise AddressError('Длина префикса IPv4 должна быть числом от 0 до 32.','Нужна маска от /0 до /32')
     try:
         host=ip.IPv4Address(address)
         net=ip.IPv4Network((host,int(bits) if slash else 32),strict=False)
     except ValueError:
-        raise DomainError('Проверьте IPv4 «'+value[:70]+'». Пример адреса — 1.1.1.1.') from None
-    domain_check(host==net.network_address,'Укажите один IP без маски или начало подсети — '+str(net)+'.')
-    domain_check(net.network_address.is_global and net.broadcast_address.is_global and
-                 not any(net.overlaps(part) for part in NON_PUBLIC_V4),
-                 'Можно добавлять только публичные адреса и подсети IPv4. Проверьте «'+value[:70]+'».')
+        raise AddressError('Проверьте IPv4 «'+value[:70]+'». Пример адреса — 1.1.1.1.','Неверный IPv4') from None
+    if host!=net.network_address:
+        raise AddressError('Укажите один IP без маски или начало подсети — '+str(net)+'.','Начало подсети — '+str(net))
+    blocked=next((part for part in NON_PUBLIC_V4 if net.overlaps(part)),None)
+    if blocked or not net.network_address.is_global or not net.broadcast_address.is_global:
+        if blocked and not net.subnet_of(blocked):reason='Пересечение с '+str(blocked)
+        elif host.is_loopback:reason='Обратная петля'
+        elif host.is_link_local:reason='Локальный адрес канала'
+        elif host.is_multicast:reason='Многоадресная рассылка'
+        elif str(blocked)=='100.64.0.0/10':reason='Адрес провайдера (CGNAT)'
+        elif str(blocked) in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16'):reason='Частная сеть'
+        else:reason='Служебный или зарезервированный диапазон'
+        raise AddressError('Можно добавлять только публичные адреса и подсети IPv4. Проверьте «'+value[:70]+'».',reason)
     return str(host) if net.prefixlen==32 else str(net)
 
 def domain_item(raw,subdomains):

@@ -2927,13 +2927,15 @@
 			const state=c.keeneticSync||{},d=state.dns
 			let label=''
 			if(state.applying)label='Применяем списки и маршруты…'
+			else if(state.pending||state.applyError||state.error)label='Синхронизация не завершена'
+			else if(state.ipError)label='Keenetic не подтвердил IP'
 			else if(state.dnsError)label=state.dnsError
 			else if(d){
 				const done=d.processed===d.total
 				const caption=done?'DNS проверен':d.paused?'DNS на паузе':d.stopped?'DNS остановлен':d.waiting?'DNS · повторим подключение':'Обновление DNS'
 				label=d.checking&&!d.waiting&&!d.paused&&!d.stopped?'Сверяем домены с Keenetic…':caption+' · '+d.processed+' из '+d.total
 				if(d.missing)label+=' · без адреса\u00a0'+d.missing
-			}else if(state.applyError)label='Синхронизация не завершена'
+			}
 			if(detailMeter?.isConnected)updateMenu(state,stale)
 			if(stale)label='Нет связи с панелью · повторяем…'
 			for(const area of [mainMeter,detailMeter]){
@@ -2942,7 +2944,7 @@
 				area.replaceChildren()
 				if(!label)continue
 				area.append(make('span','mp-dns-label',label))
-				if(!state.applying&&!state.applyError&&d&&d.processed<d.total){
+				if(!state.applying&&!state.pending&&!state.applyError&&!state.error&&!state.ipError&&d&&d.processed<d.total){
 					const bar=make('progress')
 					bar.max=d.total;bar.value=d.processed
 					bar.setAttribute('aria-label','Обновление DNS')
@@ -3054,11 +3056,11 @@
 			const when=t=>new Date(t*1000).toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})
 			updateMenu=(state,stale)=>{
 				const d=state.dns,last=state.checked||state.updated
-				const label=state.pending?'Сверьте списки после прерванной записи':
+				const label=state.pending&&!state.applying?'Сверьте списки после прерванной записи':
 					state.hold?'Нужно подтвердить привязку роутера':
 					state.auto?'Автосинхронизация включена':state.count?'Синхронизация вручную':'Синхронизация не настроена'
 				mode.textContent=label+(last?' ·\u00a0'+when(last).replace(/\s/g,'\u00a0'):'')
-				error.textContent=state.applyError||state.error||''
+				error.textContent=state.applying?'':state.applyError||state.error||state.ipError||''
 				error.hidden=!error.textContent
 				for(const button of [sync,dns,check,replace,pause,clear,unlink])button.disabled=!!state.applying
 				pause.parentElement.hidden=!state.auto
@@ -3099,7 +3101,7 @@
 				return (n,note)=>{count.textContent=String(n);hint.textContent=note}
 			}
 			const entries=n=>n+' '+(n%10===1&&n%100!==11?'запись':n%10>=2&&n%10<=4&&(n%100<12||n%100>14)?'записи':'записей')
-			const actions={create:'Создать',update:'Обновить',remove:'Удалить',keep:'Без изменений'}
+			const actions={create:'Создать',update:'Обновить',link:'Добавить маршрут',remove:'Удалить',keep:'Без изменений'}
 			function details(source){
 				const {dialog,title}=detailDialog('Закрыть список')
 				const subtitle=make('div','mp-info'),list=make('div','mp-sync-list'),footer=make('div','mp-sync-footer')
@@ -3170,12 +3172,14 @@
 			const summary=()=>{
 				const parts=plan.parts
 				const count=action=>parts.filter(x=>x.action===action).length
-				const changes=['create','update','remove'].filter(count).map(key=>actions[key]+' '+count(key))
+				const changes=['create','update','link','remove'].filter(count).map(key=>
+					key==='link'?'Без маршрута — '+count(key):actions[key]+' '+count(key))
 				const total=clear?parts.length:parts.length-count('remove')
 				const note=changes.length?changes.join(' · '):total?'Без изменений':'Пока нет записей'
 				targetCard(total,note+(total&&!clear?' · '+entries(plan.domains+plan.ips):''))
 			}
 			summary()
+			if(state.ipError)body.append(txt(state.ipError,'mp-info mp-block'))
 			if(!base.canApply){
 				body.append(txt('Маршрутизация выключена. Списки на Keenetic сохранены.','mp-editor-note'))
 				editorActions.append(bt('Назад',()=>show(),'mp-editor-cancel'))
@@ -3229,6 +3233,7 @@
 				const resume=unchanged&&(state.dns?.stopped||state.dnsError)
 				submit.disabled=unchanged&&!resume&&!state.applyError
 				submit.textContent=clear?'Удалить с Keenetic':plan.changed?'Применить на Keenetic':resume?'Продолжить обновление DNS':submit.disabled&&!plan.waiting?'Уже совпадает':'Сохранить'
+				if(submit.disabled&&state.ipError)submit.textContent='IP не подтверждены'
 			}
 			if(!clear){auto.onchange=refresh;exclusive.onchange=refresh}
 			refresh()
@@ -3475,6 +3480,30 @@
 		const group=id=>d.lists.find(g=>g.id===id)
 		const listLimit=10_000, entryCount=n=>n.toLocaleString('ru-RU')
 		const isIP=v=>/^(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:\/(?:[0-9]|[12][0-9]|3[0-2]))?$/.test(v)
+		const ipCandidate=v=>/^[0-9.]+(?:[/:].*)?$/.test(v)||v.includes(':')&&!v.includes('://')
+		// Reports belong only to this editor. Never put rejected input in a
+		// saved list, the navigation state, or the payload sent to a router.
+		const skippedByList=new Map()
+		function skippedInfo(skipped,label=''){
+			const note=make('div','mp-skipped')
+			note.append(make('span','',(label?label+' · ':'')+'Пропущено записей — '+entryCount(skipped.size)))
+			const help=bt('',()=>{
+				const box=make('div','mp-ip-body')
+				const entries=make('textarea','mp-domains')
+				entries.readOnly=true
+				entries.rows=7
+				entries.spellcheck=false
+				entries.setAttribute('aria-label','Адреса и причины пропуска')
+				entries.value=Array.from(skipped,([value,reason])=>value+' — '+reason).join('\n')
+				box.append(make('p','','В список попадут только подходящие адреса и домены.'),entries)
+				showHelp('Пропущенные записи',box)
+			},'mp-ip-question')
+			help.append(make('span','','?'))
+			help.setAttribute('aria-label','Почему пропущены записи'+(label?' · '+label:''))
+			help.setAttribute('aria-haspopup','dialog')
+			note.append(help)
+			return note
+		}
 		const clientLabel=ref=>!ref?'Все клиенты':clients.find(([id])=>id===ref)?.[1]||'Нет клиента · правило не действует'
 		// A committed active direct route already required explicit approval on
 		// this server. Drafts and restores are disabled and cannot grant it.
@@ -3526,16 +3555,19 @@
 				const box=make('div','mp-ip-body')
 				box.append(make('p','','Разделяйте адреса переносами строк, пробелами, запятыми или точками с запятой.'),
 					make('p','','Домен, IPv4 или подсеть занимают по одной записи. Повторы внутри списка убираются. В разных списках один и тот же адрес учитывается в каждом.'),
+					make('p','','Панель пропускает локальные и служебные адреса, IPv6, неверные IPv4 и подсети. Для подсети укажите её начало, например 1.0.0.0/24.'),
 					make('p','','Одним списком могут пользоваться несколько правил. Число клиентов на лимит записей не влияет.'))
 				showHelp('Как считаются записи',box)
 			},'mp-ip-question')
 			help.append(make('span','','?'))
 			help.setAttribute('aria-label','Как считаются записи')
 			help.setAttribute('aria-haspopup','dialog')
-			fields.append(row(count,help))
+			const report=make('div')
+			report.setAttribute('aria-live','polite')
+			fields.append(row(count,help),report)
 			const other=d.lists.reduce((sum,v)=>sum+(v===g?0:v.domains.length),0)
 			const sub=toggle('Включать поддомены','Для microsoft.com подойдут и login.microsoft.com, и a.b.microsoft.com.',g?.subdomains??true)
-			const tokens=()=>[...new Set(raw.value.trim().toLowerCase().split(/[\s,;]+/).filter(Boolean).map(v=>isIP(v)?v.replace(/\/32$/,''):v.replace(/\.$/,'')))]
+			const tokens=()=>[...new Set(raw.value.trim().toLowerCase().split(/[\s,;]+/).filter(Boolean).map(v=>ipCandidate(v)?v:v.replace(/\.$/,'')))]
 			const changed=()=>name.value!==(g?.name||'')||raw.value!==original||sub.checked!==(g?.subdomains??true)
 			unsaved=()=>dirty()||changed()
 			el('back').onclick=()=>{if(!changed()||confirm('Выйти без сохранения изменений списка?'))home()}
@@ -3545,26 +3577,37 @@
 				count.textContent='В списке — '+entryCount(here)+' · Всего — '+entryCount(other+here)+' из '+entryCount(listLimit)
 				count.className=other+here>listLimit?'mp-error':'mp-info'
 			}
-			// Use the routing engine's IDNA normalisation for both the counter
-			// and the draft. A browser may encode the same name differently.
+			// Use the routing engine's IDNA and IP validation for both the
+			// counter and the draft. Only explicit refusals can drop an entry.
 			let draft,timer
 			function finishCount(item){
-				item.domains=item.names.size?[...new Set(item.entries.map(v=>item.names.get(v)??v))]:item.entries
-				if(item===draft)showCount(item.domains.length)
+				item.domains=[...new Set(item.entries.filter(v=>!item.skipped.has(v)).map(v=>item.names.get(v)??v))]
+				if(item===draft){
+					showCount(item.domains.length)
+					if(item.skipped.size){
+						report.replaceChildren(skippedInfo(item.skipped))
+						report.hidden=false
+					}
+				}
 				return item.domains
 			}
 			async function resolveNames(item){
-				// Recheck only new IDNs and wildcards. The transfer endpoint is
+				// Recheck only new IPs, IDNs and wildcards. The transfer endpoint is
 				// rate limited and is also used to save the entire policy.
-				const missing=item.special.filter(v=>!item.names.has(v))
+				const missing=item.special.filter(v=>!item.names.has(v)&&!item.skipped.has(v))
 				for(let start=0;start<missing.length;start+=listLimit){
 					const batch=missing.slice(start,start+listLimit)
-					const data={op:'domain_normalize',domains:batch,subdomains:item.subdomains}
+					const data={op:'domain_normalize',domains:batch,subdomains:item.subdomains,skipInvalidIPs:true}
 					const path=new Blob([JSON.stringify(data)]).size<12000?'/api/manage':'/api/transfer'
 					const result=await api(data,path,item.request.signal)
 					if(!Array.isArray(result.domains)||result.domains.length!==batch.length)
 						throw new MissingReply('Ответ панели получен не полностью.')
-					batch.forEach((v,i)=>item.names.set(v,result.domains[i]))
+					batch.forEach((v,i)=>{
+						const name=result.domains[i],reason=result.skipped?.[i]
+						if(typeof name==='string'&&name&&!reason)item.names.set(v,name)
+						else if(name===null&&ipCandidate(v)&&typeof reason==='string'&&reason)item.skipped.set(v,reason)
+						else throw new MissingReply('Ответ панели получен не полностью.')
+					})
 				}
 				return finishCount(item)
 			}
@@ -3582,15 +3625,21 @@
 				}finally{item.pending=null}
 			}
 			raw.oninput=sub.onchange=()=>{
+				notice('error','')
 				clearTimeout(timer)
 				draft?.request.abort()
-				const entries=tokens(),addresses=entries.filter(isIP).length
-				const special=entries.filter(v=>/[^\x00-\x7f]/.test(v)||v.startsWith('*.'))
-				const names=new Map()
+				report.hidden=true
+				report.replaceChildren()
+				const entries=tokens(),addresses=entries.filter(ipCandidate).length
+				const special=entries.filter(v=>ipCandidate(v)||/[^\x00-\x7f]/.test(v)||v.startsWith('*.'))
+				const names=new Map(),skipped=new Map()
 				// Changing the mode does not change the spelling. Reject disabled
 				// wildcards locally, even if they were valid in the previous mode.
-				for(const v of special)if(draft?.names.has(v))names.set(v,draft.names.get(v))
-				const item=draft={entries,special,names,subdomains:sub.checked,request:new AbortController()}
+				for(const v of special){
+					if(draft?.names.has(v))names.set(v,draft.names.get(v))
+					if(draft?.skipped.has(v))skipped.set(v,draft.skipped.get(v))
+				}
+				const item=draft={entries,special,names,skipped,subdomains:sub.checked,request:new AbortController()}
 				sub.parentElement.hidden=!!addresses&&addresses===entries.length
 				ipHint.hidden=!addresses
 				if(!item.subdomains&&special.some(v=>v.startsWith('*.'))){
@@ -3598,7 +3647,7 @@
 					count.className='mp-error'
 					return
 				}
-				if(names.size===special.length)return finishCount(item)
+				if(names.size+skipped.size===special.length)return finishCount(item)
 				count.textContent='Считаю записи…'
 				count.className='mp-info'
 				timer=setTimeout(()=>{
@@ -3612,13 +3661,16 @@
 				const label=name.value.trim(),item=draft
 				if(!label||!item.entries.length)return notice('error','Укажите название и хотя бы один домен, IPv4 или подсеть.')
 				if(d.lists.some(v=>v!==g&&v.name.toLowerCase()===label.toLowerCase()))return notice('error','Такой список уже есть.')
-				const bad=item.entries.find(v=>!isIP(v)&&(!v.includes('.')||/[:\/?#@\\]/.test(v)||(!item.subdomains&&v.startsWith('*.'))))
+				const bad=item.entries.find(v=>!ipCandidate(v)&&(!v.includes('.')||/[:\/?#@\\]/.test(v)||(!item.subdomains&&v.startsWith('*.'))))
 				if(bad)return notice('error','Проверьте «'+bad.slice(0,60)+'». Нужен домен, публичный IPv4 или подсеть IPv4 без https://, порта и пути.')
 				clearTimeout(timer)
 				const domains=await normalize(item)
 				if(item!==draft||!raw.isConnected)return
+				if(!domains.length)return notice('error','Нет подходящих записей. Добавьте домен, публичный IPv4 или подсеть IPv4.')
 				if(other+domains.length>listLimit)return notice('error','Во всех списках вместе доступно до '+entryCount(listLimit)+' записей.')
 				const id=g?.id||crypto.randomUUID().replaceAll('-','')
+				if(item.skipped.size)skippedByList.set(id,item.skipped)
+				else skippedByList.delete(id)
 				const entry={id,name:label,domains,subdomains:item.subdomains}
 				if(g)Object.assign(g,entry)
 				else d.lists.push(entry)
@@ -4356,6 +4408,7 @@
 			const bar=make('div','mp-route-tools')
 			bar.append(make('b','',count?'Всего '+addresses(count):'Пока нет списков'),bt('+ Список',()=>editList()))
 			section.body.append(bar)
+			for(const g of d.lists)if(skippedByList.has(g.id))section.body.append(skippedInfo(skippedByList.get(g.id),g.name))
 			if(!d.lists.length)return
 			const grid=make('div','mp-list-grid')
 			const uses=new Map()

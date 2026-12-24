@@ -576,22 +576,34 @@ def keenetic_session(url,token,operation):
                        ('X-NDM-Challenge','X-NDMA-Challenge','WWW-Authenticate')),
                        'По этому адресу нет запроса авторизации Keenetic. Проверьте домен и порт.')
         def request(query,*,ping=False):
+            writing=not ping and isinstance(query,list) and any(
+                key in cmd for cmd in query for key in ('object-group','dns-proxy','system'))
             with closing(connect()) as c:
                 c.request('GET' if ping and query is None else 'POST','/rci/tools/ping' if ping else '/rci/',
                           body=None if query is None else json.dumps(query).encode(),headers={
                     **headers,'Content-Type':'application/json','X-NDMA-TKN':token,
                     'Origin':target.geturl(),'Referer':target.geturl()+'/'})
-                with c.getresponse() as r:
-                    expect(r.status!=401,'Роутер отклонил токен. Проверьте его или создайте новый.')
-                    expect(r.status!=403,'Роутер запретил чтение. Проверьте права токена и удалённый доступ.')
-                    expect(r.status==200 and r.getheader('Content-Encoding','identity').lower()=='identity',
-                           'Не удалось прочитать настройки Keenetic. Проверьте адрес и права токена.')
-                    # A full read includes both running and saved groups. During
-                    # replacement the running view can also include the old set.
-                    limit=32768 if ping else (KS_VIEW_BYTES if query==KS_VIEW_QUERY else 4*1024*1024)
-                    data=r.read(limit+1)
-                    expect(len(data)<=limit and r.length in (None,0),'Получен слишком большой или неполный ответ Keenetic.')
-                    return json.loads(data)
+                # A confirmed connection can take longer to return a large
+                # snapshot or apply hundreds of records than to open TLS.
+                if writing:c.sock.settimeout(KS_WRITE_TIMEOUT)
+                elif query==KS_VIEW_QUERY:c.sock.settimeout(15)
+                try:return response(c,query,ping)
+                except (TimeoutError,ConnectionResetError,http.client.RemoteDisconnected,http.client.IncompleteRead):
+                    if writing:raise WriteUnconfirmed('Keenetic не успел подтвердить запись. Часть изменений могла сохраниться. Проверьте синхронизацию в карточке клиента.') from None
+                    if query==KS_VIEW_QUERY:raise Stop('Keenetic не успел передать списки и маршруты. Повторите проверку позже.') from None
+                    raise
+        def response(c,query,ping):
+            with c.getresponse() as r:
+                expect(r.status!=401,'Роутер отклонил токен. Проверьте его или создайте новый.')
+                expect(r.status!=403,'Роутер запретил доступ. Проверьте права токена и удалённый доступ.')
+                expect(r.status==200 and r.getheader('Content-Encoding','identity').lower()=='identity',
+                       'Не удалось получить ответ Keenetic. Проверьте адрес и права токена.')
+                # A full read includes both running and saved groups. During
+                # replacement the running view can also include the old set.
+                limit=32768 if ping else (KS_VIEW_BYTES if query==KS_VIEW_QUERY else 4*1024*1024)
+                data=r.read(limit+1)
+                expect(len(data)<=limit and r.length in (None,0),'Получен слишком большой или неполный ответ Keenetic.')
+                return json.loads(data)
         return operation(request,address,target.hostname)
     except ssl.SSLError:
         raise Stop('Не удалось проверить HTTPS. Проверьте сертификат и доменное имя роутера.') from None
@@ -603,6 +615,8 @@ def keenetic_session(url,token,operation):
 # Sync is deliberately separate from a connection check. Only the worker has
 # network access. The browser never supplies router commands, addresses or IDs.
 KS_LIMIT=300
+KS_WRITE_TIMEOUT=45
+KS_WRITE_BATCH=2*KS_LIMIT
 KS_SAVED_PARTS=64
 # Record old and new IDs until routes have been checked and saved. Only
 # an outstanding operation may use the extra slots, including on restore.
@@ -617,6 +631,7 @@ KS_CHANGED='Списки или маршруты изменились. Нужн�
 KS_MANUAL='Список или маршрут MyProxy изменён вручную. Сверьте его в Keenetic. Перезапись остановлена.'
 
 class JournalFull(Stop):pass
+class WriteUnconfirmed(Stop):pass
 
 def ks_hash(value):
     return hashlib.sha256(json.dumps(value,sort_keys=True,separators=(',',':')).encode()).hexdigest()
@@ -732,7 +747,7 @@ def ks_owned(pair,sync):
     for view in pair:
         foreign,seen=ks_parts(view,parts,sync['interface'])
         if sync['pending']:
-            # Recovery requires a fresh manual preview. A different baseline
+            # Recovery requires a fresh preview. A different baseline
             # is safe only once all intervening edits have been saved and
             # each remaining managed part still passes the interrupted plan.
             expect(sync['pending']==foreign or pair[0]==pair[1],KS_CHANGED)
@@ -746,6 +761,13 @@ def ks_owned(pair,sync):
     if not sync['pending']:
         expect(pair[0]==pair[1],'На Keenetic есть несохранённые правки списков или маршрутов. Сначала завершите их в панели роутера.')
     return found[0]
+
+def ks_relink_candidate(sync):
+    """Only an existing automatic binding with newly staged groups."""
+    if not (sync.get('pending') and sync['auto'] and sync['updated'] and not sync['hold']):return False
+    parts=sync['parts'].values()
+    return (any(v['index'] for v in parts) and any(not v['index'] for v in parts) and
+            all(v.get('exclusive',True)==sync.get('exclusive',True) for v in parts))
 
 def ks_split(wanted,old):
     # Keep stable slots and order. Do not temporarily exceed the editor limit.
@@ -964,7 +986,7 @@ def ks_plan(job,pair,interface,title):
             trimming.append({'object-group':{'fqdn':{k:{'include':[{'address':v,'no':True} for v in drop]}}}})
         hashes=list(dict.fromkeys(ks_hash(sorted(x)) for x in (before,before|after,after) if x))
         pending[k]=dict(hashes=hashes,index=index,exclusive=current[k]['exclusive'] if before else exclusive)
-        action='remove' if not after else 'create' if not before else 'update' if extra or drop or not index else 'keep'
+        action='remove' if not after else 'create' if not before else 'update' if extra or drop else 'link' if not index else 'keep'
         parts.append(dict(name=ks_label(k),count=len(after),action=action,added=len(extra),removed=len(drop),kind=ks_kind(k)))
     # Include the saved view in recovery if an earlier request lost its reply.
     for k,v in ks_parts(pair[1],sync['parts'],interface)[1].items():
@@ -976,6 +998,17 @@ def ks_plan(job,pair,interface,title):
         raise JournalFull('Несколько замен прервались. Верните последние отправленные списки и завершите синхронизацию. '
                           'Крайний вариант — «Удалить с Keenetic списки и маршруты MyProxy» и повторная синхронизация.')
     journal=ks_validate(dict(sync,pending=foreign,parts=pending,exclusive=exclusive))
+    if job.get('relink'):
+        # A lost response can leave all entries saved but the new groups
+        # unlinked. Never auto-retry an edit, removal or mode change. Check
+        # the same conditions on both the preview and the signed-off plan.
+        expect(ks_relink_candidate(sync) and not job['clear'] and job['rulesEnabled'] and
+               sync['scope']==job['scope'] and exclusive==sync['exclusive'] and
+               pair[0]==pair[1] and foreign==sync['pending'] and
+               sync['parts'].keys()==current.keys()==desired.keys() and
+               not (adding or trimming or unlinking or removing) and
+               all(not v['index'] or current[k]['index']==v['index'] for k,v in sync['parts'].items()),
+               'Не удалось подтвердить прерванную запись. Сверьте списки и маршруты в разделе «Синхронизация».')
     ticket=ks_hash([job['ref'],job['rev'],job['url'],job['address'],job['peer'],job['server'],job['sources'],
                     job['clear'],job['sync'],interface,exclusive,desired,pair])
     changed=bool(adding or linking or trimming or unlinking or removing or sync['pending'])
@@ -997,6 +1030,55 @@ def ks_write(call,commands):
     expect(isinstance(reply,list) and len(reply)==len(commands) and all(isinstance(x,dict) for x in reply) and success(reply),
            'Keenetic не подтвердил изменение. Повторите проверку в карточке клиента.')
 
+def ks_batches(operations,before,after):
+    # Group hashes in the recovery journal cover complete groups. Never
+    # split a single group or send any route before all its members exist.
+    # A phase consists entirely of additions, trims, route changes, or
+    # removals. Only additions and trims contain sets of individual entries.
+    first=operations[0].get('object-group',{}).get('fqdn')
+    if not isinstance(first,dict):
+        yield operations,after
+        return
+    partial=dict(before)
+    batch=[]
+    size=0
+    for command in operations:
+        groups=command['object-group']['fqdn']
+        (key,change),=groups.items()
+        count=len(change['include'])
+        if batch and size+count>KS_WRITE_BATCH:
+            yield batch,dict(partial)
+            batch=[]
+            size=0
+        batch.append(command)
+        size+=count
+        partial[key]=after[key]
+    if batch:yield batch,after
+
+def ks_check_ips(call,desired):
+    """Verify static IP membership separately from the configuration.
+    Never replay a confirmed write because the runtime view is slow."""
+    from http.client import HTTPException
+    for key,values in desired.items():
+        if ks_kind(key)!='i':continue
+        expected={ip.IPv4Network(v) for v in values}
+        label=ks_label(key)
+        for delay in (0,.75,1.5):
+            if delay:time.sleep(delay)
+            try:
+                # A single group per request also works on firmware that
+                # refuses a combined runtime query across several groups.
+                row,=call([{'show':{'object-group':{'fqdn':{'group':key}}}}])
+                policies=row['show']['object-group']['fqdn']['policy']
+                active=[g for p in policies for g in p.get('group',[])
+                        if g.get('group-name')==key and g.get('enabled') is True]
+                if any({ip.IPv4Network(e.get('fqdn-ace') or e['fqdn']) for e in g['entry']
+                        if e.get('type','config')=='config'}==expected for g in active):break
+            except (Stop,OSError,HTTPException,ValueError,TypeError,KeyError,AttributeError):
+                return 'Настройки сохранены. Не удалось проверить активные IP в «'+label+'».'
+        else:return 'Настройки сохранены. Keenetic пока не подтвердил все активные IP в «'+label+'».'
+    return ''
+
 def ks_sync(call,job):
     interface,title=ks_interface(call,job)
     pair=ks_read(call)
@@ -1011,7 +1093,10 @@ def ks_sync(call,job):
                 # interrupted plan. Ownership and drift errors still abort.
                 report['alternate']=None
             else:report['alternate']={k:alternate[k] for k in ('parts','ticket','changed','exclusive')}
-        return dict(report=report,journal=journal)
+        result=dict(report=report,journal=journal)
+        if job.get('verifyIps') and not report['changed']:
+            result['ipError']=ks_check_ips(call,desired)
+        return result
     expect(report['canApply'] and job['ticket']==report['ticket'],KS_CHANGED)
     old_keys=set(old)
     new_keys=set(desired)
@@ -1028,17 +1113,25 @@ def ks_sync(call,job):
             expect(part['hashes']==[ks_hash(sorted(members[k]))] and bool(part['index'])==(k in selected) and
                    (not idx or not part['index'] or idx==part['index']),KS_CHANGED)
         return parts
-    for operations,members,selected in zip(steps,expected_members,expected_routes):
+    for operations,before,members,selected in zip(steps,[old]+expected_members[:-1],expected_members,expected_routes):
         if not operations:continue
-        # Compare immediately before each write, including the original order of
-        # every unrelated route. Never delete by label, group prefix or position.
-        expect(ks_interface(call,job)[0]==interface and ks_read(call)==pair,KS_CHANGED)
-        ks_write(call,operations)
-        pair=ks_read(call)
-        validate(pair[0],members,selected)
-        expect(ks_parts(pair[1],journal['parts'],interface)[0]==journal['pending'],KS_CHANGED)
+        for batch,expected in ks_batches(operations,before,members):
+            # Compare immediately before each write, including the original order of
+            # every unrelated route. Never delete by label, group prefix or position.
+            expect(ks_interface(call,job)[0]==interface and ks_read(call)==pair,KS_CHANGED)
+            try:ks_write(call,batch)
+            except WriteUnconfirmed:
+                # For additions only, an independent read can prove that
+                # the exact batch arrived. Never repeat an uncertain POST.
+                if operations is not steps[0]:raise
+                expect(ks_interface(call,job)[0]==interface,KS_CHANGED)
+            pair=ks_read(call)
+            validate(pair[0],expected,selected)
+            expect(ks_parts(pair[1],journal['parts'],interface)[0]==journal['pending'],KS_CHANGED)
     final=validate(pair[0],desired,new_keys)
-    if report['changed'] and pair[0]!=pair[1]:
+    # RCI may already return identical views before the UI observes a
+    # save. Explicitly finish every actual change, including route-only fixes.
+    if any(steps) or pair[0]!=pair[1]:
         expect(ks_interface(call,job)[0]==interface and ks_read(call)==pair,KS_CHANGED)
         ks_write(call,[{'system':{'configuration':{'save':{}}}}])
         for delay in (0.25,0.75,1.5):
@@ -1048,7 +1141,7 @@ def ks_sync(call,job):
         expect(pair[0]==pair[1] and validate(pair[0],desired,new_keys)==final,
                'Не подтверждено сохранение Keenetic. Проверьте списки повторно.')
     state=ks_validate(dict(journal,parts=final,pending='',hold=False,auto=job['auto'],updated=int(time.time())))
-    return dict(state=state)
+    return dict(state=state,ipError=ks_check_ips(call,desired) if report['changed'] or job.get('verifyIps') else '')
 
 
 def maintain_port(st):

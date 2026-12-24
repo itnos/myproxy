@@ -26,6 +26,24 @@ def draft_checks():
         reject(C.run,dict(q,domains=['example.org']*10_001))
         reject(C.run,dict(q,domains=['*.1.1.1.1']))
         reject(C.run,dict(q,apply=True))
+        reject(C.run,dict(q,skipInvalidIPs=1))
+        invalid=['0.0.0.0','10.1.2.3','100.64.0.0/10','127.0.0.1','169.254.1.2','172.16.0.0/12',
+                 '192.168.1.1','198.18.0.0/15','192.0.2.10','198.51.100.0/24','203.0.113.2','192.88.99.1',
+                 '224.0.0.1','255.255.255.255','8.0.0.0/6','0.0.0.0/0','2001:db8::1','::1','::ffff:8.8.8.8',
+                 '1.2.3.400','1.2.3.4/33','1.2.3.4/24','1.2.3.4/xyz','8.8.8.8:53','010.0.0.1']
+        public=['8.0.0.0/8','100.63.255.255','100.128.0.0','172.15.255.255','172.32.0.0','1.1.1.0/31']
+        filtered=dict(q,skipInvalidIPs=True,domains=names+invalid+public)
+        result=C.run(filtered)
+        assert result['domains']==expected+[None]*len(invalid)+public
+        assert set(result['skipped'])=={str(len(names)+i) for i in range(len(invalid))}
+        assert all(result['skipped'].values())
+        reject(C.run,dict(filtered,skipInvalidIPs=False))
+        for bad in ('https://site.test:8443','site.test:443','site.test/path','*.8.8.8.8','broken..test'):
+            reject(C.run,dict(filtered,domains=['192.168.0.4',bad]))
+        assert C.run(dict(filtered,domains=invalid))['domains']==[None]*len(invalid)
+        bulk=[f'10.0.{i//256}.{i%256}' for i in range(9999)]+['8.8.8.0/24']
+        result=C.run(dict(filtered,domains=bulk))
+        assert len(result['skipped'])==9999 and result['domains'][-1]=='8.8.8.0/24'
         assert C.run(dict(q,domains=['*.example.org']))['domains']==['example.org']
         reject(C.run,dict(q,domains=['*.example.org'],subdomains=False))
         for sub in (True,False):
@@ -34,6 +52,8 @@ def draft_checks():
     first=dict(id='a',name='Alias',subdomains=True,domains=names[:3])
     second=dict(id='b',name='Other',subdomains=True,domains=[f's{i}.test' for i in range(9999)])
     config=dict(lists=[first,second],enabled=False,default='block',unknown='block',rules=[])
+    for value in invalid:
+        reject(N.domain_settings,dict(config,lists=[dict(first,domains=['site.test',value])]))
     mixed=N.domain_settings(dict(config,lists=[dict(first,domains=names)]))
     assert mixed['lists'][0]['domains']==list(dict.fromkeys(expected))
     assert [len(g['domains']) for g in N.domain_settings(config)['lists']]==[1,9999]
@@ -49,8 +69,10 @@ def draft_checks():
             assert post(dict(q,config={})).status_code==400
             assert post(dict(q,subdomains=1)).status_code==400
             assert post(dict(q,domains='invalid')).status_code==400
+            assert post(dict(q,skipInvalidIPs='true')).status_code==400
             assert not call.called
             assert post(q).get_json()==dict(domains=expected)
+            assert post(filtered).get_json()==C.run(filtered)
             call.reset_mock()
             over=post(dict(q,domains=['a'*(12*1024*1024 if path.endswith('transfer') else 12288)]))
             assert over.status_code==413 and not call.called

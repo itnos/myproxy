@@ -37,6 +37,13 @@ class Router:
     def call(self,cmds):
         if cmds==[{'show':{'interface':{}}}]:
             return [{'show':{'interface':{'Wireguard1':clone(self.interface)}}}]
+        if 'object-group' in cmds[0].get('show',{}):
+            key=cmds[0]['show']['object-group']['fqdn']['group']
+            assert len(cmds)==1 and key in self.managed() and I.ks_kind(key)=='i'
+            enabled=any(r['group']==key for r in self.rc[1])
+            entries=[dict(fqdn=v,type='config') for v in self.managed()[key]] if enabled else []
+            row={'group-name':key,'enabled':enabled,'entry':entries}
+            return [{'show':{'object-group':{'fqdn':{'policy':[{'group':[row]}]}}}}]
         if 'show' in cmds[0]:
             self.reads+=1
             out=[]
@@ -592,6 +599,143 @@ class Sync(unittest.TestCase):
             self.check_foreign()
             self.apply(clear=True)
             self.router.writes.clear()
+    def ip_expansion(self):
+        # Same distribution as a small existing installation importing
+        # another 1,128 individual IPv4s and CIDRs in one save.
+        domains=[f's{i}.test' for i in range(287)]
+        ips=[f'8.0.{i//256}.{i%256}' for i in range(306)]
+        ips.extend(f'9.{i//256}.{i%256}.0/24' for i in range(980))
+        self.large_policy(domains+ips[:158])
+        self.apply(auto=True)
+        self.router.writes.clear()
+        self.large_policy(domains+ips)
+        return domains+ips
+    def test_large_ip_sync_confirms_in_batches_before_linking(self):
+        wanted=self.ip_expansion()
+        call=self.router.call
+        batches=[]
+        def check(cmds):
+            if 'object-group' in cmds[0]:
+                self.assertTrue(C.ks_status(N.settings(),self.ref)['applying'])
+                batches.append(sum(len(next(iter(c['object-group']['fqdn'].values()))['include']) for c in cmds))
+            if 'dns-proxy' in cmds[0]:
+                self.assertCountEqual([v for rows in self.router.managed().values() for v in rows],wanted)
+            return call(cmds)
+        with patch.object(self.router,'call',side_effect=check):C.ks_tick({})
+        self.assertEqual(sum(batches),1128)
+        self.assertGreater(len(batches),1)
+        self.assertLessEqual(max(batches),I.KS_WRITE_BATCH)
+        self.assertEqual(sum('dns-proxy' in c for c in self.router.writes),4)
+        self.assertEqual(len(self.sync()['parts']),6)
+        self.assertTrue(all(p['index'] for p in self.sync()['parts'].values()))
+        self.assertNotIn('applying',C.ks_status(N.settings(),self.ref))
+        self.check_large(wanted)
+    def test_explicit_save_even_when_views_match_and_retry_runtime_without_writing(self):
+        self.ip_expansion()
+        call=self.router.call
+        def lag(cmds):
+            result=call(cmds)
+            if 'object-group' in cmds[0].get('show',{}):
+                entry=result[0]['show']['object-group']['fqdn']['policy'][0]['group'][0]['entry']
+                entry[0]['fqdn']='8.8.8.8' # same size but wrong address
+            else:self.router.sc=clone(self.router.rc)
+            return result
+        with patch.object(self.router,'call',side_effect=lag):C.ks_tick({})
+        self.assertEqual(sum('system' in cmd for cmd in self.router.writes),1)
+        self.assertIn('активные IP',C.ks_status(N.settings(),self.ref)['ipError'])
+        self.assertFalse(self.sync()['pending'])
+        self.router.writes.clear()
+        with patch.object(self.router,'call',side_effect=lag):C.ks_tick({})
+        self.assertTrue(C.ks_status(N.settings(),self.ref)['ipError'])
+        C.ks_tick({})
+        self.assertFalse(C.ks_status(N.settings(),self.ref).get('ipError'))
+        self.assertFalse(self.router.writes)
+    def test_auto_recovers_only_exact_saved_groups_after_lost_add_reply(self):
+        wanted=self.ip_expansion()
+        self.router.lose=5  # existing slot and four new groups, no new routes yet
+        C.ks_tick({})
+        self.assertTrue(self.sync()['pending'])
+        self.assertEqual(len(self.router.writes),5)
+        self.assertEqual([p['action'] for p in self.preview()['parts']].count('link'),4)
+        self.assertNotIn('applying',C.ks_status(N.settings(),self.ref))
+        self.router.lose=None
+        self.router.writes.clear()
+        current=clone(self.router.rc)
+        def protected():
+            C.ks_tick({})
+            self.assertTrue(self.sync()['pending'])
+            self.assertFalse(self.router.writes)
+        protected()  # unsaved changes
+        for change in ('foreign','manual','missing','previous_route'):
+            self.router.rc=clone(current)
+            groups,routes,_=self.router.rc
+            new=next(k for k,v in self.sync()['parts'].items() if not v['index'])
+            if change=='foreign':groups['test']['description']='another name'
+            if change=='manual':groups[new]['include'][0]['address']='8.8.8.8'
+            if change=='missing':del groups[new]
+            if change=='previous_route':routes.pop()
+            self.router.sc=clone(self.router.rc)
+            protected()
+        self.router.rc=clone(current)
+        self.router.sc=clone(current)
+        self.large_policy(wanted+['late.test'])
+        protected()
+        self.large_policy(wanted[:-1])
+        protected()
+        self.large_policy(wanted)
+        C.ks_tick({})
+        self.assertEqual([next(iter(c)) for c in self.router.writes],['dns-proxy']*4+['system'])
+        self.check_large(wanted)
+        self.assertNotIn('error',C.ks_status(N.settings(),self.ref))
+        self.router.writes.clear()
+        C.ks_tick({})
+        self.assertFalse(self.router.writes)
+        # The next saved change must not require a new manual binding.
+        updated=wanted[:-1]+['1.1.1.1']
+        self.large_policy(updated)
+        C.ks_tick({})
+        self.check_large(updated)
+        self.large_policy(wanted[:287])
+        C.ks_tick({})
+        self.check_large(wanted[:287])
+    def test_lost_ack_in_middle_requires_full_batch_and_does_not_resend(self):
+        wanted=self.ip_expansion()
+        call=self.router.call
+        writes=[]
+        def lose_second(cmds):
+            result=call(cmds)
+            if 'object-group' in cmds[0]:
+                writes.extend(next(iter(c['object-group']['fqdn'])) for c in cmds)
+                if len(writes)==4:raise I.WriteUnconfirmed('timeout')
+            return result
+        with patch.object(self.router,'call',side_effect=lose_second):C.ks_tick({})
+        self.assertEqual(len(set(writes)),len(writes))
+        self.check_large(wanted)
+    def test_unconfirmed_incomplete_batch_never_gets_a_route(self):
+        self.ip_expansion()
+        call=self.router.call
+        def partial(cmds):
+            if 'object-group' in cmds[0]:
+                call(cmds[:1])
+                raise I.WriteUnconfirmed('timeout')
+            return call(cmds)
+        with patch.object(self.router,'call',side_effect=partial):C.ks_tick({})
+        self.router.sc=clone(self.router.rc)
+        C.ks_tick({})
+        self.assertTrue(self.sync()['pending'])
+        self.assertEqual(len(self.router.writes),1)
+        self.assertIn('object-group',self.router.writes[0])
+    def test_interrupted_manual_apply_does_not_resume_with_auto_disabled(self):
+        self.ip_expansion()
+        self.router.lose=5
+        lab.rejected(self.apply,auto=False)
+        self.router.sc=clone(self.router.rc)
+        self.assertTrue(self.sync()['pending'])
+        self.assertFalse(self.sync()['auto'])
+        self.assertIsNone(C.ks_due(N.settings(),{},0))
+        self.router.writes.clear()
+        C.ks_tick({})
+        self.assertFalse(self.router.writes)
     def test_wait_for_first_rule_and_last_rule_guard(self):
         d=N.settings()['domainRouting']
         self.change(dict(d,rules=[]))

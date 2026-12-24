@@ -244,6 +244,7 @@ _ks_writer=threading.Lock()
 _ks_requests={}
 _ks_results={}
 _ks_retry={}
+_ks_writing={}
 def ks_dns_path(ref):
     require(T.valid_ref(ref),I.KS_BAD)
     return N.ROOT/('keenetic-dns-'+ref+'.json')
@@ -435,8 +436,9 @@ def ks_status(st,ref):
     status=dict(auto=sync.get('auto',False),exclusive=sync.get('exclusive',True),hold=sync.get('hold',False),updated=sync.get('updated',0),
                 count=len(sync.get('parts',{})),pending=bool(sync.get('pending')))
     last=_ks_status.get(ref)
-    if status['auto'] and not status['hold'] and last and last[0]==record['box']:status.update(last[1])
-    if _ks_requests.get(ref,(None,))[0]==record['box']:status['applying']=True
+    if not status['hold'] and last and last[0]==record['box']:
+        if status['auto'] or last[1].get('ipError'):status.update(last[1])
+    if _ks_requests.get(ref,(None,))[0]==record['box'] or _ks_writing.get(ref)==record['box']:status['applying']=True
     if _ks_results.get(ref,(None,))[0]==record['box']:status.update(_ks_results[ref][1])
     data=ks_dns_read(record,ref)
     if data and data['batch']:
@@ -482,10 +484,13 @@ def ks_job(st,ref,address,clear):
 
 def ks_worker(job):
     user=pwd.getpwnam('myproxy')
+    # Leave the diagnostic and preview deadlines alone. A large apply
+    # has several independently verified writes, each with its own timeout.
+    timeout=95+job.get('batchTime',0)
     try:
         p=sp.run(['/usr/bin/python3','-B',str(BASE/'ingress.py'),'--keenetic-sync'],
                  cwd=str(BASE),user=user.pw_uid,group=user.pw_gid,extra_groups=(),
-                 input=json.dumps(job),stdout=sp.PIPE,stderr=sp.DEVNULL,text=True,timeout=95,
+                 input=json.dumps(job),stdout=sp.PIPE,stderr=sp.DEVNULL,text=True,timeout=timeout,
                  env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8'})
     except sp.TimeoutExpired:
         raise Reject('Истекло время ожидания Keenetic. Снова проверьте состояние в карточке.') from None
@@ -510,8 +515,12 @@ def ks_execute(q,current,background=False,queued=False):
         if previous:I.ks_validate(previous)
         require(not clear or previous,'Нет сохранённых списков MyProxy.')
         if background:
-            require(previous and previous['auto'] and not previous['hold'] and not previous['pending'],I.KS_BAD)
+            require(previous and previous['auto'] and not previous['hold'] and
+                    (not previous['pending'] or I.ks_relink_candidate(previous)),I.KS_BAD)
     job=ks_job(st,ref,q['address'],clear)
+    if background and previous['pending']:job['relink']=True
+    last=_ks_status.get(ref)
+    if last and last[0]==before['box'] and last[1].get('ipError'):job['verifyIps']=True
     if q['op']=='keenetic_compare':
         result=ks_worker(dict(job,compare=True))
         with lock:
@@ -541,20 +550,29 @@ def ks_commit(q,current,job,before,preview,background):
         st=current()
         record=st['keenetic'][ref]
         require(record==before,I.KS_CHANGED)
+        if 'ipError' in preview:
+            _ks_status[ref]=(record['box'],dict(checked=int(time.time()),ipError=preview['ipError']))
         if q['op']=='keenetic_preview':
             return dict(ok=True,plan=report,status=ks_status(st,ref),rev=st['rev'])
         require(background or q['ticket']==report['ticket'],I.KS_CHANGED)
         require(report['canApply'],'Маршрутизация в MyProxy выключена. Списки на роутере сохранены.')
         if background and not report['changed']:
-            _ks_status[ref]=(record['box'],dict(checked=int(time.time())))
+            if 'ipError' not in preview:_ks_status[ref]=(record['box'],dict(checked=int(time.time())))
             ks_dns_checkpoint(record,ref,job,False)
             return
         if report['changed']:
             # Durable allowlist of only the old, intermediate and intended
             # versions. A dropped response cannot turn an unknown list into ours.
+            if not q['auto']:journal['auto']=False
             record['sync']=journal
             N.save(st)
-    result=ks_worker(dict(job,ticket=report['ticket'],auto=q['auto']))
+            _ks_writing[ref]=record['box']
+    try:
+        changes=sum(p['added']+p['removed'] for p in report['parts'])
+        extra=min(40,changes//I.KS_WRITE_BATCH)*20
+        result=ks_worker(dict(job,ticket=report['ticket'],auto=q['auto'],batchTime=extra))
+    finally:
+        _ks_writing.pop(ref,None)
     finished=I.ks_validate(result['state'])
     require(not finished['pending'] and finished['scope']==journal['scope'] and
             finished['interface']==journal['interface'] and finished['auto']==q['auto'] and
@@ -566,7 +584,8 @@ def ks_commit(q,current,job,before,preview,background):
         require(record.get('sync')==(journal if report['changed'] else previous),I.KS_CHANGED)
         if clear or (report['waiting'] and not q['auto']):record.pop('sync',None)
         else:record['sync']=finished
-        _ks_status.pop(ref,None)
+        if result.get('ipError'):_ks_status[ref]=(record['box'],dict(checked=int(time.time()),ipError=result['ipError']))
+        else:_ks_status.pop(ref,None)
         if not background:st['rev']+=1
         N.save(st)
         _ks_results.pop(ref,None)
@@ -580,11 +599,12 @@ def ks_due(st,schedule,now):
     live=set()
     for ref,record in st.get('keenetic',{}).items():
         sync=record.get('sync',{})
-        if not sync.get('auto') or sync['hold'] or sync['pending'] or ref in st.get('paused',[]):continue
+        if not sync.get('auto') or sync['hold'] or ref in st.get('paused',[]):continue
+        if sync['pending'] and not (I.ks_relink_candidate(sync) and N.domain_enabled(st)):continue
         live.add(ref)
         # Only saved, relevant rule changes reset this timer.
         signature=I.ks_hash([ks_sources(st,ref),N.domain_enabled(st),st.get('endpoint'),
-                             st.get('clientEntries',{}).get(ref),record['box'],sync.get('exclusive',True)])
+                             st.get('clientEntries',{}).get(ref),record['box'],sync.get('exclusive',True),sync['pending']])
         if ref not in schedule or schedule[ref][0]!=signature:
             schedule[ref]=(signature,now)
     for ref in set(schedule)-live:schedule.pop(ref)
@@ -611,7 +631,9 @@ def ks_background(st,ref):
         with lock:
             if N.settings()['rev']!=st['rev']:return time.monotonic()
         msg=str(exc) if isinstance(exc,(Reject,I.Stop)) else 'Проверка Keenetic не завершена.'
-        _ks_status[ref]=(record['box'],dict(error=msg[:200],checked=int(time.time())))
+        last=_ks_status.get(ref)
+        prior=last[1].get('ipError') if last and last[0]==record['box'] else None
+        _ks_status[ref]=(record['box'],dict(error=msg[:200],checked=int(time.time()),ipError=prior))
         retry=60
     return time.monotonic()+retry
 
@@ -2763,12 +2785,29 @@ def run(q):
     if op=='domain_normalize':
         # Pure draft validation. It must never reserve the writer, resolve
         # names on the network, save the configuration or trigger router sync.
-        require(set(q)=={'op','rev','domains','subdomains'} and type(q['domains']) is list
+        filter_ips=q.get('skipInvalidIPs',False)
+        require(set(q)-{'skipInvalidIPs'}=={'op','rev','domains','subdomains'} and type(filter_ips) is bool and type(q['domains']) is list
                 and type(q['subdomains']) is bool and len(q['domains'])<=N.DOMAIN_ENTRIES
                 and all(isinstance(v,str) for v in q['domains']),'Проверьте параметры списка.')
         # One result per input, so the editor can reuse unchanged names and
         # deduplicate them with the plain ASCII entries in their original order.
-        return dict(domains=[N.domain_item(v,q['subdomains']) for v in q['domains']])
+        if not filter_ips:return dict(domains=[N.domain_item(v,q['subdomains']) for v in q['domains']])
+        items=[]
+        skipped={}
+        for i,raw in enumerate(q['domains']):
+            try:items.append(N.domain_item(raw,q['subdomains']))
+            except N.DomainError as e:
+                # Only a draft may omit unusable IPs. A bad domain, URL or
+                # wildcard still requires correction before saving a rule.
+                value=raw.strip()
+                if isinstance(e,N.AddressError):reason=e.reason
+                elif re.fullmatch(r'[0-9.]+/\S*',value):reason='Нужна маска от /0 до /32'
+                elif re.fullmatch(r'[0-9.]+:\d+',value):reason='Укажите IPv4 без порта'
+                elif value.count(':')>=2 and '://' not in value:reason='IPv6 не поддерживается'
+                else:raise
+                items.append(None)
+                skipped[str(i)]=reason
+        return dict(domains=items,skipped=skipped)
     if op=='resources':
         require(set(q)=={'op','rev','period'} and q['period'] in ('now','hour','day') and
                 type(q['rev']) is int and q['rev']>=0,'Проверьте период статистики.')

@@ -1,5 +1,5 @@
 """Fixture clients, temporary vaults, and a loopback HTTPS fixture. No real router."""
-import contextlib, copy, http.server, io, json, os, secrets, socket, ssl, subprocess
+import contextlib, copy, http.client, http.server, io, json, os, secrets, socket, ssl, subprocess
 import sys, tempfile, threading, unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -302,6 +302,30 @@ class Transport(unittest.TestCase):
                         self.assertEqual(events,[('/rci/show/system',True),
                             ('/rci/tools/ping',True,'router.example.org:8443',data),
                             ('/rci/tools/ping',True,'GET')])
+                        # Check the actual TLS socket deadline at the point
+                        # where a slow router has accepted the POST body.
+                        response=http.client.HTTPSConnection.getresponse
+                        deadlines=[]
+                        def observe(conn):
+                            deadlines.append(conn.sock.gettimeout())
+                            return response(conn)
+                        Router.data=b'[{}]'
+                        write=[{'object-group':{'fqdn':{'test':{'include':[dict(address='8.8.8.8')]}}}}]
+                        with patch.object(http.client.HTTPSConnection,'getresponse',observe):
+                            I.keenetic_session(URL,token,lambda call,*_:I.ks_write(call,write))
+                            I.keenetic_session(URL,token,lambda call,*_:call([{'show':{'interface':{}}}]))
+                        self.assertEqual(deadlines,[5,I.KS_WRITE_TIMEOUT,5,5])
+                        self.assertGreater(I.KS_WRITE_TIMEOUT,24)
+                        def lost(conn):
+                            result=response(conn)
+                            if conn.timeout==5 and result.status==200:
+                                result.close()
+                                raise TimeoutError
+                            return result
+                        with patch.object(http.client.HTTPSConnection,'getresponse',lost):
+                            with self.assertRaisesRegex(I.Stop,'подтвердить запись'):
+                                I.keenetic_session(URL,token,lambda call,*_:I.ks_write(call,write))
+                            with self.assertRaisesRegex(I.Stop,'Нет связи'):I.keenetic_probe(URL,token)
                         # A single read contains both views. At the instant
                         # of switching the running view includes both sets.
                         suffix=('.'+'a'*63)*3+'.'+'b'*49+'.test'

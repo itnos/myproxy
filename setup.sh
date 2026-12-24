@@ -1,5 +1,5 @@
 #!/bin/bash
-# MyProxy v1.7.5. Parse the whole function before running anything.
+# MyProxy v1.7.6. Parse the whole function before running anything.
 myproxy_setup() (
   set -euo pipefail
   umask 077
@@ -39,11 +39,11 @@ mp_done() {
   printf 'MyProxy · %s за %02d:%02d\n' "$1" "$((elapsed/60))" "$((elapsed%60))"
 }
   trap 'mp_stop_timer' EXIT
-  local file=install.sh expected='e2cd53cf3cdd0b62548bcbb711bd9c727621268dc19c5c76825479d8d502fdee' url tmp
+  local file=install.sh expected='4af674136991c4044feec3ce1c9f0d4f324328195a8a4888cc468b387642fc6a' url tmp
   if [[ "$#" -gt 0 && "$1" == --exit ]]; then
     shift
     file=install-exit.sh
-    expected='b02465d863b005fba0ca49c429a0495e1d6a1d129a016eecce33e06a733a9823'
+    expected='b1eac6bc8386635d26c228eba33565b6efc27500b2292ef607eac382b5a5946c'
   fi
   if [[ "$#" -eq 0 || "$1" != --check ]]; then
     export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -102,7 +102,7 @@ def update(ref):
             return
         time.sleep(1)
     sys.exit('Не удалось подтвердить результат. Проверьте журнал myproxy-update.')
-try:update('v1.7.5')
+try:update('v1.7.6')
 except U.UpdateError as exc:sys.exit(str(exc))
 except (OSError,KeyError,TypeError,ValueError):
     sys.exit('Не удалось подтвердить обновление. Проверьте службы myproxy-control и myproxy-update и установленную версию.')
@@ -130,10 +130,10 @@ fi
       apt-get -y --no-remove --no-install-recommends install wget ca-certificates
     fi
   fi
-  url="https://raw.githubusercontent.com/itnos/myproxy/v1.7.5/$file"
+  url="https://raw.githubusercontent.com/itnos/myproxy/v1.7.6/$file"
   tmp=$(mktemp -d)
   trap 'mp_stop_timer; rm -rf -- "$tmp"' EXIT
-  mp_stage 'v1.7.5 · Загружаю и проверяю установщик'
+  mp_stage 'v1.7.6 · Загружаю и проверяю установщик'
   if command -v wget >/dev/null; then
     wget --https-only -nv -T 30 -t 3 -O "$tmp/run.sh" "$url" || {
       echo 'Не удалось скачать установщик с GitHub. Проверьте интернет на сервере и повторите запуск.' >&2

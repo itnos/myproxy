@@ -96,7 +96,8 @@ def too_large(_):
                else 'Запрос слишком большой. Уменьшите объём данных.',413)
 
 def normalize_draft(q):
-    if set(q)!={'op','rev','domains','subdomains'} or type(q['domains']) is not list or type(q['subdomains']) is not bool:
+    if (set(q)-{'skipInvalidIPs'}!={'op','rev','domains','subdomains'} or type(q['domains']) is not list
+            or type(q['subdomains']) is not bool or type(q.get('skipInvalidIPs',False)) is not bool):
         return err('Проверьте параметры списка.',400)
     return send_control(q)
 
