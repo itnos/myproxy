@@ -1,8 +1,9 @@
 """Single-worker WSGI service. No VPN privileges, no generic proxy/command endpoint."""
-from flask import Flask, request, jsonify, send_from_directory, render_template_string, abort, redirect
+from flask import Flask, request, jsonify, send_from_directory, render_template_string, abort, redirect, g
 from argon2 import PasswordHasher,extract_parameters
 from argon2.exceptions import HashingError,VerificationError,VerifyMismatchError
-import hashlib, json, os, re, secrets, socket, threading, time
+import hashlib, ipaddress, json, os, re, secrets, socket, stat, threading, time
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 import ingress
 os.umask(0o077)
@@ -14,7 +15,11 @@ app=Flask('myproxy',static_folder=None)
 app.config['MAX_CONTENT_LENGTH']=12*1024*1024
 ph=PasswordHasher(time_cost=3,memory_cost=65536,parallelism=2)
 guard=threading.Lock()
+# Only first-login challenges and emergency short sessions live in memory.
 sessions={}; failures={}; admin='__Host-mp'
+IDLE=20*60
+NORMAL=8*60*60
+REMEMBER=7*24*60*60
 THEMES=('system','light','dark')
 
 def panel_theme():
@@ -99,26 +104,137 @@ def login_id():
     cookies=request.cookies.getlist(admin)
     if len(cookies)!=1 or not re.fullmatch('[a-zA-Z0-9_-]{48}',cookies[0]):return None
     return digest(request.host+'|'+cookies[0])
-def authorized(touch=True):
-    now=time.time()
+
+class SessionStoreError(Exception):pass
+
+@contextmanager
+def session_store(create=False):
+    # No migration at startup. The installer, health probe and public services
+    # must not depend on a writable session database or a new system package.
+    try:
+        import sqlite3
+    except ImportError as exc:
+        raise SessionStoreError() from exc
+    path=DB/'sessions.sqlite3'
+    try:
+        if create:
+            try:os.close(os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600))
+            except FileExistsError:pass
+        try:info=path.lstat()
+        except FileNotFoundError:
+            if create:raise
+            yield None
+            return
+        if not stat.S_ISREG(info.st_mode) or info.st_mode&0o077 or info.st_uid!=os.geteuid():
+            raise SessionStoreError()
+        with closing(sqlite3.connect(path,timeout=.3)) as con,con:
+            con.row_factory=sqlite3.Row
+            con.execute('PRAGMA trusted_schema=OFF')
+            if create:
+                con.execute('''CREATE TABLE IF NOT EXISTS sessions(
+                    sid TEXT PRIMARY KEY, ref TEXT NOT NULL UNIQUE, epoch TEXT NOT NULL,
+                    started REAL NOT NULL, seen REAL NOT NULL, end REAL NOT NULL,
+                    remember INTEGER NOT NULL, device TEXT NOT NULL, ip TEXT NOT NULL, host TEXT NOT NULL)''')
+            yield con
+    except (OSError,sqlite3.Error) as exc:
+        raise SessionStoreError() from exc
+
+@app.errorhandler(SessionStoreError)
+def session_error(_):
+    return err('Хранилище сеансов недоступно. Повторите позже или проверьте место на диске и права доступа.',503)
+
+def epoch(account):
+    # A password reset (including an older CLI with the worker stopped) replaces
+    # the salted verifier atomically. Stale records immediately cease to match.
+    return digest('sessions|'+account['hash'])
+
+def client_ip():
+    try:return str(ipaddress.ip_address(request.headers.get('X-Real-IP') or request.remote_addr))
+    except ValueError:return ''
+
+def client_device():
+    ua=request.headers.get('User-Agent','')[:1024]
+    browser=next((name for pattern,name in (
+        ('Edg(?:e|A|iOS)?/','Edge'),('YaBrowser/','Яндекс Браузер'),('OPR/','Opera'),
+        ('Firefox/|FxiOS/','Firefox'),('Chrome/|CriOS/','Chrome'),('Safari/','Safari')
+    ) if re.search(pattern,ua)),'Браузер')
+    platform=next((name for key,name in (
+        ('iPhone','iPhone'),('iPad','iPad'),('Android','Android'),('Windows','Windows'),
+        ('Macintosh','macOS'),('CrOS','ChromeOS'),('Linux','Linux')
+    ) if key in ua),'')
+    return browser+(' · '+platform if platform else '')
+
+def expires(s):
+    return s['end'] if s.get('remember') else min(s['end'],s['seen']+IDLE)
+
+def prune(con,now,generation):
+    con.execute('DELETE FROM sessions WHERE epoch<>? OR end<=? OR (remember=0 AND seen<=?)',
+                (generation,now,now-IDLE))
+
+def current_session(now,touch=False):
+    # All mutations run under guard. Never cache an on-disk authorization
+    # across requests: revocation must also apply to already open tabs.
     sid=login_id()
+    if not sid:return None
+    local=sessions.get(sid)
+    if local and local['scope']!='admin':return None
+    with (nullcontext() if local else session_store()) as con:
+        if local:s=local
+        else:
+            if con is None:return None
+            row=con.execute('SELECT * FROM sessions WHERE sid=?',(sid,)).fetchone()
+            if not row:return None
+            s=dict(row)
+        account=login_account()
+        if not account or account['must_change']:return None
+        if s['epoch']!=epoch(account) or expires(s)<=now:
+            if local:sessions.pop(sid,None)
+            else:con.execute('DELETE FROM sessions WHERE sid=?',(sid,))
+            return None
+        if touch:
+            s.update(seen=now,ip=client_ip())
+            if not local:con.execute('UPDATE sessions SET seen=?,ip=? WHERE sid=?',(now,s['ip'],sid))
+        return s
+
+def authorized(touch=True):
+    if not request.cookies.get(admin):return False
     with guard:
-        s=sessions.get(sid)
-        if not s or s['end']<=now or s['seen']<=now-1200:
-            sessions.pop(sid,None)
-            return False
-        if s['scope']!='admin': return False
-        if touch:s['seen']=now
+        try:s=current_session(time.time(),touch)
+        except SessionStoreError:return False
+        if not s:return False
+        g.session=s
         return True
-def issue_session(now,db):
+
+def issue_session(now,db,remember=False,until=None):
     # A setup cookie can only authorize the password change, never a panel request.
     limited=db['must_change']
-    sessions.pop(login_id(),None)
+    previous=login_id()
     sid=secrets.token_urlsafe(36)
-    sessions[digest(request.host+'|'+sid)]=dict(scope='change' if limited else 'admin',seen=now,
-                               end=min(db['until'],now+600) if limited else now+28800)
+    key=digest(request.host+'|'+sid)
+    sessions.pop(previous,None)
+    lifetime=None
+    if limited:
+        sessions[key]=dict(scope='change',seen=now,end=min(db['until'],now+600))
+    else:
+        end=now+REMEMBER if remember else now+NORMAL
+        if until is not None:end=min(end,until)
+        s=dict(sid=key,ref=secrets.token_hex(16),epoch=epoch(db),started=now,seen=now,end=end,
+               remember=remember,device=client_device(),ip=client_ip(),host=request.host)
+        try:
+            with session_store(create=True) as con:
+                prune(con,now,s['epoch'])
+                con.execute('DELETE FROM sessions WHERE sid=?',(previous,))
+                con.execute('''INSERT INTO sessions(sid,ref,epoch,started,seen,end,remember,device,ip,host)
+                               VALUES(:sid,:ref,:epoch,:started,:seen,:end,:remember,:device,:ip,:host)''',s)
+            if remember:lifetime=int(end-now)
+        except SessionStoreError:
+            # A valid password still permits recovery when SQLite is unavailable.
+            # Do not issue a persistent cookie or accept any unreadable session.
+            s.update(scope='admin',remember=False,end=now+NORMAL,temporary=True)
+            sessions[key]=s
+        g.session=s
     res=jsonify(ok=True,change_required=limited)
-    res.set_cookie(admin,sid,httponly=True,secure=True,samesite='Strict',path='/')
+    res.set_cookie(admin,sid,httponly=True,secure=True,samesite='Strict',path='/',max_age=lifetime)
     return res
 def request_object(*,public=False):
     # Один объект на запрос. Не допускаем разные трактовки одного и того же поля.
@@ -174,6 +290,10 @@ def check():
 @app.after_request
 def headers(response):
     response.headers['Cache-Control']='private, no-store'
+    session=getattr(g,'session',None)
+    if session and response.status_code==200:
+        response.headers['X-MP-Session-TTL']=str(max(0,int(expires(session)-time.time())))
+        if session.get('temporary'):response.headers['X-MP-Session-Temporary']='1'
     response.headers['X-Content-Type-Options']='nosniff'
     response.headers['Referrer-Policy']='no-referrer'
     response.headers['Cross-Origin-Resource-Policy']='same-origin'
@@ -205,7 +325,7 @@ def login():
     with guard:
         now=time.time()
         for key,s in list(sessions.items()):
-            if s['end']<=now or s['seen']<=now-1200: del sessions[key]
+            if expires(s)<=now:del sessions[key]
         for key in list(failures):
             if failures[key][1]<=now: del failures[key]
         attempts=failures.get(addr,(0,now+300))
@@ -213,22 +333,25 @@ def login():
             return err('Слишком много попыток. Подождите пять минут.',429)
         action=q.get('action','login')
         changing=action=='change_password'
+        remember=q.get('remember',False)
+        until=None
+        if type(remember) is not bool:return err('Проверьте срок сеанса.',400)
         def failed():
             failures[addr]=(attempts[0]+1,attempts[1])
             if changing:return err('Неверный текущий пароль.',400)
             return err('Проверьте логин и пароль. Временный пароль действует 24 часа.',401)
         if changing:
             if set(q)!={'action','current','password','confirm'}:return err(code=400)
-            # Expired sessions were removed above. Keep this check, verification
-            # and session replacement under the same lock as login and logout.
-            active=sessions.get(login_id())
-            if not active or active['scope']!='admin':
+            active=current_session(now)
+            if not active:
                 return err('Сеанс завершён. Войдите снова.',401)
+            remember=bool(active['remember'])
+            if remember:until=active['end']
         db=login_account()
         if db is None:return err('Служба не может прочитать учётную запись. Проверьте журнал myproxy-web.',503)
         password=q.get('password','')
         if action=='change':
-            if set(q)!={'action','password','confirm'}:return err(code=400)
+            if set(q)-{'remember'}!={'action','password','confirm'}:return err(code=400)
             pending=sessions.get(login_id())
             if not db['must_change'] or not pending or pending['scope']!='change' or now>=db['until']:
                 return err('Сеанс смены пароля завершён. Войдите снова.',401)
@@ -237,7 +360,7 @@ def login():
                 if db['must_change']:return err('Войдите с временным паролем.',401)
                 current=q['current']
             else:
-                if set(q)-{'action','username','password'} or q.get('username')!='admin':return failed()
+                if set(q)-{'action','username','password','remember'} or q.get('username')!='admin':return failed()
                 current=password
             if not isinstance(current,str) or not 10<=len(current)<=192:return failed()
             if db['must_change'] and now>=db['until']:return failed()
@@ -252,28 +375,73 @@ def login():
                 return err('Введите новый пароль длиной от 15 до 192 символов.',400)
             if password!=q.get('confirm'): return err('Пароли не совпадают.',400)
             if changing and password==q['current']:return err('Новый пароль совпадает с текущим.',400)
-            # set_password clears all sessions only after the atomic write.
-            # issue_session below gives this browser a fresh cookie.
+            # Replace the password first. A failed write leaves all sessions
+            # valid. On success the new epoch invalidates even offline cookies.
             try:db=set_password(password)
             except (OSError,HashingError,MemoryError) as exc:
                 print('MyProxy: ошибка записи учётной записи, '+type(exc).__name__,flush=True)
                 return err('Не удалось записать пароль. Проверьте журнал myproxy-web.',503)
         failures.pop(addr,None)
-        return issue_session(now,db)
+        return issue_session(now,db,remember,until)
 @app.post('/api/logout')
 def logout():
-    with guard: sessions.pop(login_id(),None)
+    sid=login_id()
+    with guard:
+        if sid and not sessions.pop(sid,None):
+            with session_store() as con:
+                if con is not None:con.execute('DELETE FROM sessions WHERE sid=?',(sid,))
     res=jsonify(ok=True)
     res.delete_cookie(admin,path='/',secure=True,httponly=True,samesite='Strict')
     return res
+
+def manage_sessions(q):
+    # ref is an independent random label for a row, never the cookie or its digest.
+    op=q['op']
+    # Resuming from the login page must succeed with the same write check
+    # as loading admin.html. A read-only probe could cause a redirect loop.
+    if op in ('session_check','session_resume'):
+        return jsonify(ok=True) if set(q)-{'rev'}=={'op'} else err(code=400)
+    fields={'op','ref'} if op=='session_end' else {'op'}
+    if op=='session_list' and q.get('background') is True:fields.add('background')
+    if set(q)-{'rev'}!=fields:return err(code=400)
+    ref=q.get('ref')
+    if op=='session_end' and (not isinstance(ref,str) or not re.fullmatch('[0-9a-f]{32}',ref)):
+        return err('Проверьте выбранный сеанс.',400)
+    with guard:
+        now=time.time()
+        active=current_session(now)
+        if not active:return err('Сеанс завершён. Войдите снова.',401)
+        if ref==active['ref']:return err('Для текущего сеанса нажмите «Выйти».',400)
+        generation=active['epoch']
+        def revoke(s):
+            return s['ref']!=active['ref'] and (op=='session_end_others' or s['ref']==ref)
+        with session_store() as con:
+            rows=[]
+            if con is not None:
+                prune(con,now,generation)
+                if op=='session_end_others':
+                    con.execute('DELETE FROM sessions WHERE ref<>?',(active['ref'],))
+                elif op=='session_end':
+                    con.execute('DELETE FROM sessions WHERE ref=?',(ref,))
+                rows=[dict(r) for r in con.execute('SELECT * FROM sessions WHERE epoch=?',(generation,))]
+        for key,s in list(sessions.items()):
+            if s['scope']!='admin':continue
+            if s['epoch']!=generation or expires(s)<=now or revoke(s):sessions.pop(key,None)
+            else:rows.append(s)
+        rows.sort(key=lambda s:(s['ref']!=active['ref'],-s['seen']))
+        return jsonify(now=int(now),sessions=[
+            dict(ref=s['ref'],current=s['ref']==active['ref'],device=s['device'],ip=s['ip'],host=s['host'],
+                 started=int(s['started']),seen=int(s['seen']),expires=int(expires(s)),remember=bool(s['remember']))
+            for s in rows])
+
 @app.post('/api/manage')
 def manage():
     # Для анонимного обращения не разбираем тело и не вызываем контроллер.
     active=authorized(touch=False)
     q=request_object() if active else None
     # A visible dashboard must still time out when the administrator is away.
-    poll=isinstance(q,dict) and (q.get('op') in ('server_status','keenetic_progress','traffic','resources','telegram_result') or
-                                 (q.get('op')=='state' and q.get('background') is True))
+    poll=isinstance(q,dict) and (q.get('op') in ('server_status','keenetic_progress','traffic','resources','telegram_result','session_check') or
+                                 (q.get('op') in ('state','session_list') and q.get('background') is True))
     if not active or (not poll and not authorized()):
         res=err('Сеанс завершён. Войдите снова.',401)
         # Older admin tabs redirect to / on a 401 during a web restart.
@@ -281,6 +449,8 @@ def manage():
         if request.cookies.get(admin):
             res[0].set_cookie('__Host-mp-show-login','1',max_age=45,secure=True,samesite='Strict',path='/')
         return res
+    if isinstance(q,dict) and q.get('op') in ('session_check','session_resume','session_list','session_end','session_end_others'):
+        return manage_sessions(q)
     if isinstance(q,dict) and q.get('op')=='set_theme':return save_theme(q)
     if isinstance(q,dict) and q.get('op') in ('telegram_save','telegram_test','telegram_result','telegram_delete'):
         field={'telegram_result':'id','telegram_delete':'confirm'}.get(q['op'],'config')

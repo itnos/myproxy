@@ -28,6 +28,16 @@
 <label class="mp-label" id="mpl-userlabel">Логин<input id="mpl-user" value="admin" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64" required></label>
 <label class="mp-label"><span id="mpl-caption">Пароль</span><input id="mpl-password" type="password" autocomplete="current-password" minlength="10" maxlength="192" required></label>
 <label class="mp-label" id="mpl-confirm" hidden>Повторите новый пароль<input type="password" id="mpl-repeat" autocomplete="new-password" maxlength="192" disabled></label>
+<div class="mp-remember">
+  <label class="mp-label"><input id="mpl-remember" type="checkbox" autocomplete="off">Запомнить меня на 7 дней</label>
+  <button class="mp-ip-question" type="button" id="mpl-remember-help" aria-haspopup="dialog" aria-label="Подсказка · Запомнить меня на 7 дней"><span>?</span></button>
+</div>
 <div class="mp-error" role="alert" id="mpl-error" hidden></div>
 <button class="mp-mainbtn" type="submit" id="mpl-enter">Войти</button></form>
+<dialog class="mp-sync-detail mp-sync-help" id="mpl-remember-info" aria-labelledby="mpl-remember-title">
+  <div class="mp-editor-head"><h2 id="mpl-remember-title">Запомнить меня на 7 дней</h2><button type="button" class="mp-editor-icon" aria-label="Закрыть">×</button></div>
+  <p>На личном устройстве можно сохранить вход в этом браузере на 7 дней, даже если закрыть окно. На чужом устройстве оставьте галочку снятой.</p>
+  <p>Без галочки сеанс завершится через 20 минут бездействия или через 8 часов после входа.</p>
+  <p>Завершить сеанс можно в разделе «Настройки → Система → Активные сеансы».</p>
+</dialog>
 </section></div></body></html>

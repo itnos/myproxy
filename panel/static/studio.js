@@ -151,7 +151,8 @@
   }
   const loginHint=document.cookie.split(';').some(v=>v.trim()==='__Host-mp-show-login=1')
   const loginOnOpen=location.hash==='#login'||loginHint
-  if(loginHint)document.cookie='__Host-mp-show-login=; Path=/; Max-Age=0; Secure; SameSite=Strict'
+  const clearHint=()=>{document.cookie='__Host-mp-show-login=; Path=/; Max-Age=0; Secure; SameSite=Strict'}
+  if(loginHint)clearHint()
   if(!loginOnOpen)studio()
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>{ if (state.art) draw() })
   let changing=false
@@ -212,10 +213,31 @@
     state.art=false
     window.scrollTo(0,0)
     el('password').focus()
+    // Only check on explicit entry. The public home page stays public.
+    const id=++attempt,request=new AbortController()
+    const timer=setTimeout(()=>request.abort(),4000)
+    fetch('/api/manage',{method:'POST',mode:'same-origin',redirect:'error',signal:request.signal,
+      headers:{'Content-Type':'application/json','X-MP':'1'},body:JSON.stringify({op:'session_resume'})})
+      .then(r=>{
+        if(r.status===401)clearHint()
+        return r.ok?r.json():null
+      }).then(data=>{
+        if(id===attempt&&data?.ok===true)location.replace('/private/admin.html')
+      }).catch(()=>{}).finally(()=>clearTimeout(timer))
+  }
+  const rememberInfo=el('remember-info')
+  if(rememberInfo){
+    el('remember-help').onclick=()=>rememberInfo.showModal()
+    rememberInfo.querySelector('button').onclick=()=>rememberInfo.close()
   }
   el('entrance').onclick=show
   el('close').onclick=()=>{attempt++;location.replace('/')}
   if(loginOnOpen)show()
+  window.addEventListener('hashchange',()=>{
+    if(location.hash!=='#login')return
+    history.replaceState(null,'','/')
+    if(el('login').hidden)show()
+  })
   function changeMode(on) {
     changing=on
     el('password').value=el('repeat').value=''
@@ -239,9 +261,10 @@
     el('enter').disabled=true
     say('enter',changing?'Сохраняю пароль…':'Проверяю вход…')
     try{
-      const result=await login(changing
-        ? {action:'change',password:pass,confirm:el('repeat').value}
-        : {username:el('user').value.trim(),password:pass})
+      const data=changing?{action:'change',password:pass,confirm:el('repeat').value}
+                         :{username:el('user').value.trim(),password:pass}
+      if(el('remember')?.checked)data.remember=true
+      const result=await login(data)
       if(result.change_required) return changeMode(true)
       el('form').reset()
       location.replace('/private/admin.html')

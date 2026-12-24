@@ -8,6 +8,141 @@ from unittest.mock import patch
 os.environ['MP_IP']='192.0.2.10'
 import web as W
 
+def stored_sessions():
+    with W.session_store() as con:
+        return [dict(s) for s in con.execute('SELECT * FROM sessions')] if con is not None else []
+
+def test_sessions():
+    with tempfile.TemporaryDirectory() as tmp, patch.object(W,'DB',Path(tmp)), \
+            patch.object(W,'sessions',{}),patch.object(W,'failures',{}),patch.object(W,'time') as clock, \
+            patch.object(W.ingress,'site_name',return_value='panel.example.org'),patch.object(W,'send_control') as rpc:
+        start=int(time.time())
+        clock.time.return_value=start
+        pw=secrets.token_urlsafe(22)
+        first,second,third=(W.app.test_client() for _ in range(3))
+        host='https://panel.example.org'
+        path=W.DB/'sessions.sqlite3'
+        def call(client,op,origin=host,ip='192.0.2.23',ua='Mozilla/5.0 (Macintosh) Firefox/145',**data):
+            route=op if op in ('login','logout') else 'manage'
+            if route=='manage':data.update(op=op,rev=1)
+            return client.post('/api/'+route,base_url=origin,json=data,
+                headers={'Origin':origin,'X-MP':'1','X-Real-IP':ip,'User-Agent':ua})
+        def login(client,remember=True,**options):
+            return call(client,'login',username='admin',password=pw,remember=remember,**options)
+        def check(client,origin=host):
+            return call(client,'session_check',origin=origin).status_code
+        W.set_password(pw)
+        assert not path.exists() and check(first)==401 and not path.exists()
+        for bad in (None,1,0,'yes',[],{}):assert login(first,bad).status_code==400
+        r=login(first)
+        cookie=r.headers['Set-Cookie']
+        raw=cookie.split(';')[0].split('=',1)[1]
+        assert all(part in cookie for part in ('Max-Age=604800','Secure','HttpOnly','SameSite=Strict','Path=/'))
+        assert path.stat().st_mode&0o777==0o600 and raw.encode() not in path.read_bytes()
+        assert pw.encode() not in path.read_bytes() and W.read()['hash'].encode() not in path.read_bytes()
+        assert login(second,False,ip='192.0.2.24',ua='(iPhone) Version/18 Safari/604.1').status_code==200
+        assert 'Max-Age' not in login(third,False,origin=W.ORIGIN).headers['Set-Cookie']
+        W.sessions.clear()
+        assert not W.init('1234567890') and check(first)==check(second)==200
+        other=W.app.test_client(use_cookies=False)
+        for duplicate,origin in [(False,W.ORIGIN),(True,host)]:
+            header=cookie.split(';')[0]
+            if duplicate:header+='; '+header
+            assert other.get('/private/admin.js',base_url=origin,headers={'Cookie':header}).status_code==401
+        def listing():
+            reply=call(first,'session_list')
+            assert 'no-store' in reply.headers['Cache-Control']
+            assert raw.encode() not in reply.data and W.digest(host[8:]+'|'+raw).encode() not in reply.data
+            return reply.json['sessions']
+        rows=listing()
+        assert len(rows)==3 and [s['current'] for s in rows]==[True,False,False]
+        assert rows[0]['device']=='Firefox · macOS' and rows[0]['remember'] and rows[0]['expires']==start+604800
+        phone=next(s for s in rows if s['ip']=='192.0.2.24')
+        assert phone['device']=='Safari · iPhone' and phone['expires']==start+1200
+        for ref in (rows[0]['ref'],None,1,'',False,['x'],'others',raw):
+            assert call(first,'session_end',ref=ref).status_code==400
+        assert call(first,'session_end_others',ref=phone['ref']).status_code==400
+        assert call(second,'session_list',background=False).status_code==400
+        assert call(first,'session_end',ref=phone['ref']).status_code==200
+        assert check(first)==check(third,W.ORIGIN)==200 and check(second)==401
+        assert len(listing())==2
+        assert call(first,'session_end_others').status_code==200 and check(third,W.ORIGIN)==401
+        assert len(listing())==1 and check(first)==200
+        assert check(second)==401 and call(second,'session_end_others').status_code==401
+        rpc.assert_not_called()
+        assert 'Max-Age' not in login(second,False).headers['Set-Cookie']
+        clock.time.return_value=start+1199
+        assert check(second)==200 and call(second,'session_list',background=True).json['sessions'][0]['seen']==start
+        clock.time.return_value=start+1200
+        assert check(second)==401 and check(first)==200 and len(listing())==1
+        assert login(second,False).status_code==200
+        for i in range(600,28800,600):
+            clock.time.return_value=start+1200+i
+            assert call(second,'session_list').status_code==200
+        clock.time.return_value=start+1200+28800
+        assert check(second)==401 and check(first)==200
+        clock.time.return_value=start+604799
+        assert listing()[0]['expires']==start+604800 and check(first)==200
+        clock.time.return_value=start+604800
+        assert check(first)==401
+        assert login(first).status_code==200 and login(second).status_code==200
+        clock.time.return_value+=3600
+        new=secrets.token_urlsafe(20)
+        changed=call(first,'login',action='change_password',current=pw,password=new,confirm=new)
+        assert 'Max-Age=601200' in changed.headers['Set-Cookie'] and check(second)==401
+        assert check(first)==200 and len(stored_sessions())==1 and listing()[0]['remember']
+        pw=new
+        old=path.read_bytes()
+        W.set_password(pw)  # Same password, new salt, including after an offline reset.
+        path.write_bytes(old)
+        assert check(first)==401 and login(first).status_code==200
+        assert call(first,'logout').status_code==200 and check(first)==401 and not stored_sessions()
+        assert W.init('1234567890',True)
+        setup=call(first,'login',username='admin',password='1234567890',remember=True)
+        assert setup.json['change_required'] and 'Max-Age' not in setup.headers['Set-Cookie']
+        assert check(first)==401 and not stored_sessions()
+        assert call(first,'login',action='change',password=pw,confirm=pw,remember=True).status_code==200
+        assert listing()[0]['remember']
+        print('PASS seven-day sessions, startup, expiry, revocation, scopes, cookies, password reset and rotation')
+        # A damaged session store must never grant access, alter credentials or
+        # prevent a verified password login and the local update health check.
+        auth=(W.DB/'auth.json').read_bytes()
+        path.write_bytes(b'invalid database')
+        assert check(first)==401
+        assert first.get('/private/admin.html',base_url='http://127.0.0.1:18787',
+                         environ_base={'REMOTE_ADDR':'127.0.0.1'}).status_code==401
+        assert call(second,'login',username='admin',password='wrong'*4,remember=True).status_code==401
+        fallback=login(second)
+        assert fallback.status_code==200 and fallback.headers['X-MP-Session-Temporary']=='1'
+        assert 'Max-Age' not in fallback.headers['Set-Cookie'] and check(second)==200
+        assert call(second,'session_end_others').status_code==503
+        assert (W.DB/'auth.json').read_bytes()==auth and call(second,'logout').status_code==200
+        assert check(second)==401
+        path.unlink()
+        assert login(third).status_code==200 and len(stored_sessions())==1 and check(first)==401
+        # Login must not bounce between the public and private pages if
+        # records can be read but SQLite refuses to commit an update.
+        import sqlite3
+        connect=sqlite3.connect
+        def readonly(*args,**kw):
+            db=connect(*args,**kw)
+            db.execute('PRAGMA query_only=ON')
+            return db
+        with patch.object(sqlite3,'connect',readonly):
+            assert check(third)==200 and call(third,'session_resume').status_code==401
+            assert third.get('/private/admin.html',base_url=host).status_code==401
+            assert call(third,'logout').status_code==503
+            assert login(second).headers['X-MP-Session-Temporary']=='1'
+            assert call(second,'session_resume').status_code==200
+        assert call(third,'session_resume').status_code==200
+        assert call(third,'session_end_others').status_code==200
+        assert check(second)==401 and check(third)==200
+        path.chmod(0o644)
+        assert check(third)==401 and login(second).headers['X-MP-Session-Temporary']=='1'
+        assert (W.DB/'auth.json').read_bytes()==auth
+        rpc.assert_not_called()
+        print('PASS unavailable storage, short session with explicit warning, local health and recovery')
+
 def test_password_change():
     with tempfile.TemporaryDirectory() as tmp, patch.object(W,'DB',Path(tmp)), \
             patch.object(W,'sessions',{}), patch.object(W,'failures',{}), \
@@ -47,12 +182,12 @@ def test_password_change():
             reply=post(one,change)
             assert reply.status_code==503 and b'private path' not in reply.data
         assert auth.read_bytes()==before and status(one)==status(two)==status(other,W.ORIGIN)==200
-        assert 'Set-Cookie' not in reply.headers and len(W.sessions)==3
+        assert 'Set-Cookie' not in reply.headers and len(stored_sessions())==3
         reply=post(one,change)
         assert reply.status_code==200 and reply.json==dict(ok=True,change_required=False)
         cookie=reply.headers['Set-Cookie']
         assert previous not in cookie and all(k in cookie for k in ('Secure','HttpOnly','SameSite=Strict'))
-        assert len(W.sessions)==1 and status(one)==200 and status(two)==status(other,W.ORIGIN)==401
+        assert len(stored_sessions())==1 and status(one)==200 and status(two)==status(other,W.ORIGIN)==401
         stale=W.app.test_client(use_cookies=False)
         assert stale.get('/private/admin.js',base_url=domain,headers={'Cookie':previous}).status_code==401
         assert post(two,dict(change,current=new)).status_code==401
@@ -60,8 +195,8 @@ def test_password_change():
         assert W.panel_theme()=='dark' and auth.stat().st_mode & 0o777==0o600
         assert old.encode() not in auth.read_bytes() and new.encode() not in auth.read_bytes()
         assert not W.failures and not W.read()['must_change']
-        expired=W.sessions[W.digest(domain[8:]+'|'+cookie.split(';')[0].split('=',1)[1])]
-        expired['seen']=time.time()-1201
+        with W.session_store() as con:
+            con.execute('UPDATE sessions SET seen=? WHERE sid=?',(time.time()-1201,W.digest(domain[8:]+'|'+cookie.split(';')[0].split('=',1)[1])))
         assert post(one,dict(change,current=new,password=old,confirm=old)).status_code==401
         for _ in range(6):assert post(two,change).status_code==400
         assert post(two,dict(change,current=new,password=old,confirm=old)).status_code==429
@@ -78,13 +213,14 @@ def test_password_change():
         values=(secrets.token_hex(12)[:15],secrets.token_hex(96))
         with ThreadPoolExecutor(max_workers=2) as pool:
             replies=list(pool.map(submit,clients,values))
-        assert sorted(replies)==[200,401] and len(W.sessions)==1
+        assert sorted(replies)==[200,401] and len(stored_sessions())==1
         assert [status(c) for c in clients]==replies
         assert W.ph.verify(W.read()['hash'],values[replies.index(200)])
         rpc.assert_not_called()
     print('PASS password change, session rotation and revocation, write failure, expiry, throttling and concurrent submissions')
 
 def main():
+    test_sessions()
     test_password_change()
     st=N.server_routes({'nodes':{'0':{},'1':{}},'default':'IL','active':{'IL':0,'CZ':1},'rules':{'IL':'IL','WORK':'IL','CZ':'CZ'}})
     for name,c in [('Клиент','IL'),('IL-Юля','IL'),('cZ-one','CZ'),('ZZ-three','IL'),('IL-','IL'),('CZ-client-2','CZ'),('WORK-Фёдор','IL'),('CZ','IL'),
@@ -303,18 +439,18 @@ def main():
         print('PASS тема в обеих копиях, в профиле после восстановления и при сбое записи')
         with patch.object(W,'send_control',return_value=dict(ok=True)):
             last=time.time()-1190
-            for session in W.sessions.values():session['seen']=last
+            with W.session_store() as con:con.execute('UPDATE sessions SET seen=?',(last,))
             assert api('manage',op='server_status',rev=1).status_code==200
             assert api('manage',op='server_status',rev=1,includeClients=True).status_code==200
             assert api('manage',op='state',rev=1,background=True).status_code==200
-            assert W.sessions and all(s['seen']==last for s in W.sessions.values())
+            assert stored_sessions() and all(s['seen']==last for s in stored_sessions())
             assert api('manage',op='state',rev=1).status_code==200
-            assert any(s['seen']>last for s in W.sessions.values())
+            assert any(s['seen']>last for s in stored_sessions())
         print('PASS автоматическое обновление требует входа и не продлевает сеанс')
         configured=(W.DB/'auth.json').read_bytes()
         assert not W.init(other) and change().status_code==401
         assert (W.DB/'auth.json').read_bytes()==configured
-        for session in W.sessions.values():session['seen']=time.time()-1201
+        with W.session_store() as con:con.execute('UPDATE sessions SET seen=?',(time.time()-1201,))
         expired=api('manage',op='update_status',rev=1)
         assert expired.status_code==401 and expired.is_json and '__Host-mp-show-login=1' in expired.headers['Set-Cookie']
         assert page().location=='/#login' and private()==401

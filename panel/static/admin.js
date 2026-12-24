@@ -29,7 +29,7 @@
 	const labels = {RU:'Россия',IL:'Израиль',CZ:'Чехия',PL:'Польша',DE:'Германия',NL:'Нидерланды',FI:'Финляндия',US:'США'}
 	const country = code => !code?'':labels[code] || locale?.of(code) || code
 	const countries=[['','Не указана'],...[...codes].sort((a,b)=>country(a).localeCompare(country(b),'ru')).map(c=>[c,country(c)+' · '+c])]
-	let db, loading=false, signedIn=Date.now()
+	let db, loading=false, sessionChecked=0, sessionUntil=0
 	const fields=el('fields')
 	const serverById=id=>db.nodes[id]
 	const serverNumber=(key,node)=>node.serverNumber??Number(key)
@@ -131,15 +131,17 @@
 	const detail=t=>fields.append(txt(t))
 	const summary=t=>fields.append(txt(t,'mp-readout'))
 	const main=(text,f)=>fields.append(bt(text,f,'mp-mainbtn'))
-	const logout=async()=>{
+	const logout=()=>task(async()=>{
+		const reply=await api({},'/api/logout')
+		if(!reply.ok)throw Error('Выход не подтверждён. Повторите попытку.')
 		unsaved=null
-		try{await fetch('/api/logout',{method:'POST',mode:'same-origin',referrerPolicy:'strict-origin',redirect:'error',headers:{'Content-Type':'application/json','X-MP':'1'},body:'{}'})}finally{location.replace('/')}
-	}
+		location.replace('/')
+	},'Завершаю сеанс…')
 	class MissingReply extends Error {}
 	class RouteConflict extends Error {}
 	const transferTooLarge='Размер запроса превышает 12 МиБ. Уменьшите объём данных.'
 	async function api(data,path='/api/manage',signal){
-		const body=JSON.stringify(path==='/api/login'?data:{...data,rev:db?.rev})
+		const body=JSON.stringify(path==='/api/login'||path==='/api/logout'?data:{...data,rev:db?.rev})
 		if(path==='/api/transfer'&&body.length>4*1024*1024&&new Blob([body]).size>12*1024*1024)throw Error(transferTooLarge)
 		const r=await fetch(path,{signal,method:'POST',mode:'same-origin',referrerPolicy:'strict-origin',redirect:'error',headers:{'Content-Type':'application/json','X-MP':'1'},body})
 			.catch(e=>{
@@ -159,7 +161,13 @@
 			if(result?.sourceIssue===true)error.sourceIssue=true
 			throw error
 		}
-		if(!signal)signedIn=Date.now()
+		const ttl=r.headers.get('X-MP-Session-TTL')
+		if(ttl&&/^\d+$/.test(ttl)){
+			sessionChecked=Date.now()
+			sessionUntil=sessionChecked+Number(ttl)*1000
+			const warning=el('session-warning')
+			if(warning)warning.hidden=r.headers.get('X-MP-Session-Temporary')!=='1'
+		}
 		return result
 	}
 	async function task(fn,wait='Проверяю…'){
@@ -755,7 +763,7 @@
 				if(request===req){
 					request=null
 					if(system)liveTimer=setTimeout(()=>{
-						if(system&&dashboardOpen()&&Date.now()-signedIn<1200000)refresh(false,Date.now()-lastRead<8500)
+						if(system&&dashboardOpen())refresh(false,Date.now()-lastRead<8500)
 					},2000)
 				}
 			}
@@ -1043,7 +1051,7 @@
 		say('server-sync',label+(at?cadence:' · не удалось обновить, повторю автоматически'))
 	}
 	async function pollServers(){
-		if(!dashboardOpen()||statusRequest||Date.now()-signedIn>=1200000)return
+		if(!dashboardOpen()||statusRequest)return
 		trafficChart.refresh()
 		const view=db,request=new AbortController()
 		const current=()=>statusRequest===request&&view===db&&dashboardOpen()
@@ -3800,7 +3808,6 @@
 					throw Error('На сервере уже другая версия настроек. Черновик остался в форме. Сверьте его с сохранёнными настройками.')
 				recorded=true
 				if(current.sync===true){
-					signedIn=Date.now()
 					return {saved:true,rev:current.rev,config:current.domainRouting,verified:current}
 				}
 			}
@@ -5108,6 +5115,108 @@
 		}
 	}
 
+	function activeSessions(initial){
+		const body=openEditor('Активные сеансы')
+		const list=make('div','mp-sessions')
+		list.setAttribute('role','list')
+		list.setAttribute('aria-label','Сеансы панели')
+		const count=make('strong'),note=txt('','mp-mini')
+		note.setAttribute('role','status')
+		const help=optionHelp('Активные сеансы',
+			'Зелёная точка означает, что за последние 5 минут в этом браузере открывали панель или выполняли действие. Серый цвет означает, что вход сохранён, но недавних действий нет. Фоновое обновление данных не учитывается.',
+			'Время указано по часам вашего устройства. Без галочки срок сдвигается при работе с панелью, максимум до 8 часов с момента входа. Запомненный вход действует ровно 7 дней.',
+			'Вкладки одного браузера с общим входом используют один сеанс. Вход по домену и по IP создаёт разные сеансы. Завершение сеанса не отключает VPN.')
+		const refresh=bt('Обновить',()=>read(false))
+		refresh.prepend(icon('refresh-icon'))
+		const bar=make('div','mp-sessions-bar')
+		bar.append(count,help,refresh)
+		body.append(bar,list,note)
+		const others=bt('Завершить все, кроме текущего',()=>confirmEnd(),'mp-session-end-all')
+		editorActions.append(others)
+		const date=new Intl.DateTimeFormat('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})
+		const stamp=t=>date.format(t*1000)
+		let timer,request
+		function stop(){
+			clearTimeout(timer)
+			request?.abort()
+		}
+		editor.addEventListener('close',stop,{once:true})
+		function confirmEnd(s){
+			stop()
+			const title=!s?'Завершить все сеансы, кроме текущего?':s.current?'Выйти из панели?':'Завершить сеанс?'
+			const confirm=openEditor(title)
+			if(s)confirm.append(txt(s.device+' · '+(s.ip||'IP неизвестен')+'\nВход '+stamp(s.started)+' · '+s.host))
+			confirm.append(txt(!s?'Вы останетесь в панели. В других браузерах и на других устройствах потребуется войти заново.':
+				s.current?'В этом браузере потребуется войти заново.':'В выбранном браузере потребуется войти заново.'))
+			const submit=bt(s?.current?'Выйти':'Завершить',s?.current?logout:()=>task(async()=>{
+				const result=await api(s?{op:'session_end',ref:s.ref}:{op:'session_end_others'})
+				activeSessions(result)
+			},'Завершаю сеансы…'),'mp-danger-fill')
+			editorButtons(submit,()=>activeSessions())
+		}
+		function draw(data){
+			const top=list.scrollTop,focused=document.activeElement
+			const nodes=[]
+			count.textContent='Открыто · '+data.sessions.length
+			others.hidden=data.sessions.length<2
+			for(const s of data.sessions){
+				const item=make('div','mp-session')
+				item.setAttribute('role','listitem')
+				const device=make('strong','',s.device)
+				const elapsed=Math.max(0,data.now-s.seen)
+				const label=elapsed<60?'Сейчас':elapsed<3600?Math.floor(elapsed/60)+' мин назад':stamp(s.seen)
+				const state=make('span','mp-session-seen',label)
+				state.title='Последнее действие · '+stamp(s.seen)
+				state.classList.toggle('recent',elapsed<300)
+				const heading=make('div','mp-session-device')
+				heading.append(device)
+				if(s.current)heading.append(make('span','','Вы'))
+				const end=bt(s.current?'Выйти':'Завершить',()=>confirmEnd(s),'mp-session-end')
+				end.setAttribute('aria-label',(s.current?'Выйти':'Завершить сеанс')+' · '+s.device+' · '+s.ip)
+				end.dataset.session=s.ref
+				const addr=make('div','mp-session-address')
+				addr.append(make('span','',s.ip||'IP неизвестен'),state)
+				const times=make('div','mp-session-times')
+				times.append(make('span','','Вход '+stamp(s.started)),make('span','','До '+stamp(s.expires)))
+				item.append(heading,end,addr,times)
+				nodes.push(item)
+			}
+			list.replaceChildren(...nodes)
+			list.scrollTop=top
+			if(focused?.dataset.session){
+				const button=[...list.querySelectorAll('button')].find(b=>b.dataset.session===focused.dataset.session)
+				const target=button||refresh
+				target.focus({preventScroll:true})
+			}
+			note.textContent=''
+		}
+		function schedule(){
+			if(editor.open&&list.isConnected)timer=setTimeout(()=>read(true),30000)
+		}
+		async function read(background){
+			if(request)return
+			clearTimeout(timer)
+			if(background&&(document.hidden||loading))return schedule()
+			request=new AbortController()
+			const timeout=setTimeout(()=>request.abort(),8000)
+			refresh.disabled=true
+			try{
+				const data=await api(background?{op:'session_list',background:true}:{op:'session_list'},'/api/manage',request.signal)
+				if(editor.open&&list.isConnected)draw(data)
+			}catch(e){
+				if(!list.childElementCount)count.textContent='Нет данных'
+				note.textContent=request.signal.aborted?'Не удалось обновить список. Повторите попытку.':e.message
+			}finally{
+				clearTimeout(timeout)
+				request=null
+				refresh.disabled=false
+				schedule()
+			}
+		}
+		others.hidden=true
+		if(initial){draw(initial);schedule()}
+		else{count.textContent='Загружаю…';read(false)}
+	}
 	function changePassword(status){
 		const body=openEditor('Сменить пароль','Другие сеансы MyProxy завершатся.')
 		const current=adminPassword('Текущий пароль',body)
@@ -5221,6 +5330,8 @@
 			'Откройте настройки на новом сервере сразу после установки MyProxy. Перенос вместе с клиентами доступен только на чистой установке.':
 			'Перенесутся маршруты и отмеченные профили Amnezia. Тестовый профиль заменится.')
 		fields.append(make('h2','mp-pref-title','Система'))
+		preference('devices','Активные сеансы',()=>activeSessions(),
+			'Здесь видны устройства, с которых вошли в панель, и время последнего действия. Можно завершить один сеанс или все сеансы, кроме текущего. VPN продолжит работать.')
 		const result=preference('lock','Сменить пароль',()=>changePassword(result),
 			'Введите текущий пароль администратора и дважды новый. Вы останетесь в панели. На других устройствах и в других браузерах потребуется войти заново.','','on')
 		result.setAttribute('role','status')
@@ -5782,8 +5893,22 @@
 	el('add-exit').onclick=()=>editExit()
 	el('update').onclick=()=>task(checkUpdate,'Проверяю выпуск на GitHub и его подпись…')
 	el('add').onclick=()=>onboard()
-	function checkIdle(){
-		if(!loading&&Date.now()-signedIn>=1200000){unsaved=null;location.replace('/#login')}
+	// A second tab may have extended the idle deadline or ended this session.
+	// Ask the server without keeping the session alive, even in an open editor.
+	let checkingSession=false
+	async function checkIdle(){
+		if(loading||checkingSession||document.hidden)return
+		const now=Date.now()
+		if(now-sessionChecked<25000&&now<sessionUntil)return
+		checkingSession=true
+		const request=new AbortController(),timer=setTimeout(()=>request.abort(),6000)
+		try{await api({op:'session_check'},'/api/manage',request.signal)}
+		catch{
+			if(sessionUntil&&Date.now()>=sessionUntil){unsaved=null;location.replace('/#login')}
+		}finally{
+			clearTimeout(timer)
+			checkingSession=false
+		}
 	}
 	setInterval(checkIdle,15000)
 	setInterval(pollServers,10000)

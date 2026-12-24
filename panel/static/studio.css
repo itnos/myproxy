@@ -222,6 +222,16 @@ body.private{background:light-dark(#f5f7fb,#101724)}
 #mp-route-lab button:disabled{cursor:default}
 #mp-route-lab .mp-passbox button{min-height:44px}
 #mp-route-lab .mp-passbox input{width:100%}
+#mp-route-lab .mp-remember{display:flex;align-items:center;min-width:0;margin-block:-9px}
+#mp-route-lab .mp-remember .mp-label{display:flex;align-items:center;gap:9px;min-height:44px;color:var(--ink);font-size:14px;cursor:pointer}
+#mp-route-lab .mp-remember input{margin:0;accent-color:var(--ac);cursor:pointer}
+#mp-route-lab .mp-remember .mp-ip-question{width:34px;margin:0}
+#mp-route-lab .mp-remember .mp-ip-question span{width:18px;height:18px;font-size:12px}
+@media(max-width:355px){
+  #mp-route-lab .mp-remember .mp-label{font-size:12.5px;gap:6px}
+  #mp-route-lab .mp-remember .mp-ip-question{width:30px;min-width:30px}
+}
+#mp-route-lab #mpl-remember-info .mp-editor-icon{font-size:22px}
 /* Обзор серверов и клиентов */
 #mp-route-lab .mp-account{display:flex;align-items:center;flex-wrap:wrap;gap:8px 18px}
 #mp-route-lab .mp-account .mp-title{gap:10px}
@@ -860,6 +870,32 @@ html:has(#mpl-editor[open]){overflow:hidden}
 #mp-route-lab #mpl-pref-status-globe{max-width:100%;white-space:pre-line;overflow-wrap:anywhere}
 #mp-route-lab #mpl-pref-status-globe+.mp-pref-arrow{position:absolute;inset-inline-end:var(--pref-pad)}
 #mp-route-lab .mp-pref-value.on{color:var(--green);font-weight:560}
+#mp-route-lab .mp-sessions-bar{display:flex;align-items:center;margin:-7px 0}
+#mp-route-lab .mp-sessions-bar strong{font-size:13px;font-weight:550;color:var(--soft)}
+#mp-route-lab .mp-sessions-bar .mp-ip-question{width:32px;margin:0;color:var(--soft)}
+#mp-route-lab .mp-sessions-bar .mp-ip-question span{font-size:12px;width:17px;height:17px}
+#mp-route-lab .mp-sessions-bar .mp-action{margin-left:auto}
+#mp-route-lab .mp-sessions{display:grid;grid-template-columns:minmax(0,1fr);max-height:min(52dvh,410px);overflow:auto;overscroll-behavior:contain}
+#mp-route-lab .mp-sessions:empty,#mp-route-lab .mp-sessions+.mp-mini:empty,#mp-route-lab #mpl-editor-actions:has(>.mp-session-end-all[hidden]){display:none}
+#mp-route-lab .mp-session{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:5px 6px;align-items:center;padding:11px 0;border-top:1px solid var(--edge)}
+#mp-route-lab .mp-session-device,#mp-route-lab .mp-session-address,#mp-route-lab .mp-session-times{display:flex;flex-wrap:wrap;align-items:center;gap:4px 9px;min-width:0}
+#mp-route-lab .mp-session-device strong{font-size:14px;font-weight:610}
+#mp-route-lab .mp-session-device span{color:var(--ac);background:var(--tint);border-radius:6px;padding:2px 6px;font-size:12px;font-weight:600}
+#mp-route-lab .mp-session-address,#mp-route-lab .mp-session-times{color:var(--soft);font-size:12px;line-height:1.45;font-variant-numeric:tabular-nums}
+#mp-route-lab .mp-session-address{font-size:13px}
+#mp-route-lab .mp-session-times{grid-column:1/-1;column-gap:15px}
+#mp-route-lab .mp-session-seen{display:inline-flex;align-items:center;gap:5px}
+#mp-route-lab .mp-session-seen:before{content:"";height:6px;width:6px;background:currentColor;border-radius:50%}
+#mp-route-lab .mp-session-seen.recent{color:var(--green);font-weight:550}
+#mp-route-lab .mp-session-end,#mp-route-lab .mp-session-end-all{font-size:13px;font-weight:550;border-radius:8px;background:var(--tint);color:var(--ac)}
+#mp-route-lab .mp-session-end{grid-area:1/2/3/3;padding-inline:9px;min-height:37px}
+#mp-route-lab .mp-session-end-all{background:color-mix(in srgb,var(--bad) 9%,var(--sheet));color:var(--bad);min-height:44px;text-wrap:balance}
+@media (pointer:coarse){#mp-route-lab .mp-session-end{min-height:44px}}
+@media (max-width:365px){
+  #mp-route-lab .mp-session-end{grid-area:1/2/2/3;font-size:12px}
+  #mp-route-lab .mp-session-address{grid-column:1/-1}
+  #mp-route-lab .mp-session-times{column-gap:10px}
+}
 #mp-route-lab .mp-pref-arrow{height:15px;width:15px;color:var(--soft);margin-inline-start:10px;transform:rotate(-90deg);stroke-width:2}
 #mp-route-lab .mp-pref-value,#mp-route-lab .mp-pref-arrow{pointer-events:none}
 #mp-route-lab .mp-pref-locked .mp-pref-arrow{transform:none}
