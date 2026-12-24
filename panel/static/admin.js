@@ -32,6 +32,7 @@
 	let db, loading=false, signedIn=Date.now()
 	const fields=el('fields')
 	const serverById=id=>db.nodes[id]
+	const serverNumber=(key,node)=>node.serverNumber??Number(key)
 	const gatewayIds=k=>k?.startsWith('chain:')?serverIds(k):k?[k]:[]
 	const assigned=id=>[db.default,...Object.values(db.rules)].some(k=>gatewayIds(k).includes(id))
 	function currentGateway(k,prefix=''){
@@ -1230,7 +1231,7 @@
 			let list=servers
 			if(group.length>1){
 				// A new channel can reuse a lower interface slot than the original.
-				group.sort(([a,x],[b,y])=>(x.serverNumber??+a)-(y.serverNumber??+b))
+				group.sort(([a,x],[b,y])=>serverNumber(a,x)-serverNumber(b,y))
 				const block=make('div','mp-ip-group')
 				block.setAttribute('role','group')
 				const ip=group[0][1].ip
@@ -1249,7 +1250,7 @@
 			const strip=make('div','mp-sline')
 			const title=make('button','mp-server-title')
 			title.title='Подробнее и действия'
-			title.append(flag(s),make('strong','',s.name))
+			title.append(flag(s),make('span','mp-server-number',String(serverNumber(key,s))),make('strong','',s.name))
 			const badge=make('span'),addr=make('span','mp-server-ip mp-mono')
 			const last=make('span','mp-server-last'),connection=txt('','mp-mini'),checked=txt('','mp-mini')
 			const proto=make('span','mp-server-proto',transport(s))

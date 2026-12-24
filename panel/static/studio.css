@@ -662,7 +662,13 @@ body.private{background:light-dark(#f5f7fb,#101724)}
 #mp-route-lab .mp-sline .mp-knob{background:var(--ac);height:20px;width:34px}
 #mp-route-lab .mp-sline .mp-knob:before{height:14px;width:14px;background:var(--on)}
 #mp-route-lab .mp-server-title,#mp-route-lab .mp-col-title{grid-area:title}
-#mp-route-lab .mp-sline .mp-server-title{min-height:24px;display:flex;justify-self:start;max-width:240px;text-align:left;gap:9px;color:var(--ink);font-size:14px}
+#mp-route-lab .mp-sline .mp-server-title{min-height:24px;display:flex;justify-self:start;max-width:240px;text-align:left;gap:4px;color:var(--ink);font-size:14px}
+#mp-route-lab .mp-server-title .mp-flag{font-size:16px}
+#mp-route-lab .mp-server-number{
+  display:inline-grid;place-items:center;flex:none;min-width:15px;height:15px;padding-inline:.5px;border-radius:3px;
+  color:light-dark(#5b6574,#b6c0cd);background:light-dark(#e8ebf0,#303b4c);
+  font-size:10.5px;line-height:1;font-weight:550;font-variant-numeric:tabular-nums;letter-spacing:-.02em
+}
 #mp-route-lab .mp-server-title strong{letter-spacing:-.015em;font-weight:610;overflow-wrap:anywhere;min-width:0}
 #mp-route-lab .mp-server-title:hover{background:none;color:var(--ac)}
 #mp-route-lab .mp-server-info{grid-area:info;display:flex;align-items:center;gap:2px 10px;flex-wrap:wrap;line-height:1.4;max-width:240px}
