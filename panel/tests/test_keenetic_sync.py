@@ -168,6 +168,7 @@ class Sync(unittest.TestCase):
         self.assertNotIn(self.token,json.dumps(public))
         self.assertNotIn(self.sync()['scope'],json.dumps(public))
         self.assertEqual(public['clients'][0]['keeneticSync']['count'],2)
+        self.assertEqual(public['clients'][0]['keeneticSync']['synced'],dict(domains=6,ips=4))
         self.router.writes.clear()
         self.assertFalse(self.preview()['changed'])
         self.apply()
@@ -175,8 +176,50 @@ class Sync(unittest.TestCase):
         self.assertFalse(self.sync()['auto'])
         self.apply(clear=True)
         self.assertNotIn('sync',N.settings()['keenetic'][self.ref])
+        self.assertNotIn('synced',C.ks_status(N.settings(),self.ref))
         self.assertEqual(self.router.original,self.router.rc)
         self.check_foreign()
+    def test_counts_use_saved_entries_not_drafts_or_dns(self):
+        def status():return lab.request('keenetic_progress',**self.first)['status']
+        self.preview()
+        self.assertNotIn('synced',status())
+        self.large_policy(['9.9.9.0/24','8.8.8.8','8.8.8.8/32'])
+        self.assertEqual(self.apply()['status']['synced'],dict(domains=0,ips=2))
+        self.assertNotIn('dns',status())
+        self.large_policy(['site.test'])
+        self.assertEqual(self.preview()['domains'],1)
+        C._ks_status.clear()
+        with patch.object(C,'ks_worker',side_effect=AssertionError('progress must not contact router')):
+            self.assertEqual(status()['synced'],dict(domains=0,ips=2))
+        self.assertEqual(self.apply()['status']['synced'],dict(domains=1,ips=0))
+        self.check_foreign()
+    def test_older_bindings_recover_counts_without_writing(self):
+        for auto in (True,False):
+            self.apply(auto=auto)
+            st=N.settings()
+            del st['keenetic'][self.ref]['synced']
+            N.save(st)
+            C._ks_status.clear()
+            self.router.writes.clear()
+            self.assertNotIn('synced',C.ks_status(st,self.ref))
+            if auto:C.ks_tick({})
+            else:
+                self.large_policy(['future.example'])
+                st=N.settings()
+                self.assertTrue(self.preview()['changed'])
+            self.assertEqual(C.ks_status(N.settings(),self.ref)['synced'],dict(domains=6,ips=4))
+            self.assertEqual(st,N.settings())
+            self.assertFalse(self.router.writes)
+            if auto:
+                lab.request('keenetic_pause',**self.first)
+                self.assertEqual(C.ks_status(N.settings(),self.ref)['synced'],dict(domains=6,ips=4))
+    def test_bad_counter_metadata_cannot_be_shown_as_verified(self):
+        self.apply()
+        st=N.settings()
+        for value in (None,[],dict(ips=4),dict(domains=True,ips=4),dict(domains=0,ips=4),
+                      dict(domains=6,ips=301),dict(domains=6,ips=4,extra=1)):
+            st['keenetic'][self.ref]['synced']=value
+            self.assertNotIn('synced',C.ks_status(st,self.ref))
     def test_ip_names_skip_foreign_groups_and_detect_renames(self):
         self.router.rc[0]['manual-ip']=group('MyProxyIP 03','8.8.8.8')
         self.router.rc[1].append(route('manual-ip',2))
@@ -612,11 +655,13 @@ class Sync(unittest.TestCase):
         return domains+ips
     def test_large_ip_sync_confirms_in_batches_before_linking(self):
         wanted=self.ip_expansion()
+        self.assertEqual(C.ks_status(N.settings(),self.ref)['synced'],dict(domains=287,ips=158))
         call=self.router.call
         batches=[]
         def check(cmds):
             if 'object-group' in cmds[0]:
                 self.assertTrue(C.ks_status(N.settings(),self.ref)['applying'])
+                self.assertNotIn('synced',C.ks_status(N.settings(),self.ref))
                 batches.append(sum(len(next(iter(c['object-group']['fqdn'].values()))['include']) for c in cmds))
             if 'dns-proxy' in cmds[0]:
                 self.assertCountEqual([v for rows in self.router.managed().values() for v in rows],wanted)
@@ -627,6 +672,7 @@ class Sync(unittest.TestCase):
         self.assertLessEqual(max(batches),I.KS_WRITE_BATCH)
         self.assertEqual(sum('dns-proxy' in c for c in self.router.writes),4)
         self.assertEqual(len(self.sync()['parts']),6)
+        self.assertEqual(C.ks_status(N.settings(),self.ref)['synced'],dict(domains=287,ips=1286))
         self.assertTrue(all(p['index'] for p in self.sync()['parts'].values()))
         self.assertNotIn('applying',C.ks_status(N.settings(),self.ref))
         self.check_large(wanted)
@@ -643,6 +689,7 @@ class Sync(unittest.TestCase):
         with patch.object(self.router,'call',side_effect=lag):C.ks_tick({})
         self.assertEqual(sum('system' in cmd for cmd in self.router.writes),1)
         self.assertIn('активные IP',C.ks_status(N.settings(),self.ref)['ipError'])
+        self.assertEqual(C.ks_status(N.settings(),self.ref)['synced'],dict(domains=287,ips=1286))
         self.assertFalse(self.sync()['pending'])
         self.router.writes.clear()
         with patch.object(self.router,'call',side_effect=lag):C.ks_tick({})
@@ -656,6 +703,7 @@ class Sync(unittest.TestCase):
         C.ks_tick({})
         self.assertTrue(self.sync()['pending'])
         self.assertEqual(len(self.router.writes),5)
+        self.assertNotIn('synced',C.ks_status(N.settings(),self.ref))
         self.assertEqual([p['action'] for p in self.preview()['parts']].count('link'),4)
         self.assertNotIn('applying',C.ks_status(N.settings(),self.ref))
         self.router.lose=None
@@ -686,6 +734,7 @@ class Sync(unittest.TestCase):
         C.ks_tick({})
         self.assertEqual([next(iter(c)) for c in self.router.writes],['dns-proxy']*4+['system'])
         self.check_large(wanted)
+        self.assertEqual(C.ks_status(N.settings(),self.ref)['synced'],dict(domains=287,ips=1286))
         self.assertNotIn('error',C.ks_status(N.settings(),self.ref))
         self.router.writes.clear()
         C.ks_tick({})
@@ -866,12 +915,14 @@ class Sync(unittest.TestCase):
         before=self.sync()
         self.save()
         self.assertEqual(self.sync(),before) # A token rotation keeps the binding.
+        self.assertEqual(C.ks_status(N.settings(),self.ref)['synced'],dict(domains=6,ips=4))
         for params in (dict(format='json'),dict(phrase=secrets.token_urlsafe(20))):
             params['archive']=lab.request('export',**params)['archive']
             data=T.read_archive(params)
             record=data['keenetic'][self.ref]
             self.assertCountEqual(T.overview(data)['Доступ Keenetic'][0]['Списки MyProxy'],['MyProxy 02','MyProxyIP 03'])
             self.assertEqual(record['sync'],self.sync())
+            self.assertNotIn('synced',record)
             self.assertEqual(record['token'],self.token)
             self.assertEqual(self.token in params['archive'],'format' in params)
             self.assertNotIn('keenetic',data['routes'])
@@ -881,6 +932,7 @@ class Sync(unittest.TestCase):
                 plan=lab.request('settings_plan',**params,selection=selection)
                 lab.request('settings_restore',**params,selection=selection,token=plan['token'],confirm=True)
                 self.assertEqual(self.sync(),dict(before,hold=True))
+                self.assertNotIn('synced',C.ks_status(N.settings(),self.ref))
                 self.assertEqual(T.open_keenetic(N.settings(),self.ref),self.access)
                 self.assertIsNone(C.ks_due(N.settings(),{},0))
                 self.assertFalse(T.with_client_state({},data,[self.second['ref']]).get('keenetic'))
@@ -890,6 +942,7 @@ class Sync(unittest.TestCase):
             self.assertFalse(self.preview()['changed'])
             self.apply(auto=True)
             self.assertFalse(self.sync()['hold'])
+            self.assertEqual(C.ks_status(N.settings(),self.ref)['synced'],dict(domains=6,ips=4))
             before=self.sync()
             self.assertFalse(self.router.writes)
     def test_invalid_backup_and_changed_router(self):
@@ -1043,6 +1096,7 @@ class Dns(unittest.TestCase):
         self.change(dict(d,lists=[dict(d['lists'][0],domains=names[1:]+['later.example','8.8.8.8'])]))
         C.ks_tick({})
         self.assertEqual(self.status()['dns']['total'],1)
+        self.assertEqual(self.status()['synced'],dict(domains=287,ips=1))
         self.step()
         self.assertEqual(started[287:],['later.example'])
         self.change(d)

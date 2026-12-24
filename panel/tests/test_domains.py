@@ -30,8 +30,10 @@ def draft_checks():
         invalid=['0.0.0.0','10.1.2.3','100.64.0.0/10','127.0.0.1','169.254.1.2','172.16.0.0/12',
                  '192.168.1.1','198.18.0.0/15','192.0.2.10','198.51.100.0/24','203.0.113.2','192.88.99.1',
                  '224.0.0.1','255.255.255.255','8.0.0.0/6','0.0.0.0/0','2001:db8::1','::1','::ffff:8.8.8.8',
-                 '1.2.3.400','1.2.3.4/33','1.2.3.4/24','1.2.3.4/xyz','8.8.8.8:53','010.0.0.1']
-        public=['8.0.0.0/8','100.63.255.255','100.128.0.0','172.15.255.255','172.32.0.0','1.1.1.0/31']
+                 '1.2.3.400','1.2.3.4/33','1.2.3.4/24','1.2.3.4/xyz','8.8.8.8:53','010.0.0.1',
+                 '192.0.0.8','192.0.0.11','192.0.0.123','192.0.0.170','192.0.0.0/24','192.0.0.8/30']
+        public=['8.0.0.0/8','100.63.255.255','100.128.0.0','172.15.255.255','172.32.0.0','1.1.1.0/31',
+                '192.0.0.9','192.0.0.10','192.0.1.0/24']
         filtered=dict(q,skipInvalidIPs=True,domains=names+invalid+public)
         result=C.run(filtered)
         assert result['domains']==expected+[None]*len(invalid)+public
@@ -355,6 +357,34 @@ def panel_access(st,peers,one,two):
     print('PASS локальный адрес панели, приоритет запретов, пауза, выключенные выходы, DNS и другие маршруты')
 
 
+def probe_redirects():
+    host='shop.example.org'
+    url=b'https://shop.example.org'
+    def same(value,port=443):
+        head=b'HTTP/1.1 302 Found\r\nLoCaTiOn: '+value+b'\r\n\r\n'
+        return N.probe_self_redirect(host,port,head)
+    for value in (url,url+b'/',url.upper()+b':443/',b'/',b'//shop.example.org/',b'/#top'):
+        assert same(value)
+    for value in (b'',b'/next',b'/?code=private',b'http://shop.example.org',url+b'.elsewhere/',
+                  url+b':8443/',b'//different.example/',b'/\r\nLocation: /other'):
+        assert not same(value)
+    assert not same(url,80) and same(b'http://shop.example.org:80',80)
+    # Exercise actual HEAD handling with split headers. No Location data goes back to the UI.
+    q=dict(host=host,port=80,identity='fixture',exe='unused',rules=[],address='8.8.8.8',
+           expected='node:1',bindings={'1':('dummy','1.1.1.1',1)})
+    with patch.object(N,'probe_selection',return_value='exit1') as select,patch.object(N,'probe_socket') as dial:
+        sock=dial.return_value.__enter__.return_value
+        for code,location,loop in [(302,b'/',True),(308,b'http://shop.example.org',True),
+                                   (302,b'/next?secret=test',False),(200,b'/',False),(403,b'/',False)]:
+            sock.recv.side_effect=[b'HTTP/1.1 '+str(code).encode()+b' Status\r\nLoc',b'ation: '+location+b'\r\n\r\n']
+            reply=N.probe_exchange(q)
+            assert reply['status']==code and bool(reply.get('selfRedirect'))==loop
+            assert 'secret' not in str(reply)
+        assert dial.call_count==5 and sock.sendall.call_count==5
+        select.return_value='exit2'
+        assert N.probe_exchange(q)==dict(outcome='different',actual='node:2') and dial.call_count==5
+    print('PASS redirects to the original URL, split headers, no following or exposing Location')
+
 def route_checks(st,peers,one,two):
     """Тестируем потерю связи, доступ, смену правил и отсутствие записи в конфигурацию."""
     from contextlib import ExitStack
@@ -443,6 +473,75 @@ def route_checks(st,peers,one,two):
             call.side_effect=[dns,dict(outcome='blocked',actual='block')]
             answer=C.run(q)
             assert answer['outcome']=='unconfirmed' and answer['issue']=='unavailable'
+        # A name and a CIDR can match different exits even without duplicate IP entries.
+        extra=dict(id='ips',name='IP list',subdomains=False,domains=['8.8.4.0/24'])
+        rule=dict(list='ips',client='',target='node:2')
+        policy=dict(d,lists=[group,extra],rules=[rule,*d['rules']])
+        current.return_value=dict(st,domainRouting=policy)
+        if binary:
+            import ssl
+            # Local sing-box listeners only. Validate both visible and absent SNI.
+            route=json.loads(N.domain_config(current.return_value,peers)[0])['route']
+            for host,addr,want in [(q['host'],'8.8.8.8',1),(q['host'],'8.8.4.4',2),
+                                   ('8.8.4.4','8.8.4.4',2),('8.8.8.8','8.8.8.8',1)]:
+                outgoing=ssl.MemoryBIO()
+                tls=ssl.create_default_context().wrap_bio(ssl.MemoryBIO(),outgoing,server_hostname=host)
+                try:tls.do_handshake()
+                except ssl.SSLWantReadError:pass
+                first=outgoing.read()
+                tag=N.probe_selection(Path(binary).resolve(),route['rules'],'10.8.1.2/32',addr,443,first,route['rule_set'])
+                assert N.probe_target(tag,addr,443,first)==want
+                assert C.probe_expected(current.return_value,two,1,host,addr,'https')['target']=='node:'+str(want)
+            print('PASS TLS routing for the same domain with different IPv4 destinations and hidden names in sing-box')
+        ips=['8.8.8.8','8.8.8.8','8.8.8.9','8.8.8.10','8.8.8.11','8.8.4.4']
+        checks=[]
+        def worker(ns,stage,**args):
+            assert args['host']==q['host']
+            if stage=='dns':return dict(addresses=ips)
+            checks.append(args['address'])
+            if args['address']=='8.8.4.4':
+                return dict(outcome='response',actual=args['expected'],status=302,selfRedirect=True)
+            if args['address']=='8.8.8.9':return dict(outcome='unconfirmed',issue='timeout')
+            return dict(outcome='response',actual=args['expected'],status=200)
+        call.side_effect=worker
+        with patch.object(C,'probe_plan',return_value=([],lambda:True,{})):
+            for via in ('amnezia','xray'):
+                checks.clear()
+                query=dict(q,ref=two,via=via)
+                answer=C.run(query)
+                rows=answer['addresses']
+                assert [v['address'] for v in rows]==list(dict.fromkeys(ips))
+                assert len(checks)==4 and len(set(checks))==4 and '8.8.4.4' in checks
+                assert answer['byName']['target']==rows[0]['saved']['target']=='node:1'
+                assert rows[-1]['saved']['target']=='node:2' and rows[-1]['saved']['name']=='IP list'
+                assert rows[-1]['selfRedirect'] and rows[-1]['status']==302 and rows[0]['status']==200
+                assert rows[1]['issue']=='timeout' and rows[3]['outcome']=='calculated'
+                checks.clear()
+                answer=C.run(dict(query,destination='8.8.4.4'))
+                assert checks==['8.8.4.4'] and answer['status']==302 and answer['address']=='8.8.4.4'
+                assert all(v['outcome']=='calculated' for v in answer['addresses'][:-1])
+                checks.clear()
+                for invalid in ('127.0.0.1','10.0.0.1','9.9.9.9'):
+                    ips.append(invalid)
+                    reject(C.run,query)
+                    ips.pop()
+                assert not checks
+            # Hidden name, personal priority and disabled shared rules use the same lookup.
+            current.return_value=dict(st,domainRouting=dict(policy,rules=[*d['rules'],rule]))
+            row=C.run(dict(q,ref=two,destination='8.8.4.4'))['addresses'][-1]
+            assert row['saved']['target']=='node:1' and row['byIp']['target']=='node:2'
+            current.return_value=dict(st,domainRouting=policy,skipCommonRules=['CZ'])
+            row=C.run(dict(q,ref=two,destination='8.8.4.4'))['addresses'][-1]
+            assert row['saved']['skipCommonRules'] and row['saved']['target']==row['byIp']['target']=='node:1'
+            row=C.run(dict(q,destination='8.8.4.4'))['addresses'][-1]
+            assert row['saved']['target']=='node:2' and row['byIp']['target']=='node:1'
+            current.return_value=state
+        # A slow batch must leave the remaining rows as calculation only.
+        items=[dict(saved=dict(target=n),outcome='calculated') for n in (1,1,2,2)]
+        with patch.object(C.time,'monotonic',side_effect=[0,3]):
+            C.probe_sites(items,lambda item:dict(outcome='checked'),lambda:None)
+        assert [v['outcome'] for v in items]==['checked','calculated','checked','calculated']
+        print('PASS every DNS address, effective exits, hidden names, selective probes, time and safety limits')
         current.side_effect=[state,state,dict(state,rev=state['rev']+1)]
         call.side_effect=[dns,dict(outcome='response',actual='node:2',status=200)]
         reject(C.run,q)
@@ -451,6 +550,7 @@ def route_checks(st,peers,one,two):
 
 def main():
     draft_checks()
+    probe_redirects()
     one,two,blocked='a'*24,'b'*24,'c'*24
     peers={'10.8.1.1':('CZ-Alex',one),'10.8.1.2':('CZ-Test',two),'10.8.1.3':('ZZ-New',blocked)}
     st=dict(nodes={'1':{},'2':{}},routingVersion=2,rules=dict(CZ='1',IL='2'),default='1',rev=9)
@@ -517,6 +617,11 @@ def main():
             assert C.run(dict(p,config=mixed,host='1.1.1.2'))['target']=='node:2'
             assert C.run(dict(p,config=dict(mixed,unknown='block'),host='1.1.1.2'))['target']=='block'
             assert C.run(dict(p,config=mixed,host='other.org',destination='1.0.0.2'))['target']=='node:2'
+            with patch.object(N,'probe_run',side_effect=AssertionError('network request during calculation')):
+                comparison=C.run(dict(p,config=mixed,ref=two,destination='1.0.0.10'))
+                assert comparison['target']=='direct' and comparison['name']=='Explicit IP'
+                assert comparison['byName']['target']=='node:1' and comparison['byName']['name']=='Microsoft'
+                assert comparison['byIp']['target']=='node:1' and comparison['byHttp']['target']=='direct'
             assert C.run(dict(p,config=strict,host='1.1.1.2'))==dict(saved=off,confirmed='direct',target='node:1',name=None)
             assert C.run(dict(p,config=strict,host='1.1.1.1'))==dict(saved=off,target='node:2',name='Microsoft')
             assert C.run(dict(p,config=strict,host='1.1.1.2',ref=blocked))==dict(blocked=True,target='block')

@@ -217,13 +217,13 @@
 		editor.scrollTop=0
 		return editorFields
 	}
-	function detailDialog(closeLabel){
+	function detailDialog(closeLabel,titleId='mpl-sync-detail-title'){
 		const dialog=make('dialog','mp-sync-detail')
 		const heading=make('div','mp-editor-head')
 		const title=make('h2'),close=bt('',()=>dialog.close(),'mp-editor-icon')
 		close.append(icon('close'))
 		close.setAttribute('aria-label',closeLabel)
-		title.id='mpl-sync-detail-title'
+		title.id=titleId
 		dialog.setAttribute('aria-labelledby',title.id)
 		heading.append(title,close)
 		dialog.append(heading)
@@ -2992,9 +2992,23 @@
 		const removeToken='Удалить токен из MyProxy'
 		function routerMenu(body,details,status){
 			const mode=make('small')
+			const totals=make('div','mp-keenetic-totals')
+			totals.setAttribute('role','group')
+			totals.setAttribute('aria-label','Сохранено на Keenetic')
+			function counter(label){
+				const item=make('span','',label),number=make('strong')
+				item.append(number)
+				totals.append(item)
+				return number
+			}
+			const domains=counter('Домены'),ips=counter('IP и подсети')
+			totals.append(optionHelp('Сохранено на Keenetic',
+				'Здесь показаны записи из списков MyProxy этого клиента при последней успешной сверке с роутером. Учитываются только списки с маршрутом.',
+				'Повторы в правилах MyProxy учитываются один раз. Каждый IPv4-адрес и каждая подсеть считаются одной записью.',
+				'DNS показывает ход последней проверки доменов. Домены без ответа остаются в списке. Адреса из ответов DNS в счётчик IP не входят.'))
 			detailMeter=make('div','mp-dns-meter')
 			detailMeter.setAttribute('role','status')
-			details.append(mode,detailMeter)
+			details.append(mode,totals,detailMeter)
 			const menu=make('div','mp-router-menu')
 			menu.setAttribute('role','group')
 			menu.setAttribute('aria-label','Действия с Keenetic')
@@ -3060,6 +3074,11 @@
 					state.hold?'Нужно подтвердить привязку роутера':
 					state.auto?'Автосинхронизация включена':state.count?'Синхронизация вручную':'Синхронизация не настроена'
 				mode.textContent=label+(last?' ·\u00a0'+when(last).replace(/\s/g,'\u00a0'):'')
+				totals.hidden=stale||!state.synced
+				if(!totals.hidden){
+					domains.textContent=state.synced.domains.toLocaleString('ru-RU')
+					ips.textContent=state.synced.ips.toLocaleString('ru-RU')
+				}
 				error.textContent=state.applying?'':state.applyError||state.error||state.ipError||''
 				error.hidden=!error.textContent
 				for(const button of [sync,dns,check,replace,pause,clear,unlink])button.disabled=!!state.applying
@@ -3479,6 +3498,8 @@
 		const outputsFor=t=>t&&!serverIds(t).length&&!targets.some(([k])=>t===k)?[...targets,[t,routeLabel(t)]]:targets
 		const group=id=>d.lists.find(g=>g.id===id)
 		const listLimit=10_000, entryCount=n=>n.toLocaleString('ru-RU')
+		const plurals=new Intl.PluralRules('ru')
+		const countLabel=(n,one,few,many)=>n+' '+({one,few,many}[plurals.select(n)]||many)
 		const isIP=v=>/^(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:\/(?:[0-9]|[12][0-9]|3[0-2]))?$/.test(v)
 		const ipCandidate=v=>/^[0-9.]+(?:[/:].*)?$/.test(v)||v.includes(':')&&!v.includes('://')
 		// Reports belong only to this editor. Never put rejected input in a
@@ -3540,7 +3561,7 @@
 			say('back','← К спискам и правилам')
 			el('back').onclick=()=>home()
 		}
-		function editList(g){
+		function editList(g,highlight){
 			back(g?'Изменить список':'Новый список','list',{id:g?.id})
 			const name=input('Название списка',g?.name||'','text',50)
 			name.placeholder='Microsoft'
@@ -3678,6 +3699,23 @@
 			}))
 			if(g&&!used)fields.append(bt('Удалить список',()=>{d.lists=d.lists.filter(x=>x!==g);home()},'mp-danger'))
 			if(used)detail('Для удаления списка сначала удалите или переназначьте связанные правила.')
+			if(highlight){
+				// Select the entire line, never a prefix of another IP or CIDR.
+				const start=('\n'+original+'\n').indexOf('\n'+highlight+'\n')
+				if(start>=0){
+					// Measure wrapped lines at this screen width. Setting a selection
+					// alone can leave a long textarea scrolled to its last line.
+					const probe=raw.cloneNode(false)
+					Object.assign(probe.style,{position:'absolute',visibility:'hidden',width:raw.offsetWidth+'px',minHeight:'0',height:'1px'})
+					probe.value=original.slice(0,start)
+					raw.after(probe)
+					const offset=probe.scrollHeight-raw.clientHeight/2
+					probe.remove()
+					raw.setSelectionRange(start,start+highlight.length)
+					raw.focus()
+					raw.scrollTop=offset
+				}
+			}
 		}
 		const exitIcon=t=>icon({client:'user',direct:'server',block:'lock',paused:'lock'}[t]||'globe')
 		const specific=specificServers()
@@ -4135,7 +4173,7 @@
 		}
 		function checkRule(){
 			back('Проверка маршрута','check')
-			detail('«Рассчитать» покажет маршрут и изменения в черновике. «Проверить маршрут» отправит запрос с сервера по сохранённым правилам.')
+			detail('«Рассчитать» учитывает черновик. «Проверить маршрут» сравнивает адреса из DNS и ответы сайта по сохранённым правилам.')
 			const who=select('Клиент',clients)
 			const via=select('Подключение',[['amnezia','Amnezia'],['xray','Xray']])
 			const host=input('Домен, IPv4 или ссылка','','text',4096)
@@ -4168,20 +4206,25 @@
 				via.parentElement.hidden=!db.xray?.some(x=>x.client===who.value&&!x.paused)
 			}
 			who.onchange()
-			function showProbe(r){
+			const label=t=>t==='block'?'Блокировка':routeLabel(t)
+			const pathText=s=>label(s.target)+(s.name?' · «'+s.name+'»':'')
+			const onlyIp=scheme=>scheme==='http'?'HTTP по IP':'Без домена'
+			function probeFacts(r){
 				const target=r.saved?.target
 				const blocked=r.outcome==='blocked'&&target==='block'&&!r.saved.unavailable&&r.actual==='block'
 				const matched=r.outcome==='match'&&target&&target!=='block'&&r.actual===target&&
 					Number.isInteger(r.status)&&r.status>=200&&r.status<600
 				const different=r.outcome==='different'
-				const ok=matched||blocked
-				live.dataset.status=ok?'ok':different?'different':'unknown'
-				const heading=make('div','mp-probe-title')
-				const badge=make('span','',ok?'✓':different?'!':'?')
-				badge.setAttribute('aria-hidden','true')
-				heading.append(badge,make('strong','',matched?'Маршрут совпадает':blocked?'Правило блокировки совпадает':
-					different?'Маршрут отличается':'Маршрут не подтверждён'))
-				const link=make('span','mp-mono',r.scheme+'://'+r.host+(r.address&&r.address!==r.host?' · '+r.address:''))
+				const calculated=r.outcome==='calculated'
+				const status=calculated?'idle':different||r.selfRedirect||matched&&r.status>=400?'different':
+					blocked||matched&&r.status<300?'ok':'unknown'
+				const issues={timeout:'Тайм-аут',connection:'Нет связи',tls:'Ошибка TLS',http:'Ошибка HTTP',unavailable:'Нет выхода'}
+				const text=calculated?'Только расчёт':blocked?'Блокировка':different?'Другой выход':
+					matched?'HTTP '+r.status:(issues[r.issue]||'Нет подтверждения')
+				return {target,blocked,matched,different,calculated,status,text}
+			}
+			function probeDetails(r,box){
+				const {target,blocked,matched,different}=probeFacts(r)
 				const columns=make('div','mp-probe-columns')
 				function column(title,value,detail){
 					const box=make('div')
@@ -4189,29 +4232,30 @@
 					if(detail)box.append(make('small','',detail))
 					columns.append(box)
 				}
-				const label=t=>t==='block'?'Блокировка':routeLabel(t)
 				const reference=r.saved?.name?'Список «'+r.saved.name+'»':r.saved?.skipCommonRules?'Выход без общих правил':isIP(r.host)?'Выход для IP':'Нет подходящего правила'
 				column('По сохранённым правилам',target?label(r.saved.unavailable||target):'Нет данных',r.issue==='dns'?'Только по имени, IP неизвестен':target?reference:'')
-				column(different?'Выбор маршрутизатора':'Фактически',ok||different?label(r.actual):'Не подтверждено',
+				column(different?'Выбор маршрутизатора':'Фактически',matched||blocked||different?label(r.actual):'Не подтверждено',
 					blocked?'Запрос остановлен':matched?'Ответ сайта · HTTP '+r.status:r.selected==='block'?'Соединение заблокировано':
 						r.selected?'Выбран выход «'+label(r.selected)+'»':'')
-				live.replaceChildren(heading,link,columns)
-				if(r.saved?.chain&&!r.saved.unavailable)live.append(txt('Приоритет · '+viaServer(r.saved.chain)+waitLabel(r.saved.chain)))
+				box.append(columns)
+				if(r.saved?.chain&&!r.saved.unavailable)box.append(txt('Приоритет · '+viaServer(r.saved.chain)+waitLabel(r.saved.chain)))
 				if(matched){
 					const id=serverIds(r.actual)[0]
 					const ip=r.actual==='direct'?db.endpoint?.ip:exitIp(db.nodes[id])
-					if(ip)live.append(txt('IP выхода по данным панели · '+ip))
+					if(ip)box.append(txt('IP выхода по данным панели · '+ip))
 					if(r.status>=300){
-						const note=r.status===429?'Сайт ограничил частоту запросов.':r.status===403?'Сайт отказал в доступе.':
-							r.status===405?'Сайт не поддерживает запрос HEAD.':r.status<400?'Сайт ответил перенаправлением. Новый адрес не проверялся.':
+						const note=r.selfRedirect?'Сайт перенаправляет на тот же адрес. Возможен цикл переадресаций.':
+							r.status===429?'Сайт ограничил частоту запросов.':r.status===403?'Сайт отказал в доступе.':
+							r.status===405?'Сайт не поддерживает запрос HEAD.':[301,302,303,307,308].includes(r.status)?'Сайт ответил перенаправлением. Новый адрес не проверялся.':
+							r.status<400?'Доступность страницы не подтверждена.':
 							'Сайт ответил с ошибкой. Доступность страницы не подтверждена.'
-						live.append(txt(note,'mp-probe-note'))
+						box.append(txt(note,'mp-probe-note'))
 					}
 				}else if(blocked||different){
-					live.append(txt(blocked?'При проверке сработало правило блокировки. Запрос на сайт не отправлялся.':
+					box.append(txt(blocked?'При проверке сработало правило блокировки. Запрос на сайт не отправлялся.':
 						'Из-за расхождения запрос на сайт остановлен.'))
 				}else if(r.issue==='unavailable'){
-					live.append(txt('Нет доступного выхода по этому правилу. Запрос на сайт не отправлялся.'))
+					box.append(txt('Нет доступного выхода по этому правилу. Запрос на сайт не отправлялся.'))
 				}else{
 					const issues={
 						dns:'Не удалось получить IPv4 сайта через DNS клиента.',
@@ -4222,7 +4266,76 @@
 						binding:'Для этого выхода нельзя проверить сетевой интерфейс.',
 						engine:'Маршрутизатор не подтвердил выбор выхода.'
 					}
-					live.append(txt((issues[r.issue]||issues.engine)+' Это не подтверждает блокировку.'))
+					box.append(txt((issues[r.issue]||issues.engine)+' Это не подтверждает блокировку.'))
+				}
+			}
+			function showProbe(r){
+				// Keep results visible even when the selected IP was last in a long DNS reply.
+				const rows=[...(r.addresses||[r])].sort((a,b)=>(a.outcome==='calculated')-(b.outcome==='calculated'))
+				const multi=rows.length>1
+				const facts=rows.map(probeFacts)
+				const split=new Set(rows.map(v=>v.saved?.target)).size>1
+				const override=r.byName?.name&&rows.some(v=>v.saved?.target!==r.byName.target)
+				const changes=v=>v.byIp&&v.byIp.target!==v.saved.target
+				const hidden=rows.some(changes)
+				const tested=facts.filter(f=>!f.calculated)
+				const incomplete=tested.length<rows.length
+				const bad=split||override||facts.some(f=>f.status==='different')
+				const warn=hidden||facts.some(f=>f.status!=='ok')
+				function headline(){
+					if(facts.some(f=>f.different))return 'Маршрут отличается от расчёта'
+					if(split)return 'У сайта разные маршруты'
+					if(override)return 'Правило по IP меняет маршрут'
+					if(rows.some(v=>v.selfRedirect))return 'Возможен цикл переадресаций'
+					if(bad)return 'Сайт ответил с ошибкой'
+					if(tested.some(f=>!f.matched&&!f.blocked)){
+						return tested.some(f=>f.matched||f.blocked)?'Часть маршрутов не подтверждена':'Маршрут не подтверждён'
+					}
+					if(rows.some(v=>v.status>=300))return 'Проверьте ответ сайта'
+					if(hidden)return r.scheme==='http'?'По IP маршрут меняется':'Без домена маршрут меняется'
+					if(incomplete)return 'Проверены не все адреса'
+					if(facts.every(f=>f.blocked))return 'Правило блокировки совпадает'
+					return multi?'Все адреса идут через один выход':'Маршрут совпадает'
+				}
+				live.dataset.status=bad?'different':warn?'unknown':'ok'
+				const heading=make('div','mp-probe-title')
+				const badge=make('span','',bad||warn?'!':'✓')
+				badge.setAttribute('aria-hidden','true')
+				heading.append(badge,make('strong','',headline()),optionHelp('Проверка маршрута',
+					'Для каждого IPv4 из DNS MyProxy проверяет домен и IP вместе. Сначала применяются персональные правила клиента, затем общие, если они разрешены. Срабатывает первое совпадение.',
+					'«По домену» показывает расчёт без IP. «Без домена» — какой выход возможен для HTTPS, если имя сайта скрыто. Для HTTP отдельно показан расчёт при вводе самого IP.',
+					'Сервер проверяет до четырёх адресов, начиная с разных выходов. Если вы указали IP вручную, проверяется только он. «Только расчёт» означает, что запроса к сайту не было.',
+					'Ответ на HEAD для главной страницы не гарантирует работу сайта в браузере. Перенаправление на тот же адрес может указывать на цикл.'))
+				const suffix=incomplete?' · проверено '+tested.length+' из '+rows.length+' IP':
+					multi?' · '+rows.length+' IPv4':r.address&&r.address!==r.host?' · '+r.address:''
+				live.replaceChildren(heading,make('span','mp-mono',r.scheme+'://'+r.host+suffix))
+				if((multi||override)&&r.byName?.name)live.append(make('b','mp-probe-name','По домену · '+pathText(r.byName)))
+				if(!multi){
+					probeDetails(r,live)
+					if(hidden)live.append(txt(onlyIp(r.scheme)+' · '+pathText(r.byIp)+' · расчёт','mp-probe-note'))
+				}else{
+					const list=make('div','mp-probe-list')
+					for(const [i,item] of rows.entries()){
+						const info=facts[i],entry=make('details'),line=make('summary')
+						const head=make('div','mp-probe-ip')
+						const status=make('b','',info.text)
+						status.dataset.status=info.status
+						head.append(make('span','mp-mono',item.address),status)
+						line.append(head,make('span','',pathText(item.saved)))
+						if(item.selfRedirect)line.append(make('small','mp-probe-note','Перенаправление на тот же адрес'))
+						if(changes(item))line.append(make('small','mp-probe-note',onlyIp(r.scheme)+' · '+pathText(item.byIp)+' · расчёт'))
+						const box=make('div','mp-probe-detail')
+						if(info.calculated){
+							box.append(bt('Проверить этот IP',()=>{
+								dest.parentElement.hidden=false
+								dest.value=item.address
+								check.click()
+							},'mp-switch'))
+						}else probeDetails({...item,host:r.host},box)
+						entry.append(line,box)
+						list.append(entry)
+					}
+					live.append(list)
 				}
 				live.hidden=false
 			}
@@ -4235,7 +4348,7 @@
 					!value?'Без адреса доступен только расчёт для соединения без домена. Для проверки введите сайт или IP.':
 					scheme?(isIP(value)?'IPv4':'Домен')+' · '+value+' · '+scheme.toUpperCase()+'. Путь страницы не влияет на маршрут.':
 					isIP(value)?'Расчёт покажет HTTP и HTTPS. Проверка по умолчанию использует HTTPS. Для HTTP введите http:// перед IP.':
-					ipRules?'Проверим HTTPS по IPv4 из DNS. Для расчёта можно указать адрес вручную.':'Проверим HTTPS. Для HTTP введите http:// перед доменом.'
+					ipRules?'Сравним все IPv4 из DNS. Можно указать один IP для запроса к сайту.':'Проверим HTTPS. Для HTTP введите http:// перед доменом.'
 			}
 			host.oninput()
 			const calculate=bt('Рассчитать',()=>task(async()=>{
@@ -4307,10 +4420,18 @@
 						route(box,info.target,info.chain,source)
 						if(info.name&&isIP(address)&&(!guarded||info.target!=='direct'))box.append(txt('Правило для этого IP действует и для HTTP, и для HTTPS.'))
 					}
+					if(info.byName?.name&&info.byName.target!==info.target){
+						box.append(txt('Правило по IP меняет маршрут. По домену · '+pathText(info.byName),'mp-probe-note'))
+					}
+					const byIp=scheme==='http'?info.byHttp:info.byIp
+					if(byIp&&byIp.target!==info.target)box.append(txt(onlyIp(scheme)+' · '+pathText(byIp),'mp-probe-note'))
 					answer.append(box)
 				}
 				if(result.saved)report(result.saved,'Сохранено на сервере',db.domainRouting)
 				report(result,!result.saved?'Сохранено на сервере':d.enabled?'После сохранения':'После включения и сохранения',d)
+				if(address&&!isIP(address)&&!data.destination&&!result.blocked){
+					answer.append(txt('Расчёт только по домену. Нажмите «Проверить маршрут», чтобы сравнить IP из DNS по сохранённым правилам.'))
+				}
 				if((result.confirmed||result.saved?.confirmed)&&scheme!=='https')answer.append(txt(
 					'Для HTTP без правила из списка MyProxy проверяет совпадение адреса и порта. После перехода на HTTPS маршрут может измениться.'))
 				answer.hidden=false
@@ -4324,7 +4445,7 @@
 				const result=await api(query)
 				if(result.rev!==db.rev)throw Error('Настройки изменились. Обновите страницу.')
 				showProbe(result)
-			},'Проверяю сохранённый маршрут и ответ сайта…'),'mp-mainbtn')
+			},'Сравниваю маршруты и ответы сайта…'),'mp-mainbtn')
 			const actions=make('div','mp-route-actions')
 			actions.append(calculate,check)
 			const help=make('details','mp-failover-help')
@@ -4400,14 +4521,315 @@
 			if(d.confirmed==='direct'&&key==='confirmed')box.append(make('p','','На прямом выходе провайдер может прочитать открытый HTTP.'))
 			showHelp(item.heading,box)
 		}
+		function ipBlock(value){
+			const [addr,bits=32]=value.split('/')
+			const start=addr.split('.').reduce((n,octet)=>n*256+Number(octet),0)
+			return {start,end:start+2**(32-Number(bits))-1,bits:Number(bits)}
+		}
+		// Keep the sibling at each fork on the path to the excluded block.
+		// No enumeration of hosts, including when removing one /32 from a /8.
+		function excludeBlock(outer,inner){
+			let {start,bits}=ipBlock(outer)
+			const target=ipBlock(inner),keep=[]
+			while(bits<target.bits){
+				bits++
+				const size=2**(32-bits)
+				const right=target.start>=start+size
+				const other=right?start:start+size
+				const addr=[24,16,8,0].map(n=>(other>>>n)&255).join('.')
+				keep.push(bits===32?addr:addr+'/'+bits)
+				if(right)start+=size
+			}
+			return keep
+		}
+		// Match the editor's normalized draft. Never resolve names, expand a
+		// subnet into hosts, or count a repeat within just one list.
+		function listOverlaps(lists){
+			const entries=new Map()
+			for(const g of lists)for(const raw of g.domains){
+				const value=raw.replace(/\/32$/,'')
+				if(!entries.has(value))entries.set(value,{value,groups:[]})
+				const groups=entries.get(value).groups
+				if(groups.at(-1)!==g)groups.push(g)
+			}
+			const networks=[],ips=[],domains=[]
+			const shared=(entry,parents)=>entry.groups.length>1||parents.some(p=>p.groups.some(g=>g!==entry.groups[0]))
+			for(const entry of entries.values()){
+				const value=entry.value
+				if(isIP(value)){
+					networks.push({entry,...ipBlock(value)})
+				}else{
+					const parents=[]
+					// Only match complete labels and lists that include subdomains.
+					if(value.length>253)continue
+					for(let i=value.indexOf('.');i>=0;i=value.indexOf('.',i+1)){
+						const parent=entries.get(value.slice(i+1))
+						if(!parent)continue
+						const groups=parent.groups.filter(g=>g.subdomains)
+						if(groups.length)parents.push({value:parent.value,groups})
+					}
+					if(shared(entry,parents))domains.push({entry,parents})
+				}
+			}
+			// Canonical CIDRs are disjoint or nested. Broadest first at the
+			// same start keeps all the covering networks on a bounded stack.
+			const stack=[]
+			networks.sort((a,b)=>a.start-b.start||b.end-a.end)
+			for(const network of networks){
+				while(stack.length&&stack.at(-1).end<network.start)stack.pop()
+				const parents=stack.map(n=>n.entry)
+				if(shared(network.entry,parents))ips.push({entry:network.entry,parents})
+				stack.push(network)
+			}
+			return {ips,domains}
+		}
+		function overlapChoices(entry,parents){
+			const owners=new Map()
+			for(const part of [entry,...parents])for(const g of part.groups){
+				if(!owners.has(g))owners.set(g,new Set())
+				owners.get(g).add(part.value)
+			}
+			// Prepare replacements once. In a single list all covering networks
+			// are nested, so only the broadest one needs to be split.
+			const choices=[]
+			for(const [g,values] of owners){
+				const wider=[...values].filter(value=>value!==entry.value)
+				const pieces=wider.length&&isIP(entry.value)?excludeBlock(wider[0],entry.value):[]
+				const remaining=new Set()
+				for(const raw of g.domains){
+					const value=raw.replace(/\/32$/,'')
+					if(!values.has(value))remaining.add(raw)
+					else if(value===wider[0])for(const piece of pieces)remaining.add(piece)
+				}
+				choices.push({g,wider,pieces,domains:[...remaining]})
+			}
+			return choices
+		}
+		let undoOverlap
+		const listState=()=>JSON.stringify([d.lists,d.rules])
+		function overlapUndo(refresh){
+			const undo=undoOverlap
+			if(!undo||undo.after!==listState())return
+			const info=row(txt('В черновике изменено · '+undo.value),bt('Отменить',()=>{
+				if(undo!==undoOverlap||undo.after!==listState())return
+				d.lists=undo.lists;d.rules=undo.rules
+				undoOverlap=null
+				home()
+				refresh?.()
+			}))
+			info.classList.add('mp-overlap-undo')
+			return info
+		}
+		function resolveOverlap(entry,parents,refresh){
+			const {dialog,title}=detailDialog('Отменить выбор','mpl-resolve-title')
+			dialog.classList.add('mp-overlaps','mp-resolve')
+			title.textContent='Где оставить запись?'
+			title.after(optionHelp('Где оставить запись?',
+				'Оставьте галочки в нужных списках. Кнопка «Только здесь» оставит одну галочку. Изменения вступят в силу после сохранения маршрутизации.',
+				'Показано первое подходящее общее правило для этой записи. Сначала MyProxy проверяет персональные правила конкретного клиента. Если для выхода отключены общие правила, остальной трафик идёт через основной выход.',
+				'Домен и IP одного сайта могут подходить под разные правила. Проверьте их вместе в разделе «Рассчитать маршрут».',
+				'При исключении IP из подсети все остальные адреса сохранятся в меньших подсетях. Остальные отдельные записи в списке останутся на месте.'))
+			const choices=overlapChoices(entry,parents),common=d.rules.filter(r=>!r.client)
+			const rank=new Map(common.map((r,i)=>[r.list,i]))
+			choices.sort((a,b)=>(rank.get(a.g.id)??common.length)-(rank.get(b.g.id)??common.length))
+			const ip=isIP(entry.value)
+			const list=make('div','mp-resolve-list'),before=txt(''),after=txt(''),warnings=make('div','mp-resolve-warnings')
+			const apply=bt('В черновик',commit,'mp-mainbtn')
+			const original=JSON.stringify(d)
+			const total=d.lists.reduce((n,g)=>n+g.domains.length,0)
+			const route=()=>{
+				const first=common.find(r=>ruleOn(r)&&choices.some(c=>c.box.checked&&c.g.id===r.list))
+				return first?group(first.list).name+' → '+routeLabel(first.target):'Нет совпадений'
+			}
+			function only(choice){
+				for(const c of choices)c.box.checked=c===choice
+				update()
+			}
+			for(const c of choices){
+				const {g,wider}=c,line=make('div')
+				const i=rank.get(g.id)??-1
+				const personal=d.rules.filter(r=>r.list===g.id&&r.client&&ruleOn(r)).length
+				const hint=[]
+				if(wider.length)hint.push((ip?'Подсеть · ':'Поддомены · ')+wider.join(', '))
+				if(i>=0)hint.push('Общее №'+(i+1)+' · '+(ruleOn(common[i])?routeLabel(common[i].target):'выключено'))
+				if(personal)hint.push('Персональных правил · '+personal)
+				if(i<0&&!personal)hint.push('Нет активных правил')
+				c.box=toggle(g.name,hint.join('\n'),true,line)
+				c.box.onchange=update
+				const pick=bt('Только здесь',()=>only(c))
+				pick.setAttribute('aria-label','Оставить только в «'+g.name+'»')
+				line.append(pick)
+				list.append(line)
+			}
+			const heading=row(make('b','',entry.value),bt('Убрать из всех',()=>only(null),'mp-action mp-remove-all'))
+			const actions=row(bt('Отмена',()=>dialog.close()),apply)
+			const preview=make('div','mp-resolve-preview')
+			preview.setAttribute('role','status')
+			preview.append(make('b','','Общие правила'),before,after)
+			if(!d.enabled)preview.append(txt('Маршрутизация выключена.'))
+			before.textContent='Сейчас · '+route()
+			dialog.append(heading,list,preview,warnings,actions)
+			const changed=()=>choices.filter(c=>!c.box.checked)
+			function update(){
+				const edits=changed(),empty=new Set(),parents=[],splits=[]
+				let count=total
+				for(const {g,domains,wider,pieces} of edits){
+					count+=domains.length-g.domains.length
+					if(!domains.length)empty.add(g.id)
+					if(pieces.length)splits.push(g.name+' · '+wider[0]+' → '+countLabel(pieces.length,'запись','записи','записей'))
+					else if(wider.length)parents.push(g.name+' · '+wider.join(', '))
+				}
+				after.hidden=!edits.length
+				after.textContent='После изменения · '+route()
+				warnings.replaceChildren()
+				function validate(){
+					apply.disabled=!edits.length||count>listLimit||!!warnings.querySelector('input:not(:checked)')
+				}
+				function confirmChange(label,details){
+					toggle(label,details,false,warnings).onchange=validate
+				}
+				if(splits.length)warnings.append(txt('Разделим подсети, сохранив остальные IP\n'+splits.join('\n')))
+				if(parents.length)confirmChange('Удалить родительские домены со всеми поддоменами',parents.join('\n'))
+				if(!ip&&edits.some(c=>c.g.subdomains&&!c.wider.length))warnings.append(txt('В списках с поддоменами удаление затронет и поддомены этой записи.'))
+				if(empty.size){
+					const rules=d.rules.filter(r=>empty.has(r.list))
+					confirmChange('Удалить пустые списки'+(rules.length?' и связанные правила':''),
+						[...empty].map(id=>group(id).name).join(', ')+(rules.length?'\nПравил к удалению · '+rules.length:''))
+				}
+				if(count>listLimit)warnings.append(txt('Получится '+entryCount(count)+' записей. Лимит — '+entryCount(listLimit)+'. Измените выбор.','mp-error'))
+				validate()
+			}
+			function commit(){
+				if(apply.disabled||original!==JSON.stringify(d))return
+				const replacements=new Map(changed().map(c=>[c.g.id,c.domains]))
+				const previous={value:entry.value,lists:d.lists,rules:d.rules}
+				d.lists=d.lists.filter(g=>replacements.get(g.id)?.length!==0).map(g=>replacements.has(g.id)?{...g,domains:replacements.get(g.id)}:g)
+				d.rules=d.rules.filter(r=>replacements.get(r.list)?.length!==0)
+				undoOverlap={...previous,after:listState()}
+				dialog.close()
+				home()
+				refresh()
+			}
+			update()
+			dialog.showModal()
+		}
+		function showOverlaps(ips,domains){
+			const {dialog,title}=detailDialog('Закрыть совпадения','mpl-overlap-title')
+			dialog.classList.add('mp-overlaps')
+			title.textContent='Совпадения в списках'
+			title.after(optionHelp('Возможные конфликты маршрутизации',
+				'Показаны совпадения между разными списками MyProxy, в том числе без действующих правил. В первой строке указаны списки с самой записью. Ниже видны более широкие подсети и домены с включёнными поддоменами.',
+				'Если одному клиенту подходят разные выходы, проверьте порядок правил. Сначала учитываются персональные правила, затем общие, если они разрешены для выхода. В каждой группе срабатывает первое подходящее включённое правило.',
+				'Нажмите на имя списка, чтобы открыть запись. Кнопка «Выбрать списки» позволяет убрать её из одного или нескольких списков в черновике. Адреса, полученные через DNS, в сравнении не участвуют.'))
+			const tabs=make('div','mp-rule-tabs'),search=make('input'),list=make('div','mp-sync-list')
+			tabs.setAttribute('role','group')
+			tabs.setAttribute('aria-label','Вид совпадений')
+			const ip=bt('',()=>selectRows(ips))
+			const names=bt('',()=>selectRows(domains))
+			tabs.append(ip,names)
+			search.type='search'
+			search.placeholder='Адрес или название списка'
+			search.setAttribute('aria-label',search.placeholder)
+			search.autocomplete='off'
+			search.spellcheck=false
+			list.tabIndex=0
+			list.setAttribute('role','region')
+			list.setAttribute('aria-label','Адреса и списки')
+			const footer=make('div','mp-overlap-footer')
+			const prev=bt('←',()=>draw(-1)),next=bt('→',()=>draw(1)),count=make('span')
+			prev.setAttribute('aria-label','Предыдущая страница')
+			next.setAttribute('aria-label','Следующая страница')
+			count.setAttribute('role','status')
+			footer.append(prev,count,next)
+			const undo=make('div')
+			dialog.append(tabs,search,undo,list,footer)
+			let rows,filtered,start
+			const pageSize=40
+			function draw(step){
+				start+=step*pageSize
+				const end=Math.min(filtered.length,start+pageSize)
+				list.replaceChildren()
+				if(!filtered.length)list.append(txt('Совпадений по запросу нет.'))
+				for(const {entry,parents} of filtered.slice(start,end)){
+					const item=make('article')
+					const choose=bt('Выбрать списки',()=>resolveOverlap(entry,parents,refreshReport))
+					choose.setAttribute('aria-haspopup','dialog')
+					item.append(row(make('b','',entry.value),choose))
+					for(const part of [entry,...parents]){
+						const line=make('div','mp-overlap-owners')
+						if(part!==entry)line.append(make('small','',part.value))
+						for(const g of part.groups){
+							const link=bt(g.name,()=>{dialog.close();editList(g,part.value)})
+							link.title='Показать '+part.value+' в списке «'+g.name+'»'
+							line.append(link)
+						}
+						item.append(line)
+					}
+					list.append(item)
+				}
+				list.scrollTop=0
+				prev.disabled=!start;next.disabled=end===filtered.length
+				footer.hidden=filtered.length<=pageSize
+				count.textContent=filtered.length?entryCount(start+1)+'–'+entryCount(end)+' из '+entryCount(filtered.length):''
+			}
+			function filter(keepPage=false){
+				const q=search.value.trim().toLowerCase()
+				const matches=part=>part.value.includes(q)||part.groups.some(g=>g.name.toLowerCase().includes(q))
+				filtered=q?rows.filter(r=>matches(r.entry)||r.parents.some(matches)):rows
+				start=keepPage?Math.min(start,Math.floor(Math.max(0,filtered.length-1)/pageSize)*pageSize):0
+				draw(0)
+			}
+			function selectRows(items,keepPage=false){
+				rows=items
+				press(ip,rows===ips);press(names,rows===domains)
+				filter(keepPage)
+			}
+			function refreshReport(){
+				const wasIP=rows===ips
+				const scroll=list.scrollTop
+				if(rows){
+					const updated=listOverlaps(d.lists)
+					ips=updated.ips;domains=updated.domains
+					if(!ips.length&&!domains.length){dialog.close();return}
+				}
+				ip.textContent='IP и подсети · '+entryCount(ips.length)
+				names.textContent='Домены · '+entryCount(domains.length)
+				ip.disabled=!ips.length;names.disabled=!domains.length
+				const notice=overlapUndo(refreshReport)
+				undo.hidden=!notice
+				undo.replaceChildren(...(notice?[notice]:[]))
+				const nextRows=ips.length&&(!rows||wasIP||!domains.length)?ips:domains
+				const keep=!!rows&&wasIP===(nextRows===ips)
+				selectRows(nextRows,keep)
+				if(keep)list.scrollTop=scroll
+			}
+			search.oninput=()=>filter()
+			refreshReport()
+			dialog.showModal()
+		}
 		function displayLists(section){
-			const plurals=new Intl.PluralRules('ru')
-			const countLabel=(n,one,few,many)=>n+' '+({one,few,many}[plurals.select(n)]||many)
 			const addresses=n=>countLabel(n,'адрес','адреса','адресов')
 			const count=d.lists.reduce((sum,g)=>sum+g.domains.length,0)
 			const bar=make('div','mp-route-tools')
 			bar.append(make('b','',count?'Всего '+addresses(count):'Пока нет списков'),bt('+ Список',()=>editList()))
 			section.body.append(bar)
+			const undo=overlapUndo()
+			if(undo)section.body.append(undo)
+			if(d.lists.length>1){
+				const {ips,domains}=listOverlaps(d.lists)
+				if(ips.length||domains.length){
+					const warning=bt('',()=>showOverlaps(ips,domains),'mp-overlap-alert')
+					const counts=[]
+					if(ips.length)counts.push('IP и подсети — '+entryCount(ips.length))
+					if(domains.length)counts.push('Домены — '+entryCount(domains.length))
+					const label=make('span','','Возможные конфликты маршрутизации')
+					label.append(make('small','',counts.join(' · ')))
+					warning.append(label)
+					warning.setAttribute('aria-haspopup','dialog')
+					section.caption.textContent='Совпадений в списках — '+entryCount(ips.length+domains.length)
+					section.body.append(warning)
+				}
+			}
 			for(const g of d.lists)if(skippedByList.has(g.id))section.body.append(skippedInfo(skippedByList.get(g.id),g.name))
 			if(!d.lists.length)return
 			const grid=make('div','mp-list-grid')

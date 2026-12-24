@@ -430,6 +430,16 @@ def ks_submit(ref):
             del _ks_requests[ref]
             _ks_results[ref]=(box,completion)
 
+def ks_synced(info,sync):
+    """Only display the two verified counters. Missing metadata must not block a sync."""
+    totals=info.get('synced')
+    if not sync or sync['hold'] or sync['pending'] or not isinstance(totals,dict):return {}
+    if set(totals)!={'domains','ips'}:return {}
+    for key,kind in (('domains','d'),('ips','i')):
+        parts=sum(I.ks_kind(k)==kind for k in sync['parts'])
+        if type(totals[key]) is not int or not parts<=totals[key]<=parts*I.KS_LIMIT:return {}
+    return dict(synced=totals)
+
 def ks_status(st,ref):
     record=st['keenetic'][ref]
     sync=record.get('sync',{})
@@ -437,9 +447,12 @@ def ks_status(st,ref):
                 count=len(sync.get('parts',{})),pending=bool(sync.get('pending')))
     last=_ks_status.get(ref)
     if not status['hold'] and last and last[0]==record['box']:
-        if status['auto'] or last[1].get('ipError'):status.update(last[1])
+        if status['auto'] or last[1].get('ipError') or 'synced' in last[1]:status.update(last[1])
     if _ks_requests.get(ref,(None,))[0]==record['box'] or _ks_writing.get(ref)==record['box']:status['applying']=True
     if _ks_results.get(ref,(None,))[0]==record['box']:status.update(_ks_results[ref][1])
+    if any(status.get(k) for k in ('hold','pending','applying','error','applyError')):
+        status.pop('synced',None)
+    elif 'synced' not in status:status.update(ks_synced(record,sync))
     data=ks_dns_read(record,ref)
     if data and data['batch']:
         status['dns']=dict(ks_dns_status(data),paused=not N.domain_enabled(st) or ref in st.get('paused',[]))
@@ -553,11 +566,20 @@ def ks_commit(q,current,job,before,preview,background):
         if 'ipError' in preview:
             _ks_status[ref]=(record['box'],dict(checked=int(time.time()),ipError=preview['ipError']))
         if q['op']=='keenetic_preview':
+            # Older bindings have only hashes. Keep the verified counts in
+            # memory after a read, without saving settings or applying the plan.
+            counts=ks_synced(preview,previous)
+            if counts and not ks_synced(record,previous):
+                last=_ks_status.get(ref)
+                info=last[1] if last and last[0]==record['box'] else {}
+                _ks_status[ref]=(record['box'],dict(info,**counts))
             return dict(ok=True,plan=report,status=ks_status(st,ref),rev=st['rev'])
         require(background or q['ticket']==report['ticket'],I.KS_CHANGED)
         require(report['canApply'],'Маршрутизация в MyProxy выключена. Списки на роутере сохранены.')
         if background and not report['changed']:
-            if 'ipError' not in preview:_ks_status[ref]=(record['box'],dict(checked=int(time.time())))
+            info=dict(checked=int(time.time()),**ks_synced(preview,previous))
+            if 'ipError' in preview:info['ipError']=preview['ipError']
+            _ks_status[ref]=(record['box'],info)
             ks_dns_checkpoint(record,ref,job,False)
             return
         if report['changed']:
@@ -582,8 +604,12 @@ def ks_commit(q,current,job,before,preview,background):
         st=current()
         record=st['keenetic'][ref]
         require(record.get('sync')==(journal if report['changed'] else previous),I.KS_CHANGED)
-        if clear or (report['waiting'] and not q['auto']):record.pop('sync',None)
-        else:record['sync']=finished
+        record.pop('synced',None)
+        if clear or (report['waiting'] and not q['auto']):
+            record.pop('sync',None)
+        else:
+            record['sync']=finished
+            record.update(ks_synced(result,finished))
         if result.get('ipError'):_ks_status[ref]=(record['box'],dict(checked=int(time.time()),ipError=result['ipError']))
         else:_ks_status.pop(ref,None)
         if not background:st['rev']+=1
@@ -745,8 +771,11 @@ def manage_keenetic(q,queued=False):
             if op=='keenetic_pause':
                 record=st['keenetic'][ref]
                 require(record.get('sync'),'Синхронизация ещё не настроена.')
+                record.update(ks_synced(ks_status(st,ref),record['sync']))
                 record['sync']['auto']=False
-                if not record['sync']['parts'] and not record['sync']['pending']:record.pop('sync')
+                if not record['sync']['parts'] and not record['sync']['pending']:
+                    record.pop('sync')
+                    record.pop('synced',None)
                 _ks_status.pop(ref,None)
                 st['rev']+=1
                 N.save(st)
@@ -773,8 +802,9 @@ def manage_keenetic(q,queued=False):
     with lock:
         st=current()
         if op=='keenetic_store':
+            counts=ks_synced(ks_status(st,ref),prior['sync']) if prior.get('sync') else {}
             T.store_keenetic(st,ref,**access)
-            if prior.get('sync'):st['keenetic'][ref]['sync']=prior['sync']
+            if prior.get('sync'):st['keenetic'][ref].update(sync=prior['sync'],**counts)
             _ks_status.pop(ref,None)
             st['rev']+=1
             N.save(st)
@@ -2095,10 +2125,11 @@ def probe_plan(st,peers,source,via):
     return ns,fresh,dict(rules=model['route']['rules'],rule_sets=model['route'].get('rule_set',[]),
                          identity=identity,bindings=bindings)
 
-def probe_expected(st,ref,primary,host,address,scheme,gateway_key=None,*,skip_shared=False):
+def probe_expected(st,ref,primary,host,address,scheme,gateway_key=None,*,skip_shared=False,lookup=None):
     d=N.separate_routes(st['domainRouting'])
     literal=N.is_ipv4_item(host)
-    target,name,slot=N.domain_decision(d,ref,host,'' if literal else address,with_slot=True,skip_shared=skip_shared)
+    if lookup is None:lookup=N.domain_lookup(d,ref,skip_shared=skip_shared)
+    target,name,slot=lookup(host,'' if literal else address)
     if literal and not name and scheme=='http' and not skip_shared:target,slot=d['confirmed'],'confirmed'
     n=N.route_node(st,target,primary,slot)
     if literal and scheme=='https' and d.get('ech',True) and n==N.DIRECT:
@@ -2112,6 +2143,46 @@ def probe_expected(st,ref,primary,host,address,scheme,gateway_key=None,*,skip_sh
         # Запрет из-за отсутствия доступного выхода не подтверждает работу сервера.
         choice['unavailable']=choice['chain'] or ('node:'+str(primary) if target=='client' else target)
     return choice
+
+def probe_result(saved,response):
+    actual=response.get('actual')
+    outcome=response.get('outcome')
+    status=response.get('status')
+    if outcome=='response' and type(status) is int and 200<=status<=599 and actual==saved['target'] and actual!='block':
+        result=dict(outcome='match',actual=actual,status=status)
+        if status in (301,302,303,307,308) and response.get('selfRedirect') is True:result['selfRedirect']=True
+        return result
+    if outcome=='blocked' and actual=='block' and saved['target']=='block':
+        if saved.get('unavailable'):
+            return dict(outcome='unconfirmed',selected='block',issue='unavailable')
+        return dict(outcome='blocked',actual=actual)
+    if outcome in ('different','blocked') and actual and actual!=saved['target']:
+        return dict(outcome='different',actual=actual)
+    return dict(outcome='unconfirmed',selected=response.get('selected'),issue=response.get('issue','engine'))
+
+def probe_sites(rows,run,unchanged):
+    """Prefer one address per effective exit. Bound both resources and operation time."""
+    from concurrent.futures import ThreadPoolExecutor
+    unique={};others=[]
+    for item in rows:
+        target=item['saved']['target']
+        if target in unique:others.append(item)
+        else:unique[target]=item
+    candidates=([*unique.values()]+others)[:4]
+    with lock:unchanged()
+    if len(candidates)==1:
+        candidates[0].update(run(candidates[0]))
+    else:
+        # A worker may take up to 13s. Never start another batch after a slow one.
+        until=time.monotonic()+2
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for offset in range(0,len(candidates),2):
+                if offset:
+                    with lock:unchanged()
+                    if time.monotonic()>=until:break
+                batch=candidates[offset:offset+2]
+                for item,response in zip(batch,pool.map(run,batch)):item.update(response)
+    with lock:unchanged()
 
 def route_probe(q):
     require(set(q)-{'destination'}=={'op','rev','ref','host','scheme','via'} and type(q['rev']) is int
@@ -2143,8 +2214,10 @@ def route_probe(q):
         ns,fresh,plan=probe_plan(st,peers,source,via)
         exit_id=N.client_exit(peers[source][0],st,ref)
         dns=N.applied_dns(st,N.dns_primary(st,peers[source][0],primary,ref),exit_id)
-    def expected(address):
-        return probe_expected(st,ref,primary,host,address,scheme,gateway_key,skip_shared=N.skip_common(st,exit_id))
+    skip=N.skip_common(st,exit_id)
+    lookup=N.domain_lookup(N.separate_routes(st['domainRouting']),ref,skip_shared=skip)
+    def expected(address,name=host):
+        return probe_expected(st,ref,primary,name,address,scheme,gateway_key,skip_shared=skip,lookup=lookup)
     def unchanged():
         require(N.settings()['rev']==st['rev'] and fresh() and not U.running()
                 and not T.journal().exists(),'Во время проверки маршруты изменились. Запустите проверку ещё раз.')
@@ -2166,26 +2239,24 @@ def route_probe(q):
         addr=ip.IPv4Address(N.public_v4(value))
         require(E._public(addr) and addr not in local,'Проверка адресов самой панели и серверов VPN недоступна.')
     require(not destination or destination in addresses,'Указанный IPv4 отсутствует в ответе DNS. Очистите поле IP для проверки по адресу из DNS.')
-    address=destination or addresses[0]
-    saved=expected(address)
-    result.update(address=address,saved=saved)
+    # Validate the entire reply above before any request to the site. A manual
+    # address narrows the network test but keeps the other calculated paths.
+    rows=[]
+    for address in dict.fromkeys(addresses):
+        item=dict(address=address,saved=expected(address),outcome='calculated')
+        if not literal:item['byIp']=expected(address,address)
+        rows.append(item)
     exe=N.domain_binary()
-    with lock:unchanged()
-    response=N.probe_run(ns,'site',exe=str(exe),host=host,address=address,port=443 if scheme=='https' else 80,
-                         expected=saved['target'],**plan)
-    with lock:unchanged()
-    actual=response.get('actual')
-    outcome=response.get('outcome')
-    status=response.get('status')
-    if outcome=='response' and type(status) is int and 200<=status<=599 and actual==saved['target'] and actual!='block':
-        return dict(result,outcome='match',actual=actual,status=status)
-    if outcome=='blocked' and actual=='block' and saved['target']=='block':
-        if saved.get('unavailable'):
-            return dict(result,outcome='unconfirmed',selected='block',issue='unavailable')
-        return dict(result,outcome='blocked',actual=actual)
-    if outcome in ('different','blocked') and actual and actual!=saved['target']:
-        return dict(result,outcome='different',actual=actual)
-    return dict(result,outcome='unconfirmed',selected=response.get('selected'),issue=response.get('issue','engine'))
+    def run(item):
+        saved=item['saved']
+        response=N.probe_run(ns,'site',exe=str(exe),host=host,address=item['address'],
+                             port=443 if scheme=='https' else 80,expected=saved['target'],**plan)
+        return probe_result(saved,response)
+    chosen=[r for r in rows if not destination or r['address']==destination]
+    probe_sites(chosen,run,unchanged)
+    result.update(chosen[0])
+    if not literal:result.update(byName=expected(''),addresses=rows)
+    return result
 
 def domains(q):
     with lock:
@@ -2219,9 +2290,15 @@ def domains(q):
             def preview(config):
                 nonlocal snap
                 snap=N.snapshot(dict(st,domainRouting=dict(config,enabled=True)))
-                choice,name,slot=N.domain_decision(config,ref,q['host'],q.get('destination',''),with_slot=True,
-                                                   skip_shared=skip_shared)
+                lookup=N.domain_lookup(config,ref,skip_shared=skip_shared)
+                address=q.get('destination','')
+                choice,name,slot=lookup(q['host'],address)
                 result=dict(target=resolve(choice,slot),name=name)
+                if address.strip() and q['host'].strip():
+                    # Compare the draft entirely offline, including hidden HTTPS names.
+                    def variant(host,scheme='https'):
+                        return probe_expected(snap,ref,primary,host,'',scheme,key,skip_shared=skip_shared,lookup=lookup)
+                    result.update(byName=variant(q['host']),byIp=variant(address.strip()),byHttp=variant(address.strip(),'http'))
                 if skip_shared and name is None:result['skipCommonRules']=True
                 if group and (choice=='direct' or N.direct_reserve(choice) or N.is_ipv4_item(q['host'].strip())):
                     result['gateway']=resolve('client')
@@ -2794,8 +2871,15 @@ def run(q):
         if not filter_ips:return dict(domains=[N.domain_item(v,q['subdomains']) for v in q['domains']])
         items=[]
         skipped={}
+        # Older ipaddress versions treat part of the IETF protocol block
+        # as public. Apply the same draft filter without changing old backups.
+        protocol=ip.IPv4Network('192.0.0.0/24')
         for i,raw in enumerate(q['domains']):
-            try:items.append(N.domain_item(raw,q['subdomains']))
+            try:
+                item=N.domain_item(raw,q['subdomains'])
+                if N.is_ipv4_item(item) and item not in ('192.0.0.9','192.0.0.10') and ip.IPv4Network(item).overlaps(protocol):
+                    raise N.AddressError('Адрес зарезервирован.','Служебный диапазон 192.0.0.0/24')
+                items.append(item)
             except N.DomainError as e:
                 # Only a draft may omit unusable IPs. A bad domain, URL or
                 # wildcard still requires correction before saving a rule.

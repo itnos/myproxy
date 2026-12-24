@@ -1483,33 +1483,42 @@ def domain_matchers(d):
         result[group['id']]=match
     return result
 
-def domain_decision(d,client,hostname,destination='',*,with_slot=False,skip_shared=False):
-    def result(t,label,slot):return (t,label,slot) if with_slot else (t,label)
-    # No external DNS lookup: the browser may be using a different resolver.
-    name=hostname.strip()
-    domain_check(isinstance(destination,str),'Укажите IPv4 назначения.')
-    address=destination.strip()
-    if is_ipv4_item(name):
-        domain_check(not address,'Укажите только один IPv4 назначения.')
-        address,name=name,''
-    if name:name=domain_name(name)
-    addr=ip.IPv4Address(public_v4(address)) if address else None
+def domain_lookup(d,client,*,skip_shared=False):
+    """One ordered set of rules per check, even for a large multi-address DNS reply."""
     groups={g['id']:g for g in d['lists']}
     matches=domain_matchers(d)
-    seen=set()
+    seen=set();ordered=[]
     for rule in domain_order(d):
         if skip_shared and not rule['client']:continue
         if rule['client'] and rule['client']!=client:continue
         if rule['list'] in seen:continue
         seen.add(rule['list'])
         m=matches[rule['list']]
-        if ((addr and any(addr in ip.IPv4Network(net) for net in m.get('ip_cidr',()))) or
-            (name and (name in m.get('domain',()) or
-                       any(name==v or name.endswith('.'+v) for v in m.get('domain_suffix',()))))):
-            return result(rule['target'],groups[rule['list']]['name'],site_key(rule))
-    if skip_shared:return result('client',None,None)
-    slot='default' if name else 'unknown'
-    return result(separate_routes(d)[slot],None,slot)
+        nets=tuple(map(ip.IPv4Network,m.get('ip_cidr',())))
+        ordered.append((m,nets,(rule['target'],groups[rule['list']]['name'],site_key(rule))))
+    def lookup(hostname,destination=''):
+        # No external DNS lookup: the browser may be using a different resolver.
+        name=hostname.strip()
+        domain_check(isinstance(destination,str),'Укажите IPv4 назначения.')
+        address=destination.strip()
+        if is_ipv4_item(name):
+            domain_check(not address,'Укажите только один IPv4 назначения.')
+            address,name=name,''
+        if name:name=domain_name(name)
+        addr=ip.IPv4Address(public_v4(address)) if address else None
+        for m,nets,result in ordered:
+            if ((addr and any(addr in net for net in nets)) or
+                (name and (name in m.get('domain',()) or
+                           any(name==v or name.endswith('.'+v) for v in m.get('domain_suffix',()))))):
+                return result
+        if skip_shared:return 'client',None,None
+        slot='default' if name else 'unknown'
+        return separate_routes(d)[slot],None,slot
+    return lookup
+
+def domain_decision(d,client,hostname,destination='',*,with_slot=False,skip_shared=False):
+    result=domain_lookup(d,client,skip_shared=skip_shared)(hostname,destination)
+    return result if with_slot else result[:2]
 
 def domain_order(d):
     # Never let an old direct exception or a shared CDN address bypass verification.
@@ -3404,6 +3413,20 @@ def probe_target(tag,address,port,first):
     choice=yes if allowed else no
     return None if choice=='None' else int(choice)
 
+def probe_self_redirect(host,port,head):
+    """Compare Location with the exact probe URL. Never follow or return the URL."""
+    headers=head.replace(b'\r\n',b'\n').partition(b'\n\n')
+    if not headers[1]:return False
+    locations=[v.partition(b':')[2].strip() for v in headers[0].split(b'\n')[1:]
+               if v.lower().startswith(b'location:')]
+    if len(locations)!=1 or not locations[0]:return False
+    value=locations[0].partition(b'#')[0].lower()
+    if value in (b'',b'/'):return True
+    scheme=b'https:' if port==443 else b'http:'
+    origin=b'//'+host.lower().encode('ascii')
+    return any(value==proto+origin+suffix+path for proto in (b'',scheme)
+               for suffix in (b'',b':'+str(port).encode()) for path in (b'',b'/'))
+
 def probe_exchange(q):
     """Проверяем тот же ClientHello, который затем передадим сайту."""
     import socket,ssl
@@ -3450,7 +3473,20 @@ def probe_exchange(q):
                 if not chunk:break
                 line+=chunk
             response=re.match(rb'HTTP/1\.[01] ([2-5][0-9]{2})(?: [^\r\n]*)?\r?\n',line)
-            if response:return dict(outcome='response',actual=actual,status=int(response[1]))
+            if response:
+                status=int(response[1])
+                result=dict(outcome='response',actual=actual,status=status)
+                if status in (301,302,303,307,308):
+                    # A partial header or a slow peer should not hide a valid status.
+                    try:
+                        while len(line)<8192 and b'\r\n\r\n' not in line and b'\n\n' not in line:
+                            size=min(1024,8192-len(line))
+                            chunk=transfer(lambda:tls.read(size)) if port==443 else sock.recv(size)
+                            if not chunk:break
+                            line+=chunk
+                    except (OSError,EOFError):pass
+                    if probe_self_redirect(host,port,line):result['selfRedirect']=True
+                return result
             issue='http'
     except ssl.SSLError:issue='tls'
     except TimeoutError:issue='timeout'

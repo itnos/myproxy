@@ -1079,6 +1079,15 @@ def ks_check_ips(call,desired):
         else:return 'Настройки сохранены. Keenetic пока не подтвердил все активные IP в «'+label+'».'
     return ''
 
+def ks_totals(snapshot,parts):
+    # Only call after verifying ownership, routes and the saved configuration.
+    # Count configured entries, never addresses resolved by DNS or CIDR size.
+    groups=snapshot[0]
+    totals={'domains':0,'ips':0}
+    for key in parts:
+        totals['domains' if ks_kind(key)=='d' else 'ips']+=len(groups[key]['include'])
+    return totals
+
 def ks_sync(call,job):
     interface,title=ks_interface(call,job)
     pair=ks_read(call)
@@ -1094,6 +1103,9 @@ def ks_sync(call,job):
                 report['alternate']=None
             else:report['alternate']={k:alternate[k] for k in ('parts','ticket','changed','exclusive')}
         result=dict(report=report,journal=journal)
+        sync=job.get('sync')
+        if sync and not sync['pending'] and not sync['hold']:
+            result['synced']=ks_totals(pair[0],old)
         if job.get('verifyIps') and not report['changed']:
             result['ipError']=ks_check_ips(call,desired)
         return result
@@ -1141,7 +1153,8 @@ def ks_sync(call,job):
         expect(pair[0]==pair[1] and validate(pair[0],desired,new_keys)==final,
                'Не подтверждено сохранение Keenetic. Проверьте списки повторно.')
     state=ks_validate(dict(journal,parts=final,pending='',hold=False,auto=job['auto'],updated=int(time.time())))
-    return dict(state=state,ipError=ks_check_ips(call,desired) if report['changed'] or job.get('verifyIps') else '')
+    return dict(state=state,synced=ks_totals(pair[0],final),
+                ipError=ks_check_ips(call,desired) if report['changed'] or job.get('verifyIps') else '')
 
 
 def maintain_port(st):
