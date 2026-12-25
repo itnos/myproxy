@@ -8,6 +8,7 @@ from test_xray import W,I,profile
 E=C.E
 SOURCE='https://source.example.org/profile/fixture'
 PIN='SHA256:'+'A'*43
+NETPARSE=C.netparse  # load_lab replaces it with an identity function.
 
 def run(op,**kw):
     return C.run(dict(op=op,rev=N.settings()['rev'],**kw))
@@ -82,7 +83,145 @@ class ServicePaths(unittest.TestCase):
         refused(C.user_ssh,dict(req,host='2606:4700:4700::1111'))
         refused(C.user_ssh,dict(req,via=[4]))
         self.assertEqual(seen,[4,1,4])
-    def test_reverse_direct_first(self):
+    def test_ssh_default_on_both_tunnels(self):
+        st=N.settings()
+        req=dict(op='fingerprint',host='1.0.0.1',port=22,rev=st['rev'])
+        for reverse in (False,True):
+            with self.subTest(reverse4=reverse):
+                q=dict(req,reverse4=reverse)
+                self.assertEqual(C.pinned(q,st)['via'],T.SSH_AUTO)
+                for via in ('direct',T.SSH_AUTO,'auto',[4,3]):
+                    self.assertEqual(C.pinned(dict(q,via=via),st)['via'],via)
+                refused(C.pinned,dict(q,via=T.SSH_AUTO,rev=-1),st)
+        dial=self.replace(C,'service_socket',side_effect=lambda *a:socket.socket())
+        attempt=self.replace(C,'ssh_attempt',side_effect=[dict(retry=True),dict(fingerprint=PIN)])
+        self.assertEqual(C.user_ssh(req)['fingerprint'],PIN)
+        self.assertEqual(attempt.call_args_list[0].args[0]['via'],T.SSH_AUTO)
+        self.assertEqual(len(attempt.call_args_list[0].args),1)
+        self.assertEqual(len(attempt.call_args_list[1].args),2)
+        dial.reset_mock()
+        attempt.side_effect=[dict(retry=True)]
+        with self.assertRaisesRegex(C.Reject,'IPv4'):
+            C.user_ssh(C.pinned(dict(req,host='2606:4700:4700::1111'),st))
+        dial.assert_not_called()
+        self.apply.assert_not_called()
+    def test_saved_ssh6_fallback_uses_only_pinned_vps(self):
+        st=N.settings()
+        node=st['nodes']['1']
+        T.store_ssh(node,dict(host=node['v6'],user='root',port=2222,secret='example',locked=False,
+                              kind='password',fingerprint=PIN))
+        st['dnsOrder']=[1,3,4]
+        N.save(st)
+        dial=self.replace(C,'service_socket',side_effect=lambda *a:socket.socket())
+        attempt=self.replace(C,'ssh_attempt',side_effect=[dict(retry=True),dict(kind='password')])
+        result=run('ssh_test',id=1,host='8.8.8.8',saved_ipv4='8.8.8.8',port=2221,fingerprint='bad')
+        self.assertEqual(result['viaName'],st['nodes']['3']['name'])
+        self.assertEqual(dial.call_args.args[1:4],(3,node['ip'],2222))
+        direct,relayed=attempt.call_args_list
+        self.assertEqual(direct.args[0]['host'],node['v6'])
+        self.assertEqual(direct.args[0]['fingerprint'],PIN)
+        self.assertEqual(relayed.args[0],dict(direct.args[0],host=node['ip']))
+        self.assertEqual(N.settings(),st)
+        dial.reset_mock()
+        attempt.side_effect=C.Reject('pin mismatch')
+        refused(run,'ssh_test',id=1)
+        dial.assert_not_called()
+        attempt.side_effect=[dict(retry=True),C.Reject('pin mismatch')]
+        refused(run,'ssh_test',id=1)
+        self.assertEqual(dial.call_count,1)
+        self.assertEqual(N.settings(),st)
+        self.apply.assert_not_called()
+    def test_saved_ssh6_missing_local_route(self):
+        st=N.settings()
+        node=st['nodes']['1']
+        T.store_ssh(node,dict(host=node['v6'],user='root',port=2222,secret='example',locked=False,
+                              kind='password',fingerprint=PIN))
+        st['dnsOrder']=[1,3,4]
+        N.save(st)
+        self.replace(C,'netparse',side_effect=NETPARSE)
+        addresses=self.replace(C,'cmd',return_value='[]')
+        def route(family,address):
+            if family=='-6':raise RuntimeError('Network is unreachable')
+            return 'eth0','1.0.0.1'
+        lookup=self.replace(C.R,'route',side_effect=route)
+        dial=self.replace(C,'service_socket',side_effect=lambda *a:socket.socket())
+        send=self.replace(C,'ssh_attempt',return_value=dict(kind='password'))
+        result=run('ssh_test',id=1,host='9.9.9.9',port=23,fingerprint='other')
+        self.assertEqual(result['viaName'],st['nodes']['3']['name'])
+        self.assertEqual(lookup.call_args_list[0].args,('-6',node['v6']))
+        self.assertEqual(dial.call_args.args[1:4],(3,node['ip'],2222))
+        request,stream=send.call_args.args
+        self.assertEqual((request['host'],request['port'],request['fingerprint']),(node['ip'],2222,PIN))
+        self.assertEqual(stream.fileno(),-1)
+        self.assertEqual(N.settings(),st)
+        # Strict direct, locally owned addresses and a failed IPv4 validation
+        # must never be converted to a relay attempt.
+        refused(run,'ssh_test',id=1,via='direct')
+        for host in (node['ip'],node['v6']):
+            addresses.return_value=json.dumps([{'addr_info':[{'local':host}]}])
+            refused(run,'ssh_test',id=1)
+        addresses.return_value='[]'
+        lookup.side_effect=[('tun0','::1'),('eth0','::1')]
+        refused(run,'ssh_test',id=1)
+        self.assertEqual(send.call_count,1)
+        self.assertEqual(dial.call_count,1)
+        lookup.side_effect=route
+        dial.side_effect=TimeoutError()
+        message=refused(run,'ssh_test',id=1)
+        self.assertIn('маршрут IPv6',message)
+        self.assertIn('IPv4',message)
+        self.assertNotIn('выбранные',message)
+        self.assertNotIn('IPv6',refused(run,'ssh_test',id=1,via='auto'))
+        self.assertEqual(send.call_count,1)
+        # Retry the original IPv6 on the next operation when connectivity returns.
+        lookup.side_effect=None
+        lookup.return_value=('eth0','1.0.0.1')
+        run('ssh_test',id=1)
+        self.assertEqual(send.call_args.args[0]['host'],node['v6'])
+        self.assertEqual(len(send.call_args.args),1)
+        self.assertEqual(N.settings(),st)
+        self.apply.assert_not_called()
+
+    def test_saved_ipv6_ssh_relay_only(self):
+        st=N.settings()
+        node=st['nodes']['1']
+        T.store_ssh(node,dict(host=node['v6'],user='root',port=2222,secret='example',locked=False,
+                              kind='password',fingerprint=PIN))
+        st['dnsOrder']=[1,3,4]
+        N.save(st)
+        # An IPv6 route on the ingress is not required for a relay-only test.
+        def check_host(host,scope):
+            self.assertEqual(host,node['ip'])
+            return host
+        parse=self.replace(C,'netparse',side_effect=check_host)
+        dial=self.replace(C,'service_socket',side_effect=lambda *a:socket.socket())
+        def attempt(req,stream):
+            self.assertEqual((req['host'],req['port'],req['fingerprint']),(node['ip'],2222,PIN))
+            return dict(kind='password')
+        send=self.replace(C,'ssh_attempt',side_effect=attempt)
+        for via,n in [('auto',3),([4,3],4)]:
+            with self.subTest(via=via):
+                result=run('ssh_test',id=1,via=via,host='8.8.8.8',saved_ipv4='8.8.8.8',port=22,fingerprint='bad')
+                self.assertEqual(result['viaName'],st['nodes'][str(n)]['name'])
+                self.assertEqual(dial.call_args.args[1:4],(n,node['ip'],2222))
+                self.assertEqual(T.path_for(N.settings(),'ssh:1'),via)
+                self.assertEqual(N.settings()['nodes'],st['nodes'])
+        self.assertEqual(send.call_count,2)
+        before=N.settings()
+        send.side_effect=C.Reject('pin mismatch')
+        refused(run,'ssh_test',id=1,via=[3,4])
+        self.assertEqual(dial.call_count,3)
+        self.assertEqual(N.settings(),before)
+        parse.side_effect=lambda addr,_:addr
+        dial.reset_mock()
+        send.side_effect=None
+        send.return_value=dict(kind='password')
+        run('ssh_test',id=1,via='direct')
+        self.assertEqual(len(send.call_args.args),1)
+        self.assertEqual(send.call_args.args[0]['host'],node['v6'])
+        dial.assert_not_called()
+        self.apply.assert_not_called()
+    def test_ssh_direct_first(self):
         st=N.settings()
         req=dict(host=st['nodes']['1']['ip'],port=22,op='fingerprint',via=T.SSH_AUTO)
         st['dnsOrder']=[3,1,4]
@@ -150,30 +289,31 @@ class ServicePaths(unittest.TestCase):
         self.assertEqual(send.call_count,4)
         self.apply.assert_not_called()
 
-    def test_reverse_existing_direct_default_and_explicit_paths(self):
+    def test_existing_ssh_default_and_explicit_paths(self):
         st=N.settings()
         node=st['nodes']['1']
-        node['transport']='reverse4'
         k='ssh:1'
-        self.assertEqual(T.path_for(st,k),T.SSH_AUTO)
-        self.assertNotIn('servicePaths',st)
-        for via in ('auto',[3],T.SSH_AUTO,'direct'):
-            T.set_path(st,k,via)
-            self.assertEqual(T.path_for(st,k),via)
-            if via==T.SSH_AUTO:self.assertNotIn('servicePaths',st)
-            else:self.assertEqual(T.resolved_paths(st)[k],via)
-            T.check_paths(dict(routes=st,ssh={'1':{}}))
-        T.set_path(st,k,None)
-        self.assertNotIn('servicePaths',st)
+        node.pop('transport',None)
+        for mode in (None,'ssh6','reverse4'):
+            if mode:node['transport']=mode
+            for host in (node['ip'],'2001:db8::1'):
+                with self.subTest(mode=mode,host=host):
+                    node['sshAccess']={'host':host}
+                    self.assertEqual(T.path_for(st,k),T.SSH_AUTO)
+                    self.assertNotIn('servicePaths',st)
+                    for via in ('auto',[3],'direct',T.SSH_AUTO):
+                        T.set_path(st,k,via)
+                        self.assertEqual(T.path_for(st,k),via)
+                        if via==T.SSH_AUTO:self.assertNotIn('servicePaths',st)
+                        else:self.assertEqual(T.resolved_paths(st)[k],via)
+                        T.check_paths(dict(routes=st,ssh={'1':{}}))
+                    T.set_path(st,k,'direct')
+                    T.set_path(st,k,None)
+                    self.assertNotIn('servicePaths',st)
         self.assertEqual(T.path_for(st,'import:sample'),'direct')
         self.assertEqual(T.path_for(st,'xray:sample'),'direct')
         refused(T.validate_path,st,T.SSH_AUTO)
         refused(T.set_path,st,'xray:sample',T.SSH_AUTO)
-        node['sshAccess']={'host':'2001:db8::1'}
-        self.assertEqual(T.path_for(st,k),'direct')
-        node.pop('sshAccess')
-        node['transport']='ssh6'
-        self.assertEqual(T.path_for(st,k),'direct')
     def test_reverse_and_saved_ssh(self):
         self.replace(C,'ingress6',side_effect=AssertionError('IPv6 required'))
         k=key()
@@ -208,6 +348,13 @@ class ServicePaths(unittest.TestCase):
         self.assertEqual(ssh.call_args.args[0]['fingerprint'],PIN)
         self.assertEqual(C.routing_stamp(st),C.routing_stamp(N.settings()))
         self.assertEqual(T.path_for(N.settings(),'ssh:5'),[1])
+        for via in ('direct',T.SSH_AUTO):
+            run('ssh_test',id=5,via=via)
+            self.assertEqual(ssh.call_args.args[0]['via'],via)
+            self.assertEqual(T.path_for(N.settings(),'ssh:5'),via)
+            run('ssh_test',id=5)
+            self.assertEqual(ssh.call_args.args[0]['via'],via)
+            self.assertEqual(C.routing_stamp(st),C.routing_stamp(N.settings()))
         run('ssh_forget',id=5,confirm='New')
         self.assertNotIn('servicePaths',N.settings())
     def add_links(self):

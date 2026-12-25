@@ -16,6 +16,7 @@ _domain_waiter=threading.Lock()
 DOMAIN_WAIT=20
 class Reject(Exception): pass
 class RouteConflict(Reject): pass
+class SSHRouteUnavailable(Reject): pass
 def require(ok,why):
     if not ok: raise Reject(why)
 def code(s):
@@ -45,8 +46,11 @@ def netparse(value,st):
         if str(addr) in (row['ip'],row.get('v6')):
             mode='обратный IPv4' if row.get('transport')=='reverse4' else 'IPv6'
             raise Reject('Адрес уже используется в «'+row['name']+'»'+('' if row.get('imported') else ' · '+mode)+'.')
-    dev,_=R.route('-6' if addr.version==6 else '-4',str(addr))
-    main,_=R.route('-6','2606:4700:4700::1111') if addr.version==6 else R.route('-4','1.1.1.1')
+    try:
+        dev,_=R.route('-6' if addr.version==6 else '-4',str(addr))
+        main,_=R.route('-6','2606:4700:4700::1111') if addr.version==6 else R.route('-4','1.1.1.1')
+    except (RuntimeError,sp.TimeoutExpired,OSError,IndexError,KeyError) as exc:
+        raise SSHRouteUnavailable(f'Не удалось определить маршрут IPv{addr.version} к серверу.') from exc
     require(dev==main,'Для SSH требуется публичный маршрут.')
     return str(addr)
 # Service requests only ever use their own connected socket. Never edit
@@ -139,15 +143,27 @@ def ssh_attempt(payload,connected=None,*,confirm=None):
     options=dict(pass_fds=fds,cwd=str(BASE),user=uid.pw_uid,group=uid.pw_gid,extra_groups=(),
                  stderr=sp.DEVNULL,env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8'})
     if confirm is None:
-        p=sp.run(args,**options,input=json.dumps(payload),stdout=sp.PIPE,text=True,timeout=410)
+        p=sp.run(args,**options,input=json.dumps(payload),stdout=sp.PIPE,text=True,
+                 timeout=40 if payload['op']=='verify_admin' else 410)
         require(p.returncode==0 and len(p.stdout)<=4096,'Ошибка запуска SSH.')
         result=json.loads(p.stdout)
     else:result=repair_worker(args,options,payload,confirm)
     if 'error' in result: raise Reject(result['error'][:180])
     return result
-def user_ssh(payload,*,confirm=None):
+def saved_ssh_path(node,entry,via):
+    # open_ssh authenticates both the login and this VPS's IPv4. Relays
+    # only use IPv4. A missing IPv6 route affects this attempt only.
+    if via in ('direct',T.SSH_AUTO):
+        try:return netparse(entry['host'],{'nodes':{}}),via
+        except SSHRouteUnavailable:
+            if via!=T.SSH_AUTO or ip.ip_address(entry['host']).version!=6:raise
+            via='auto'
+    return netparse(node['ip'],{'nodes':{}}),via
+
+def user_ssh(payload,*,confirm=None,saved_ipv4=None,requested_via=None):
     options={'confirm':confirm} if confirm is not None else {}
-    via=payload.get('via','direct')
+    if 'via' not in payload:payload=dict(payload,via=T.SSH_AUTO)
+    via=payload['via']
     if via=='direct':return ssh_attempt(payload,**options)
     first=via==T.SSH_AUTO
     if first:
@@ -155,10 +171,12 @@ def user_ssh(payload,*,confirm=None):
         # verification. Never retry credentials or repeat an installation.
         answer=ssh_attempt(payload,**options)
         if not answer.get('retry'):return answer
-        require(ip.ip_address(payload['host']).version==4,
-                'Нет связи по SSH через IPv6. Для подключения через серверы укажите публичный IPv4.')
         via='auto'
-    require(ip.ip_address(payload['host']).version==4,'Для SSH через сервер укажите IPv4 нового VPS. Туннель по-прежнему может работать по IPv6.')
+    if saved_ipv4 and ip.ip_address(payload['host']).version==6:
+        payload=dict(payload,host=saved_ipv4)
+    require(ip.ip_address(payload['host']).version==4,
+            'Нет связи по SSH через IPv6. Для подключения через серверы укажите публичный IPv4.' if first else
+            'Для SSH через сервер укажите IPv4 нового VPS. Туннель по-прежнему может работать по IPv6.')
     st=N.settings()
     excluded=set(payload.get('exclude',()))
     if via=='auto':
@@ -172,6 +190,8 @@ def user_ssh(payload,*,confirm=None):
         if not answer.get('retry'):
             return dict(answer,viaName=st['nodes'][str(n)]['name'])
     if first:raise Reject('Нет связи по SSH напрямую и через доступные серверы. Проверьте адрес и порт SSH.')
+    if requested_via==T.SSH_AUTO and via=='auto':
+        raise Reject('Не удалось определить маршрут IPv6. Подключиться по SSH к IPv4 этого VPS через другие серверы тоже не удалось.')
     raise Reject('Не удалось установить соединение SSH через выбранные серверы. Проверьте адрес, порт и способ подключения.')
 
 def pinned(request,st):
@@ -181,14 +201,13 @@ def pinned(request,st):
     host=netparse(request.get('host',''),scope); port=request.get('port')
     require(not reverse or ip.ip_address(host).version==4,'Для обратного подключения нужен IPv4.')
     require(type(port)==int and 1<=port<=65535,'Проверьте порт SSH.')
-    result={'host':host,'port':port,'op':request['op']}
+    result={'host':host,'port':port,'op':request['op'],'via':T.SSH_AUTO}
     if 'via' in request:
         require(request.get('rev')==st['rev'],'Настройки изменились. Повторите проверку SSH.')
         result['via']=T.validate_path(st,request['via'],ssh=True)
-        if result['via'] in ('auto',T.SSH_AUTO):
-            # Do not try the VPS itself as a relay for its second channel.
-            result['exclude']=[int(k) for k,node in st['nodes'].items() if node['ip']==host]
-    elif reverse:result['via']=T.SSH_AUTO
+    if result['via'] in ('auto',T.SSH_AUTO):
+        # Do not try the VPS itself as a relay for its second channel.
+        result['exclude']=[int(k) for k,node in st['nodes'].items() if node['ip']==host]
     return result
 def ssh_login(q):
     value=q.pop('credential',q.pop('password',''))
@@ -222,6 +241,7 @@ def manage_ssh(q):
         if op in ('ssh_test','ssh_move'):
             require('sshAccess' in node,'Доступ SSH ещё не сохранён.')
             if op=='ssh_move':
+                via=T.path_for(st,service)
                 require(q.get('confirm')==node['name'] and node.get('relocated') is True
                         and P.paired(q['id'],node),'Подтвердите имя переносимого выхода.')
                 cfg=json.loads((path(q['id'])/'settings.json').read_text())
@@ -230,17 +250,21 @@ def manage_ssh(q):
                           peer=cfg['v6'] if cfg['transport']=='ssh6' else P.gateway(),exit=node['ip'])
             entry=T.open_ssh(node)
             # Never allow a request to redirect the saved credential or override its host pin.
-            q=dict(id=q['id'],host=entry['host'],port=entry['port'],user=entry['user'],credential=entry['secret'],
+            host,attempt_via=saved_ssh_path(node,entry,via)
+            ssh=dict(op='check',host=host,port=entry['port'],via=attempt_via)
+            q=dict(id=q['id'],user=entry['user'],credential=entry['secret'],
                    fingerprint=entry['fingerprint'],keyPass=q.get('keyPass','') if entry['locked'] else '')
-        require(q.get('host') and q['host'] in (node['ip'],node.get('v6')),'Выберите адрес этого сервера.')
-        ssh=pinned(dict(host=q['host'],port=q.get('port'),op='fingerprint' if op=='ssh_pin' else 'check'),{'nodes':{}})
-        if op=='ssh_move':via=T.path_for(st,service)
-        if via!='direct':ssh.update(via=via,exclude=[q['id']])
+        else:
+            require(q.get('host') and q['host'] in (node['ip'],node.get('v6')),'Выберите адрес этого сервера.')
+            ssh=pinned(dict(host=q['host'],port=q.get('port'),op='fingerprint' if op=='ssh_pin' else 'check'),{'nodes':{}})
+            ssh['via']=via
+        ssh['exclude']=[q['id']]
         if op!='ssh_pin':ssh.update(ssh_login(q))
         if op=='ssh_move':ssh.update(op='move',payload=move)
     started=time.monotonic_ns()
-    saved=op in ('ssh_test','ssh_move') and via==T.path_for(st,service)
-    try:result=user_ssh(ssh)
+    stored_login=op in ('ssh_test','ssh_move')
+    saved=stored_login and via==T.path_for(st,service)
+    try:result=user_ssh(ssh,saved_ipv4=node['ip'] if stored_login else None,requested_via=via)
     except Exception:
         if saved:service_issue(service,service_stamp(st,service,node['sshAccess']),started,True)
         raise
@@ -267,6 +291,68 @@ def manage_ssh(q):
             T.set_path(st,service,via)
             st['rev']+=1;N.save(st)
     return dict(ok=True,viaName=result['viaName']) if 'viaName' in result else {'ok':True}
+
+def local_ssh_pins(host,port):
+    # Only the local ingress sshd. No DNS, arbitrary target, trust-on-first-use
+    # or fallback to one of the exits. Never read an SSH private host key.
+    # _local_ips also includes the configured MP_IP even if it was removed.
+    interfaces=json.loads(cmd('ip','-j','-4','addr','show',timeout=4))
+    require(E._public(ip.IPv4Address(host)) and
+            any(a.get('local')==host for dev in interfaces for a in dev.get('addr_info',[])),
+            'Входной IPv4 должен принадлежать этому серверу.')
+    config=cmd('/usr/sbin/sshd','-T',timeout=5,masked=True)
+    ports=re.findall(r'^port (\d+)$',config,re.M)
+    require(str(port) in ports,'Этот порт не указан в настройках SSH входного VPS.')
+    pins=[]
+    for name in re.findall(r'^hostkey (/etc/ssh/[A-Za-z0-9_.-]+)$',config,re.M):
+        pub=Path(name+'.pub')
+        if pub.is_symlink() or not pub.is_file():continue
+        meta=pub.stat()
+        if meta.st_uid!=0 or meta.st_mode&0o022 or meta.st_size>16384:continue
+        fields=pub.read_bytes().split()
+        if len(fields)<2:continue
+        try:raw=base64.b64decode(fields[1],validate=True)
+        except ValueError:continue
+        pins.append('SHA256:'+base64.b64encode(hashlib.sha256(raw).digest()).decode().rstrip('='))
+    require(pins,'Не удалось проверить публичный ключ SSH входного VPS.')
+    return pins
+
+_admin_probe=threading.Lock()
+def amnezia_admin(q):
+    require(set(q)=={'op','rev','expectedIP','port','user','kind','credential'} and
+            type(q['rev']) is int and type(q['port']) is int and 1<=q['port']<=65535 and
+            isinstance(q['user'],str) and re.fullmatch(r'[a-z_][a-z0-9_-]{0,30}',q['user']) and
+            q['kind'] in ('key','password') and isinstance(q['credential'],str) and
+            0<len(q['credential'].encode())<=10240,'Проверьте данные для входа по SSH.')
+    def snapshot():
+        require(not (busy.locked() or U.running() or T.journal().exists()),'Дождитесь завершения текущей операции.')
+        st=N.settings()
+        require(q['rev']==st['rev'] and q['expectedIP']==P.gateway(),'Данные сервера изменились. Обновите страницу.')
+        return st
+    require(_admin_probe.acquire(False),'Проверка доступа уже выполняется.')
+    try:
+        with lock:
+            snapshot()
+            host=P.gateway()
+        try:pwd.getpwnam(q['user'])
+        except KeyError:raise Reject('Проверьте имя пользователя SSH на входном VPS.') from None
+        try:pins=local_ssh_pins(host,q['port'])
+        except (OSError,ValueError,RuntimeError,sp.TimeoutExpired):
+            raise Reject('Не удалось проверить настройки SSH входного VPS.') from None
+        # The short-lived worker receives the secret over stdin. Do not use
+        # user_ssh, retry, remember, or hold the routing lock across SSH.
+        try:
+            answer=ssh_attempt(dict(op='verify_admin',host=host,port=q['port'],user=q['user'],
+                                    password=q.pop('credential'),kind=q['kind'],hostPins=pins))
+        except sp.TimeoutExpired:raise Reject('Время проверки SSH истекло. Профиль не создан.') from None
+        require(answer=={'adminVerified':True},'Проверка прав администратора не пройдена.')
+        with lock:
+            template=T.admin_template(snapshot())
+            require(template['hostName']==host,'Входной IP изменился. Обновите страницу.')
+        return dict(template,userName=q['user'],port=q['port'])
+    finally:
+        q.pop('credential',None)
+        _admin_probe.release()
 
 def probe_keenetic(access):
     # Pinning, TLS and parsing of external input run without root. Pass the
@@ -966,7 +1052,7 @@ def add(request):
             N.register_exit(st,n,node)
             if request.get('remember'):
                 remember(st['nodes'][str(n)],ssh,data['kind'])
-                T.set_path(st,'ssh:'+str(n),ssh.get('via','direct'))
+                T.set_path(st,'ssh:'+str(n),ssh['via'])
             st['rev']+=1
             N.save(st)
         except Exception:
@@ -985,8 +1071,9 @@ def repair_ssh(q):
         row=st['nodes'][str(n)]
         entry=T.open_ssh(row)
         require(bool(q['keyPass'])==entry['locked'],'Проверьте пароль ключа SSH.')
-        host=netparse(entry['host'],{'nodes':{}})
-        ssh=dict(op='repair',host=host,port=entry['port'],via=T.path_for(st,'ssh:'+str(n)),exclude=[n],
+        requested_via=T.path_for(st,'ssh:'+str(n))
+        host,via=saved_ssh_path(row,entry,requested_via)
+        ssh=dict(op='repair',host=host,port=entry['port'],via=via,exclude=[n],
                  **ssh_login(dict(user=entry['user'],credential=entry['secret'],fingerprint=entry['fingerprint'],keyPass=q['keyPass'])))
         gateway=P.route4(row['ip'])[1]
         offer=E.PortOffer(gateway,row['ip'],repair_slots(st),390,P.log_ports)
@@ -1002,7 +1089,7 @@ def repair_ssh(q):
                 committed=apply_pair(st,n,owner,index,packet['pub'])
                 return committed
         ssh['payload']=dict(n=n,exit=row['ip'],gateway=gateway,owner=owner,previous=row['externalPort'],**offer.params())
-        answer=user_ssh(ssh,confirm=confirm)
+        answer=user_ssh(ssh,confirm=confirm,saved_ipv4=row['ip'],requested_via=requested_via)
         require(committed and answer.get('ok') is True,'Выход не подтвердил изменение портов.')
         service='ssh:'+str(n)
         service_issue(service,service_stamp(st,service,row['sshAccess']),started)
@@ -3064,6 +3151,7 @@ resources=None
 
 def run(q):
     op=q['op']
+    if op=='amnezia_admin':return amnezia_admin(q)
     if op=='update_status':return dict(version=U.current(),update=U.status())
     if op=='domain_normalize':
         # Pure draft validation. It must never reserve the writer, resolve

@@ -479,6 +479,7 @@ def manage():
                                                     'client_add','client_rename','client_pause','client_resume','client_rotate','client_issued','route_probe'): return err()
     if q['op']=='route_probe' and set(q)-{'destination'}!={'op','rev','ref','host','scheme','via'}:return err()
     if q['op']=='server_edit' and set(q)!={'op','rev','id','name','code'}:return err()
+    if q['op']=='client_add' and set(q)-{'op','rev','name','exitId'}:return err()
     if q['op']=='client_issued' and set(q)!={'op','rev','ref','previous','address','endpoint'}:return err()
     if q['op']=='xray_test':
         reply,code=send_control(q)
@@ -747,10 +748,45 @@ def open_once():
         raise ShareStoreError() from exc
     finally:_share_slot.release()
 
+_admin_access=threading.Lock()
+_admin_failures=[]
+def amnezia_admin(q):
+    # One panel account. Limit failed re-authentication and SSH attempts
+    # together, independently of login, guest creation and normal backups.
+    if (set(q)!={'op','rev','expectedIP','password','kind','credential','port','user'}
+            or (request.content_length or 0)>16384 or type(q['rev']) is not int
+            or q['expectedIP']!=os.environ['MP_IP'] or not isinstance(q['credential'],str)
+            or not 0<len(q['credential'].encode())<=10240):
+        return err('Проверьте данные администратора и адрес входного сервера.',400)
+    if not _admin_access.acquire(False):return err('Проверка доступа уже выполняется.',409)
+    try:
+        now=time.monotonic()
+        _admin_failures[:]=[t for t in _admin_failures if now-t<300]
+        if len(_admin_failures)>=5:return err('Слишком много попыток. Подождите пять минут.',429)
+        password=q.pop('password')
+        if not valid_password(password):return err('Введите текущий пароль панели MyProxy.')
+        _admin_failures.append(now)
+        with guard:
+            account=login_account()
+            if not account or account['must_change']:return err()
+            try:ph.verify(account['hash'],password)
+            except VerifyMismatchError:return err('Неверный пароль панели MyProxy.')
+            except (VerificationError,MemoryError):return err('Не удалось проверить пароль панели.',503)
+        if q['credential']==password:return err('Для панели и SSH нужны разные пароли. Используйте отдельный SSH-ключ.',400)
+        g.admin_request=q
+        response,status=send_control(q)
+        if not authorized(touch=False):return err('Войдите в панель заново.',401)
+        if status==200:_admin_failures.clear()
+        return response,status
+    finally:
+        q.pop('credential',None)
+        _admin_access.release()
+
 @app.post('/api/transfer')
 def transfer():
     if not authorized():return err('Нужен вход в панель.',401)
     q=request_object()
+    if isinstance(q,dict) and q.get('op')=='amnezia_admin':return amnezia_admin(q)
     if isinstance(q,dict) and q.get('op')=='share_create':return manage_share(q)
     if isinstance(q,dict) and q.get('op')=='domain_normalize':return normalize_draft(q)
     if isinstance(q,dict) and isinstance(q.get('op'),str) and (q['op'] in ingress.OUTBOUND_REPAIR or
@@ -808,6 +844,8 @@ def transfer():
 def send_control(q):
     # Проверяем границу привилегий ещё раз непосредственно перед отправкой.
     # Публичным обработчикам доступны только фиксированные сообщения.
+    if q.get('op')=='amnezia_admin' and (request.endpoint!='transfer' or q is not getattr(g,'admin_request',None)):
+        return err()
     if request.endpoint=='enroll':
         packet={k:v for k,v in q.items() if k not in ('op','from')}
         if q!=enrollment(packet,request.headers.get('X-Real-IP','')):return err()

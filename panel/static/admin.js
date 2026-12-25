@@ -152,7 +152,14 @@
 		if(r.status===401){unsaved=null;location.replace('/#login');throw Error('Войдите снова.')}
 		// nginx can reject the body before the panel can return JSON.
 		if(r.status===413)throw Error(path==='/api/transfer'?transferTooLarge:'Запрос слишком большой. Уменьшите объём данных.')
-		if(r.status===429)throw Error(path==='/api/login'?'Слишком много попыток. Подождите пять минут.':'Слишком много запросов. Повторите чуть позже.')
+		if(r.status===429){
+			if(path==='/api/login')throw Error('Слишком много попыток. Подождите пять минут.')
+			if(path==='/api/transfer'&&data.op==='amnezia_admin'&&r.headers.get('Content-Type')?.includes('application/json')){
+				const limit=await r.json().catch(()=>null)
+				if(typeof limit?.error==='string'&&limit.error)throw Error(limit.error)
+			}
+			throw Error('Слишком много запросов. Повторите чуть позже.')
+		}
 		const ResponseError=r.ok||r.status>=500?MissingReply:Error
 		if(!r.headers.get('Content-Type')?.includes('application/json'))throw new ResponseError('Служба недоступна. Проверьте состояние ещё раз.')
 		const result=await r.json().catch(()=>{throw new ResponseError('Ответ панели получен не полностью.')})
@@ -242,7 +249,7 @@
 			const {dialog,title}=detailDialog('Закрыть подсказку')
 			dialog.classList.add('mp-sync-help')
 			title.textContent=label
-			for(const text of paragraphs)dialog.append(make('p','',text))
+			for(const text of paragraphs)dialog.append(text instanceof HTMLElement?text:make('p','',text))
 			dialog.showModal()
 		},'mp-ip-question')
 		help.type='button'
@@ -1979,7 +1986,7 @@
 		const s=db.nodes[id]
 		serverForm(invite,{sourceId:id,owner:s.ownerKey,host:s.ip,name:channelName(s),code:s.code,
 			reverse4:s.transport!=='reverse4',port:s.ssh?.port,user:s.ssh?.user,
-			via:s.transport!=='reverse4'&&s.ssh?.via==='direct'?undefined:s.ssh?.via})
+			via:s.ssh?.via})
 	}
 	function connectionMode(id){
 		const s=db.nodes[id],reverse4=s.transport!=='reverse4'
@@ -2406,7 +2413,7 @@
 		const over6=q.host.includes(':')
 		const draft={name:q.name,code:q.code,host:over6?'':q.host,port:q.port,user:q.user,via:q.via}
 		if(!q.reverse4)option('Обратное подключение по IPv4 через SSH','Понадобится публичный IPv4. Туннель будет работать по UDP без промежуточного сервера.',()=>{
-			clear();serverForm(false,{...draft,reverse4:true,via:q.via==='direct'?undefined:q.via})
+			clear();serverForm(false,{...draft,reverse4:true})
 		},false,parent)
 		if(over6&&db.ingress6)option('Войти по SSH через IPv4','Укажите IPv4 этого же VPS и заново сверьте отпечаток. Туннель по-прежнему будет работать по IPv6.',()=>{
 			clear();serverForm(false,{...draft,ssh4:true})
@@ -2477,7 +2484,7 @@
 					'Для установки MyProxy подключится по IPv4 этого VPS и сверит отпечаток SSH до входа. Пароль или ключ останется на сервере.',
 					'Если изменились пользователь, порт или ключ сервера, выберите «Другой доступ SSH».'))
 			fields.append(access)
-			via=sshPicker(draft.via,reverse4,[draft.sourceId])
+			via=sshPicker(draft.via,[draft.sourceId])
 			const options=make('div','mp-sync-options mp-tg-enable')
 			const remember=optionWithHelp(options,'Сохранить доступ SSH',true,
 				'У второго канала будет своя зашифрованная запись. Удаление первого канала её не затронет. В открытой копии JSON будет виден пароль или закрытый ключ.')
@@ -2500,7 +2507,7 @@
 		if(!source)detail(reverse4?'Выходной VPS будет подключаться к входному по IPv4. Для работы туннеля нужен двусторонний обмен UDP.':'Можно указать IPv4 даже при проблемах с IPv6. По SSH MyProxy проверит маршрут с этого VPS до '+db.ingress6+'.')
 		port=input('Порт SSH',String(draft.port||22),'text',5);port.inputMode='numeric'
 		user=input('Пользователь с правами root или sudo -n',draft.user||'root','text',31)
-		via=sshPicker(draft.via,reverse4,source?[draft.sourceId]:[])
+		via=sshPicker(draft.via,source?[draft.sourceId]:[])
 		if(!reverse4&&!source){
 			const help=make('details','mp-ip-help')
 			help.append(make('summary','','Как узнать IPv6 на Debian или Ubuntu?'))
@@ -2605,28 +2612,53 @@
 		detail('Выполните команду на выходном VPS от root. Сверьте адрес нового входа, подтвердите MOVE и проверьте внешний IPv4.')
 		copyBox('Команда переключения',s.move)
 	}
-	function sshInput({confirmAdmin=false}={}){
-		const field=input('Пароль или закрытый SSH-ключ','','password',10240)
+	function sshInput({confirmAdmin=false,fullAccess=false,parent=fields}={}){
+		const field=input(fullAccess?'Пароль сервера или закрытый SSH-ключ':'Пароль или закрытый SSH-ключ','','password',10240,parent)
 		const hint=txt('Вставьте пароль или весь ключ со строками BEGIN и END. Можно выбрать файл ключа.')
 		const file=make('input');file.type='file';file.hidden=true
-		const pick=bt('Выбрать файл ключа',()=>file.click(),'mp-edit')
-		fields.append(row(pick,file),hint)
-		const unlock=input('Пароль ключа, если есть','','password',512)
+		const pick=bt('Выбрать файл ключа',()=>file.click(),fullAccess?'mp-switch':'mp-edit')
+		const formats='ED25519 в OpenSSH или RSA в PEM'
+		const keyError='Нужен закрытый ключ '+formats+' без парольной фразы. Вставьте его целиком, от BEGIN до END.'
+		if(fullAccess){
+			function sample(label,header){
+				const block=make('p','mp-key-sample',label)
+				block.append(make('code','','-----BEGIN '+header+'-----'))
+				return block
+			}
+			const line=make('div','mp-tg-label')
+			hint.id='mpl-admin-key-hint'
+			field.setAttribute('aria-describedby',hint.id)
+			line.append(hint,optionHelp('Формат SSH-ключа',
+				'Выберите файл до 10 КиБ или вставьте закрытый ключ без парольной фразы целиком, включая строки BEGIN и END.',
+				sample('ED25519 · OpenSSH','OPENSSH PRIVATE KEY'),
+				sample('RSA · PEM','RSA PRIVATE KEY'),
+				sample('ED25519 или RSA · PEM PKCS#8','PRIVATE KEY'),
+				'Первая строка показывает формат. MyProxy проверит тип ключа и доступ к серверу. Файлы .pub, .ppk и сертификаты SSH не подойдут.'))
+			parent.append(row(pick,file),line)
+		}else parent.append(row(pick,file),hint)
+		const unlock=input('Пароль ключа, если есть','','password',512,parent)
 		if(confirmAdmin)field.dataset.bwignore=unlock.dataset.bwignore='true'
 		const help=txt('Пароль ключа не сохраняется. Если хостинг выдал SSH-сертификат, вставьте его с новой строки после закрытого ключа.')
-		fields.append(help)
-		let pasted=''
-		const keyLike=s=>/^\s*(?:-+BEGIN|PuTTY-User-Key-File-|ssh-\S+\s|ecdsa-\S+\s|sk-\S+\s)/.test(s)||s.includes('PRIVATE KEY')||/[\n\r]/.test(s.trim())
+		parent.append(help)
+		let pasted='',generation=0
+		const errorId=fullAccess?'editor-error':'error'
+		const keyLike=s=>/^\s*(?:-+BEGIN|PuTTY-User-Key-File-|(?:ssh|ecdsa|sk)-\S+\s+AAAA)/.test(s)||s.includes('PRIVATE KEY')||/[\n\r]/.test(s.trim())
 		function refresh(){
 			const key=keyLike(pasted||field.value)
-			unlock.parentElement.hidden=help.hidden=!key
+			unlock.parentElement.hidden=help.hidden=fullAccess||!key
 			if(!key)unlock.value=''
+			if(fullAccess){
+				hint.textContent=key?'Выбран закрытый ключ. Проверим формат и доступ по SSH.':formats+' без парольной фразы.'
+				return
+			}
 			hint.textContent=key?'Выбран SSH-ключ. Для входа нужен закрытый ключ. Файла .pub недостаточно.':
 				field.value?'Вход по паролю SSH.':'Вставьте пароль или весь ключ со строками BEGIN и END. Можно выбрать файл ключа.'
 		}
 		function accept(s){
 			if(utf8(s).length>10240)throw Error('Ключ должен занимать не более 10 КиБ.')
-			pasted=s.trim()
+			const value=fullAccess?s.trim().replace(/\r\n?/g,'\n')+'\n':s.trim()
+			if(fullAccess&&!/^-----BEGIN ((?:OPENSSH |RSA )?PRIVATE KEY)-----\n[A-Za-z0-9+/=\n]+\n-----END \1-----\n$/.test(value))throw Error(keyError)
+			pasted=value
 			field.value='•'.repeat(16)
 			unlock.value='';refresh()
 		}
@@ -2635,27 +2667,30 @@
 			const s=e.clipboardData.getData('text/plain')
 			if(!keyLike(s))return
 			e.preventDefault()
-			try{accept(s)}catch(err){clear();notice('error',err.message)}
+			try{generation++;accept(s);notice(errorId,'')}catch(err){clear();notice(errorId,err.message)}
 		}
-		field.oninput=()=>{pasted='';refresh()}
+		field.oninput=()=>{generation++;pasted='';refresh()}
 		field.onfocus=()=>{if(pasted)field.select()}
 		file.onchange=async()=>{
 			const f=file.files[0]
 			if(!f)return
 			clear()
+			const attempt=generation
 			try{
 				if(!f.size||f.size>10240)throw Error()
 				const s=await f.text()
+				if(attempt!==generation||!field.isConnected)return
 				if(!s.trimStart().startsWith('-----BEGIN '))throw Error()
 				accept(s)
-				notice('error','')
-			}catch{notice('error','Выберите закрытый SSH-ключ в формате OpenSSH или PEM до 10 КиБ. Файл .pub не подойдёт.')}
+				notice(errorId,'')
+			}catch{if(attempt===generation&&field.isConnected)notice(errorId,fullAccess?keyError:'Выберите закрытый SSH-ключ в формате OpenSSH или PEM до 10 КиБ. Файл .pub не подойдёт.')}
 		}
-		function clear(){pasted=field.value=file.value=unlock.value='';refresh()}
+		function clear(){generation++;pasted=field.value=file.value=unlock.value='';refresh()}
 		refresh()
 		return {clear,read(){
 			const credential=pasted||field.value
 			if(!credential)throw Error('Введите пароль сервера или вставьте закрытый SSH-ключ.')
+			if(fullAccess&&keyLike(credential)&&!pasted)throw Error(keyError)
 			if(keyLike(credential)&&!credential.trimStart().startsWith('-----BEGIN '))throw Error('Вставьте закрытый ключ SSH целиком. Одного сертификата или .pub недостаточно.')
 			if(utf8(credential).length>10240)throw Error('Проверьте размер SSH-ключа.')
 			return {credential,keyPass:unlock.value}
@@ -2668,7 +2703,7 @@
 		if(stored&&!edit){
 			summary(stored.user+'@'+stored.host+' · порт '+stored.port+' · '+sshKind(stored.kind))
 			if(s.sshIssue)fields.append(txt('Ошибка подключения по SSH. Проверьте доступ и выбранные серверы.','mp-readout mp-block'))
-			const via=sshPicker(stored.via,s.transport==='reverse4',[Number(id)])
+			const via=sshPicker(stored.via,[Number(id)])
 			fields.append(txt(stored.fingerprint,'mp-readout mp-mono'))
 			detail('Доступ хранится в зашифрованном виде. Проверка выполняет вход без запуска команд.')
 			const unlock=stored.locked?separatePassword('Пароль ключа',512):null
@@ -2689,10 +2724,10 @@
 			return
 		}
 		detail('Проверим вход и сохраним доступ для этого VPS. Туннель и маршруты останутся как есть.')
-		const host=select('Адрес для SSH',s.sshHosts.map(v=>[v,v]),stored?.host||(s.transport==='reverse4'?s.ip:s.sshHosts.at(-1)))
+		const host=select('Адрес для SSH',s.sshHosts.map(v=>[v,v]),stored?.host||s.ip)
 		const port=input('Порт SSH',String(stored?.port||22),'text',5);port.inputMode='numeric'
 		const user=input('Пользователь SSH',stored?.user||'root','text',31)
-		const via=sshPicker(stored?.via,s.transport==='reverse4',[Number(id)])
+		const via=sshPicker(stored?.via,[Number(id)])
 		main('Получить отпечаток SSH',()=>task(async()=>{
 			const dest={id,host:host.value,port:Number(port.value),user:user.value.trim(),via:via()}
 			const key=await api({op:'ssh_pin',...dest})
@@ -2798,6 +2833,7 @@
 		const view=txt('',c?'mp-readout':'mp-editor-note')
 		body.append(view)
 		function show(){
+			if(view.hidden)return
 			const manual=c?c.manual:choice.value!=='auto'
 			const id=manual?(c?c.exitId:choice.value):autoExit(name.value)
 			const dest=gatewayLabel(exitTarget(id))
@@ -2813,13 +2849,83 @@
 		}
 		body.append(txt('VPN · '+a.host+':'+a.port+' · UDP'))
 		const format=select('Формат подключения',[['app','AmneziaVPN · ключ и QR-код'],['router','Роутер · файл AmneziaWG (.conf)']],'app',body)
-		body.append(txt('Оба формата будут доступны сразу после создания. Для каждого устройства создайте отдельного клиента.'))
-		editorButtons(bt('Создать клиента',()=>task(async()=>{
+		const note=txt('Оба формата будут доступны сразу после создания. Для каждого устройства создайте отдельного клиента.')
+		const options=make('div','mp-sync-options')
+		const more=make('div','mp-stack')
+		more.id='mpl-admin-access';more.hidden=true
+		const admin=optionWithHelp(options,'Права администратора',false,
+			'Владелец профиля сможет управлять сервером через AmneziaVPN, создавать и удалять клиентов. Он получит полный доступ к VPS, включая данные MyProxy, и сможет удалить их все.',
+			'Потребуются текущий пароль панели и действующий пароль или закрытый ключ SSH входного VPS. В профиль входят данные SSH. Пароль панели в него не попадёт.',
+			'При первом подключении AmneziaVPN создаст VPN-клиента. После этого выберите выход в его карточке. Удаление клиента не отзывает доступ по SSH. Его нужно отозвать на самом сервере.',
+			'После переезда создайте профиль заново на новом VPS. В резервной копии MyProxy нет данных SSH этого профиля. Прежний профиль по-прежнему указывает на старый сервер.')
+		admin.setAttribute('aria-controls',more.id)
+		body.append(note,options,more)
+		const create=bt('Создать клиента',()=>task(async()=>{
+			if(admin.checked)return extra.submit()
 			const exitId=choice.value==='auto'?null:choice.value
 			const info=await api({op:'client_add',name:name.value.trim(),exitId})
 			info.exitId=exitId??autoExit(info.name)
 			showProfile(info,format.value)
-		},'Регистрирую клиента в Amnezia…'),'mp-mainbtn'))
+		},admin.checked?'Проверяю пароль панели и права SSH на входном сервере…':'Регистрирую клиента в Amnezia…'),'mp-mainbtn')
+		editorButtons(create)
+		const later=new Option('После первого подключения','later')
+		let extra=null,previousExit,previousFormat
+		admin.onchange=()=>{
+			notice('editor-error','')
+			const enabled=admin.checked
+			if(enabled){
+				previousExit=choice.value;previousFormat=format.value
+				choice.add(later);choice.value=later.value;format.value='app'
+				extra=adminProfileFields(more,name,a.ip)
+			}else{
+				extra.clear();extra=null
+				more.replaceChildren()
+				later.remove();choice.value=previousExit;format.value=previousFormat
+			}
+			choice.disabled=format.disabled=enabled
+			view.hidden=note.hidden=enabled
+			more.hidden=!enabled
+			create.textContent=enabled?'Проверить и создать профиль':'Создать клиента'
+			create.classList.toggle('mp-danger-fill',enabled)
+			show()
+			if(enabled&&editor.scrollHeight>editor.clientHeight){
+				editor.scrollTop+=Math.max(0,options.getBoundingClientRect().top-editor.getBoundingClientRect().top-12)
+			}
+		}
+		editor.addEventListener('close',()=>extra?.clear(),{once:true})
+	}
+	function adminProfileFields(body,name,ip){
+		const warning=txt('Профиль содержит данные SSH для '+ip+'. Владелец сможет удалить всех клиентов и данные сервера.','mp-info mp-block mp-full-access')
+		body.append(warning)
+		const password=adminPassword('Текущий пароль панели MyProxy',body)
+		const login=make('div','mp-formgroup')
+		body.append(login)
+		const user=input('Пользователь SSH','root','text',31,login)
+		const port=input('Порт SSH','22','text',5,login);port.inputMode='numeric'
+		const ssh=sshInput({parent:body,confirmAdmin:true,fullAccess:true})
+		function clear(){password.value='';ssh.clear()}
+		async function submit(){
+			const description=name.value.trim(),userName=user.value.trim(),number=Number(port.value)
+			if(!description)throw Error('Введите имя клиента.')
+			if(!isSecureContext||location.protocol!=='https:'||typeof CompressionStream==='undefined')
+				throw Error('Для выпуска нужен современный браузер и подключение по HTTPS.')
+			if(!password.value)throw Error('Введите текущий пароль панели MyProxy.')
+			if(!userName||!Number.isInteger(number)||number<1||number>65535)throw Error('Проверьте имя пользователя и порт SSH.')
+			const {credential}=ssh.read()
+			const kind=credential.startsWith('-----BEGIN ')?'key':'password'
+			const request=api({op:'amnezia_admin',expectedIP:ip,password:password.value,user:userName,
+				port:number,kind,credential},'/api/transfer')
+			clear()
+			const verified=await request
+			if(!editor.open||!warning.isConnected)return
+			if(verified.hostName!==ip||verified.port!==number||verified.userName!==userName||
+				!['amnezia-awg','amnezia-awg2'].includes(verified.container)||!verified.awg||verified.awg.last_config!==undefined)
+				throw Error('Не удалось подтвердить данные сервера. Обновите страницу.')
+			const profile=await packProfile({format_version:1,description,hostName:ip,userName,port:number,password:credential,
+				dns1:'1.1.1.1',dns2:'1.0.0.1',defaultContainer:verified.container,containers:[{container:verified.container,awg:verified.awg}]})
+			if(editor.open&&warning.isConnected)showAdminProfile(profile,description,userName+'@'+ip+' · SSH '+number)
+		}
+		return {clear,submit}
 	}
 	function clientConfig(c){
 		const a=db.endpoint
@@ -2941,6 +3047,10 @@
 		profile.hostName=client.hostName=a.host
 		client.port=a.port;awg.port=String(a.port);client.config=info.conf
 		awg.last_config=JSON.stringify(client)
+		return Object.assign(info,await packProfile(profile))
+	}
+	async function packProfile(profile){
+		const info={}
 		const raw=utf8(JSON.stringify(profile)),compressed=await deflate(raw,false)
 		const payload=new Uint8Array(4+compressed.length)
 		new DataView(payload.buffer).setUint32(0,raw.length)
@@ -3654,6 +3764,44 @@
 		for(let r=0;r<n;r++)for(let c=0;c<n;c++)if(qr.isDark(r,c))ctx.fillRect((c+4)*scale,(r+4)*scale,scale,scale)
 		holder.replaceChildren(canvas)
 	}
+	function profileCodes(codes,issued=()=>{}){
+		const area=make('div','mp-codes')
+		const holder=make('div')
+		const note=txt(''),actions=make('div','mp-rack')
+		area.append(holder,note,actions);area.hidden=true
+		function frame(i){
+			try{drawCode(codes[i],holder)}
+			catch{holder.replaceChildren();actions.replaceChildren();note.textContent='Не удалось построить QR-код. Скачайте файл.';return}
+			if(i===codes.length-1)issued()
+			note.textContent=codes.length===1?'Отсканируйте код в приложении.':'Код '+(i+1)+' из '+codes.length+'. Отсканируйте все части по очереди, не закрывая сканер AmneziaVPN.'
+			actions.replaceChildren()
+			if(i>0)actions.append(bt('Предыдущий код',()=>frame(i-1),'mp-switch'))
+			if(i+1<codes.length)actions.append(bt('Следующий код',()=>frame(i+1),'mp-switch'))
+		}
+		const toggleQR=bt('Показать QR-код',()=>{
+			area.hidden=!area.hidden
+			if(area.hidden)holder.replaceChildren()
+			else frame(0)
+			toggleQR.textContent=area.hidden?'Показать QR-код':'Скрыть QR-код'
+		},'mp-switch')
+		fields.append(toggleQR,area)
+	}
+	function showAdminProfile(profile,name,target){
+		screen('Профиль администратора готов','Полный доступ к серверу')
+		summary(name+' · '+target)
+		detail('Доступ SSH проверен с самого VPS. Сохраните профиль на своём устройстве. После закрытия он исчезнет со страницы.')
+		fields.append(txt('Ключ содержит данные входа на сервер. Не передавайте его другим людям.','mp-info mp-block'))
+		main('Скопировать ключ vpn://',async()=>{
+			try{await navigator.clipboard.writeText(profile.vpn);say('wait','Ключ скопирован. Вставьте его в AmneziaVPN.')}
+			catch{notice('error','Не удалось скопировать. Скачайте файл или используйте QR-код.')}
+		})
+		fields.append(bt('Скачать .vpn',()=>saveKey('Amnezia-Admin.vpn',profile.vpn),'mp-switch'))
+		profileCodes(profile.qr)
+		detail('При подключении AmneziaVPN создаст обычную запись VPN. Удаление этой записи не отзывает доступ по SSH.')
+		const close=()=>{fields.replaceChildren();task(()=>load())}
+		el('back').onclick=close
+		fields.append(bt('Готово',close))
+	}
 	function showProfile(info,mode){
 		const router=mode==='router'
 		const pending=info.replacement,original=info.original
@@ -3710,27 +3858,7 @@
 			fields.append(bt('Скачать .vpn',()=>download(file+'.vpn',info.vpn),'mp-switch'))
 		}
 		if(info.vpn&&!pending)shareAction('amnezia',info,info,issued)
-		const codes=router?[info.conf]:info.qr
-		const area=make('div','mp-codes')
-		const holder=make('div')
-		const note=txt(''),actions=make('div','mp-rack')
-		area.append(holder,note,actions);area.hidden=true
-		function frame(i){
-			try{drawCode(codes[i],holder)}
-			catch{holder.replaceChildren();actions.replaceChildren();note.textContent='Не удалось построить QR-код. Скачайте файл.';return}
-			if(i===codes.length-1)issued()
-			note.textContent=codes.length===1?'Отсканируйте код в приложении.':'Код '+(i+1)+' из '+codes.length+'. Отсканируйте все части по очереди, не закрывая сканер AmneziaVPN.'
-			actions.replaceChildren()
-			if(i>0)actions.append(bt('Предыдущий код',()=>frame(i-1),'mp-switch'))
-			if(i+1<codes.length)actions.append(bt('Следующий код',()=>frame(i+1),'mp-switch'))
-		}
-		const toggleQR=bt('Показать QR-код',()=>{
-			area.hidden=!area.hidden
-			if(area.hidden)holder.replaceChildren()
-			else frame(0)
-			toggleQR.textContent=area.hidden?'Показать QR-код':'Скрыть QR-код'
-		},'mp-switch')
-		fields.append(toggleQR,area)
+		profileCodes(router?[info.conf]:info.qr,issued)
 		if(pending){
 			fields.append(make('h2','mp-divider','Заменить ключ на сервере'))
 			detail('После подтверждения старый ключ отключится. Импортируйте скачанный конфиг в устройство. Если вы закроете страницу до замены, прежний ключ останется действующим.')
@@ -3750,7 +3878,7 @@
 	}
 	window.addEventListener('pagehide',()=>{
 		fields.replaceChildren()
-		if(editorFields.querySelector('.mp-share-copy,.mp-share-label')){
+		if(editorFields.querySelector('.mp-share-copy,.mp-share-label,.mp-full-access')){
 			editorFields.replaceChildren()
 			editorActions.replaceChildren()
 			closeEditor()
@@ -5785,10 +5913,10 @@
 			return mode.value==='selected'?[...selected]:route?(mode.value==='all'?'auto':mode.value):null
 		}
 	}
-	function sshPicker(initial,reverse,excluded){
-		if(!reverse&&initial!=='direct-auto')return servicePicker('Подключаться через',initial,sshPurpose,excluded)
+	function sshPicker(initial,excluded){
 		return serverPicker('ssh',initial??'direct-auto',fields,excluded,'Подключаться через','Только через серверы',
-			'В режиме «Автоматически» MyProxy сначала подключается по SSH напрямую. Если сервер не ответит, MyProxy попробует другие включённые серверы по очереди. Для этого нужен IPv4.',
+			'В режиме «Автоматически» MyProxy сначала подключается по SSH напрямую. Если сервер не ответит, MyProxy попробует другие включённые серверы по очереди.',
+			'При первом подключении для резерва укажите публичный IPv4. Сам туннель может работать по IPv6. Если доступ SSH по IPv6 уже сохранён, при подключении через другие серверы MyProxy использует IPv4 того же VPS и сверяет ключ SSH.',
 			'«Только напрямую» отключает резерв. «Только через серверы» и «Выбранные серверы» исключают прямое подключение.',
 			'При несовпадении отпечатка или после начала входа повторов нет. Этот выбор касается только SSH. Трафик туннеля идёт между двумя VPS.')
 	}
@@ -5797,8 +5925,7 @@
 			'«Напрямую» использует интернет входного сервера. В режиме «Автоматически» MyProxy пробует включённые серверы в порядке добавления. Вручную можно выбрать несколько серверов и менять порядок стрелками.',
 			'При ошибке соединения MyProxy пробует следующий сервер. Если выбран VPN, прямого подключения в обход него не будет.')
 	}
-	const pathLabel=(via,ssh=false)=>Array.isArray(via)&&!via.length?'Проверьте привязку':Array.isArray(via)?via.map(n=>db.nodes[n]?.name||'Сервер удалён').join(' → '):via==='direct-auto'?'Автоматически · сначала напрямую':via==='auto'?(ssh?'Только через серверы':'Автоматически'):'Напрямую'
-	const sshPurpose='Выберите, через какой сервер подключаться по SSH к IPv4 нового VPS. Проверка отпечатка и установка проходят по этому пути. Этот выбор касается только SSH. Сам туннель подключается отдельно по IPv6 или IPv4. После начала авторизации автоматических повторов нет.'
+	const pathLabel=(via,ssh=false)=>Array.isArray(via)&&!via.length?'Проверьте привязку':Array.isArray(via)?via.map(n=>db.nodes[n]?.name||'Сервер удалён').join(' → '):via==='direct-auto'?'Автоматически · сначала напрямую':via==='auto'?(ssh?'Только через серверы':'Автоматически'):ssh?'Только напрямую':'Напрямую'
 	const importPurpose='MyProxy запоминает этот выбор для всей подписки. Он действует при импорте, ручном и ежедневном обновлении всех её серверов. Трафик клиентов не меняется.'
 	function telegramSettings(message=''){
 		screen('Уведомления в Telegram','Настройки',true,{page:'telegram'})

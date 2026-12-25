@@ -73,6 +73,84 @@ def rejected(fn,*args,**kwargs):
     except (I.Stop,P.PairError,C.Reject):return
     raise AssertionError('expected refusal')
 
+def full_access(root):
+    files,runtime,events=load_lab(root)
+    before=(T.live_files(),N.settings(),copy.deepcopy(runtime))
+    gateway=P.gateway()
+    secret='synthetic-'+os.urandom(20).hex()
+    req=dict(op='amnezia_admin',expectedIP=gateway,rev=N.settings()['rev'],port=2222,user='root',
+             kind='password',credential=secret)
+    def docker(*args,**kw):
+        assert args[:3]==('docker','exec',N.CT) and kw['masked']
+        if args[3]=='awk':
+            assert args[-1]==T.destination(T.FILES[0])
+            return files[0][T.FILES[0]].split('[Peer]')[0]
+        assert args[3:]==('awg','show',N.AWGIF,'listen-port')
+        return '50501'
+    def verify(ssh):
+        assert ssh==dict(op='verify_admin',host=gateway,port=2222,user='root',
+                         kind='password',password=secret,hostPins=['local'])
+        return {'adminVerified':True}
+    with patch.object(C,'local_ssh_pins',return_value=['local']) as pins, \
+         patch.object(C,'ssh_attempt',side_effect=verify) as attempt,patch.object(T,'cmd',side_effect=docker) as read, \
+         patch.object(C,'user_ssh',side_effect=AssertionError('unexpected SSH fallback')):
+        for change in [dict(expectedIP='1.1.1.1'),dict(host='1.1.1.1'),dict(rev=0),dict(port=True),
+                       dict(credential=''),dict(user='root;'),dict(via='auto'),dict(hostPins=['other']),dict(kind='agent')]:
+            rejected(C.run,dict(req,**change))
+        pins.assert_not_called()
+        attempt.assert_not_called()
+        attempt.side_effect=C.Reject('denied')
+        rejected(C.run,dict(req))
+        attempt.assert_called_once()
+        read.assert_not_called()
+        attempt.side_effect=verify
+        result=C.run(dict(req))
+        assert set(result)=={'hostName','container','awg','userName','port'}
+        assert result['hostName']==gateway and result['userName']=='root' and result['port']==2222
+        awg=result['awg']
+        assert result['container']=='amnezia-awg2' and awg['port']=='51001' and awg['protocol_version']=='3.1'
+        assert awg['subnet_address']=='10.8.1.0' and awg['subnet_cidr']=='24' and awg['I1']=='<b 0x012a>'
+        assert all(x not in json.dumps(result) for x in (secret,'last_config','PrivateKey','[Peer]',files[0][T.FILES[2]],files[0][T.FILES[4]]))
+        with patch.object(N,'CT','custom-container'):rejected(C.run,dict(req))
+        with patch.object(N,'INSIDE',50502):rejected(C.run,dict(req))
+        with patch.object(N,'settings',side_effect=[before[1],dict(before[1],rev=req['rev']+1)]):
+            rejected(C.run,dict(req))
+    assert (T.live_files(),N.settings(),runtime)==before and not events
+    assert not any(secret.encode() in path.read_bytes() for path in root.rglob('*') if path.is_file())
+    with patch.dict(os.environ,MP_IP=gateway),patch.object(C,'cmd',return_value='[]') as config:
+        rejected(C.local_ssh_pins,gateway,2222)
+        config.assert_called_once_with('ip','-j','-4','addr','show',timeout=4)
+    interface=json.dumps([{'addr_info':[{'local':gateway}]}])
+    with patch.object(C,'cmd',side_effect=[interface,'port 2222\nhostkey /tmp/not-trusted']*2):
+        rejected(C.local_ssh_pins,gateway,22)
+        rejected(C.local_ssh_pins,gateway,2222)
+    public=os.urandom(32)
+    with patch.object(C,'cmd',side_effect=[interface,'port 2222\nhostkey /etc/ssh/ssh_host_ed25519_key']), \
+         patch.object(C,'Path') as path:
+        pub=path.return_value
+        pub.is_symlink.return_value=False
+        pub.stat.return_value=os.stat_result((0o100644,0,0,1,0,0,100,0,0,0))
+        pub.read_bytes.return_value=b'ssh-ed25519 '+base64.b64encode(public)+b' comment'
+        assert C.local_ssh_pins(gateway,2222)==['SHA256:'+base64.b64encode(C.hashlib.sha256(public).digest()).decode().rstrip('=')]
+        path.assert_called_once_with('/etc/ssh/ssh_host_ed25519_key.pub')
+    print('PASS Amnezia full access uses the ingress only, requires verified login, no peer, credential, routing or disk changes')
+    # Simulate the independent peer added by the app on the first connection.
+    # MyProxy must observe it, keep the existing peers and allocate the next IP.
+    key=lab.public(lab.key())
+    files[0][T.FILES[0]]+=f'[Peer]\nPublicKey = {key}\nAllowedIPs = 10.8.1.5/32\n'
+    rows=json.loads(files[0]['clientsTable'])
+    rows.append(dict(clientId=key,userData=dict(clientName='Phone')))
+    files[0]['clientsTable']=json.dumps(rows)
+    runtime[key]='10.8.1.5'
+    assert any(r['ref']==N._ref(key) for r in N.client_rows(N.settings()))
+    guest=request('client_add',name='CZ-Another')
+    assert guest['address']=='10.8.1.6'
+    assert runtime=={**before[2],key:'10.8.1.5',check_profile(guest,files[0])['client_pub_key']:'10.8.1.6'}
+    assert json.loads(files[0]['clientsTable'])[:-1]==rows
+    archive=request('export',format='json')['archive']
+    assert secret not in archive and key in archive
+    print('PASS independent Amnezia peer, next free IP, unchanged earlier clients, no admin SSH secret in backup')
+
 def clients(root):
     files,runtime,events=load_lab(root)
     before=T.live_files()
@@ -351,5 +429,5 @@ def move(root):
     print('PASS migration with optional previous UDP port, conflict refusal, domain off until DNS is ready')
 
 if __name__=='__main__':
-    for test in (clients,live_stats,issued,sites,move):
+    for test in (full_access,clients,live_stats,issued,sites,move):
         with tempfile.TemporaryDirectory() as tmp:test(Path(tmp))

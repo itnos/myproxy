@@ -563,6 +563,7 @@ def add_with_ssh(root):
                          fingerprint=pin,credential=value,remember=remember)
             assert C.run(request)['added']==n and 'credential' not in request
             sent=transport.call_args.args[0]
+            assert sent['via']==T.SSH_AUTO and T.path_for(N.settings(),'ssh:'+str(n))==T.SSH_AUTO
             assert sent['password']==value and value not in json.dumps(sent['payload'])
             node=N.settings()['nodes'][str(n)]
             assert ('sshAccess' in node)==remember and value not in N.CONF.read_text()
@@ -583,11 +584,13 @@ def access_roundtrip(root):
     def run(op,**kw):return C.run(dict(op=op,rev=N.settings()['rev'],**kw))
     def store(n,value,protected=False):
         args=dict(id=n,user='root',port=2222,credential=value,host=st['nodes'][str(n)]['ip'],fingerprint=pin)
+        if n==3:args['via']='direct'
         if protected:args['keyPass']=pinpass
         with patch.object(C,'user_ssh',return_value=dict(kind='key' if protected else 'password')):
             run('ssh_store',**args)
     with patch.object(C,'user_ssh',return_value={'fingerprint':pin}) as transport:
         assert run('ssh_pin',id=1,host='1.1.1.1',port=22)['fingerprint']==pin
+        assert transport.call_args.args[0]['via']==T.SSH_AUTO
         refused(run,'ssh_pin',id=1,host='9.9.9.9',port=22)
         assert transport.call_count==1
     store(1,secret)
@@ -601,11 +604,14 @@ def access_roundtrip(root):
     with patch.object(N,'status',return_value=1),patch.object(P,'command',return_value='ok'),patch.object(C.I,'endpoint',return_value=None),patch.object(C.U,'status',return_value={}):
         public_state=run('state')
     assert public_state['nodes']['1']['ssh']['kind']=='password'
+    assert public_state['nodes']['1']['ssh']['via']==T.SSH_AUTO
+    assert public_state['nodes']['3']['ssh']['via']=='direct'
     assert all(x not in json.dumps(public_state) for x in (secret,pinpass,entry['box'],'sshAccess'))
     with patch.object(C,'user_ssh',return_value=dict(kind='password')) as transport:
         run('ssh_test',id=1,host='9.9.9.9',port=22,fingerprint='other',user='nobody')
         sent=transport.call_args.args[0]
-        assert sent==dict(op='check',host='1.1.1.1',port=2222,user='root',password=secret,keyPass='',fingerprint=pin)
+        assert sent==dict(op='check',host='1.1.1.1',port=2222,user='root',password=secret,keyPass='',fingerprint=pin,
+                          via=T.SSH_AUTO,exclude=[1])
         refused(run,'ssh_move',id=1,confirm='IL-01')
         assert transport.call_count==1
     bad=copy.deepcopy(stored['nodes']['1']);bad['sshAccess']['user']='other'
@@ -639,6 +645,7 @@ def access_roundtrip(root):
     assert secret not in json.dumps(review) and review['theme']=='light'
     assert run('settings_restore',**copy_args,selection=sel,confirm=True,token=review['token'])['theme']=='light'
     assert not events and T.open_ssh(N.settings()['nodes']['1'])['secret']==secret
+    assert T.path_for(N.settings(),'ssh:1')==T.SSH_AUTO
     run('settings_reset',confirm='ОЧИСТИТЬ')
     copy_args=dict(archive=encrypted['archive'],phrase=phrase)
     oldkey=keyfile.read_bytes();keyfile.unlink()
@@ -655,12 +662,14 @@ def access_roundtrip(root):
     moved=N.settings()['nodes']
     assert keyfile.read_bytes()!=oldkey and T.open_ssh(moved['1'])['secret']==secret
     assert T.open_ssh(moved['3'])['secret']==private and 'sshAccess' not in moved['4']
+    assert T.path_for(N.settings(),'ssh:1')==T.SSH_AUTO and T.path_for(N.settings(),'ssh:3')=='direct'
     with patch.object(C,'user_ssh',return_value=dict(kind='password',moved=True)) as transport:
         refused(run,'ssh_move',id=1,confirm='CZ-03')
         assert not transport.called
         run('ssh_move',id=1,confirm='IL-01',payload={'wrong':'ignored'})
         sent=transport.call_args.args[0]
         assert sent['op']=='move' and sent['fingerprint']==pin and sent['password']==secret
+        assert sent['via']==T.SSH_AUTO
         assert sent['payload']==dict(n=1,pair=1,owner=moved['1']['ownerKey'],transport='ssh6',exit='1.1.1.1',
                                      gateway=P.gateway(),peer='2606:4700:4700::1001')
         assert not N.settings()['nodes']['1'].get('relocated') and N.settings()['nodes']['3']['relocated']

@@ -895,6 +895,8 @@ html:has(#mpl-editor[open]){overflow:hidden}
 #mp-route-lab .mp-sync-options .mp-ip-question span{width:19px;height:19px;font-size:13px}
 #mp-route-lab .mp-sync-options .mp-ip-question:active span{background:var(--ac);color:var(--sheet)}
 #mp-route-lab .mp-sync-options.mp-tg-enable{border:0;padding:0}
+#mp-route-lab #mpl-editor-fields:has(>#mpl-admin-access:not([hidden])),#mp-route-lab #mpl-admin-access{gap:10px}
+#mp-route-lab #mpl-admin-access .mp-formgroup{grid-template-columns:minmax(0,1fr) minmax(90px,32%);align-items:end}
 #mp-route-lab .mp-form:has(>.mp-tg-enable){gap:10px}
 #mp-route-lab .mp-tg-server:has(button){padding-block:3px}
 #mp-route-lab .mp-tg-field{display:grid;gap:3px;min-width:0;grid-template-columns:minmax(0,1fr)}
@@ -924,6 +926,8 @@ html:has(#mpl-editor[open]){overflow:hidden}
 #mp-route-lab .mp-sync-detail[open]{display:flex;flex-direction:column;width:min(422px,calc(100% - 28px));padding:16px;gap:12px;overflow:hidden;overflow-wrap:anywhere;font-size:13px}
 #mp-route-lab .mp-sync-detail.mp-sync-help[open]{width:min(360px,calc(100% - 28px));overflow:auto;gap:10px}
 #mp-route-lab .mp-sync-help p{margin:0;line-height:1.5;font-size:14px}
+#mp-route-lab .mp-sync-help .mp-key-sample{font-size:13px;font-weight:600}
+#mp-route-lab .mp-key-sample code{display:block;margin-top:3px;padding:6px;border-radius:6px;background:var(--mat);color:var(--ac);font:clamp(11px,3.35vw,13px)/1.4 ui-monospace,monospace}
 /* The settings index is a single list. Other screens keep their form sizing. */
 #mp-route-lab #mpl-fields:has(>.mp-theme){--pref-pad:16px;gap:0;padding:0;overflow:hidden}
 #mp-route-lab .mp-contents:has(.mp-pref-row){gap:12px}

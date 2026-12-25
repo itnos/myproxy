@@ -37,10 +37,13 @@ def private_key(value,phrase):
     except Exception:
         raise BadKey('Не удалось прочитать SSH-ключ. Проверьте формат, пароль ключа и сертификат, если он указан.') from None
 
+def key_like(value):
+    return bool(re.search(r'[\r\n]|PRIVATE KEY|^\s*(?:-+BEGIN|PuTTY-User-Key-File-|(?:ssh|ecdsa|sk)-\S+\s+AAAA)',value))
+
 def authenticate(tr,req):
     value=req.pop('password')
     phrase=req.pop('keyPass','')
-    if re.match(r'\s*(?:-+BEGIN|PuTTY-User-Key-File-|ssh-\S+\s|ecdsa-\S+\s|sk-\S+\s)',value) or '\n' in value or '\r' in value or 'PRIVATE KEY' in value:
+    if key_like(value):
         key=private_key(value,phrase)
         tr.auth_publickey(req['user'],key)
         kind='certificate' if key.public_blob else 'key'
@@ -50,6 +53,43 @@ def authenticate(tr,req):
         kind='password'
     if not tr.is_authenticated():raise paramiko.AuthenticationException()
     return kind
+
+def amnezia_key(value):
+    # The app imports the original bytes. Successful conversion to a Paramiko
+    # key is insufficient, e.g. OpenSSH can contain RSA as well as Ed25519.
+    message='Для AmneziaVPN нужен закрытый ключ ED25519 в OpenSSH или RSA в PEM без парольной фразы.'
+    try:key=private_key(value,'')
+    except BadKey:raise BadKey(message) from None
+    if key.public_blob:raise BadKey('SSH-сертификат для этого профиля не поддерживается.')
+    kind=key.get_name()
+    header=value.strip().splitlines()[0]
+    if kind not in ('ssh-ed25519','ssh-rsa'):raise BadKey(message)
+    if header=='-----BEGIN OPENSSH PRIVATE KEY-----' and kind=='ssh-rsa':
+        raise BadKey('Ключ RSA в формате OpenSSH. Для AmneziaVPN выберите RSA в формате PEM.')
+    expected='OPENSSH' if kind=='ssh-ed25519' else 'RSA'
+    if header not in ('-----BEGIN PRIVATE KEY-----',f'-----BEGIN {expected} PRIVATE KEY-----'):
+        raise BadKey(message)
+    return key
+
+def check_admin(tr,req):
+    # No agent, implicit fallback, certificate or passphrase in this profile.
+    if req['kind']=='key':
+        tr.auth_publickey(req['user'],amnezia_key(req.pop('password')))
+    else:
+        value=req.pop('password')
+        if req['kind']!='password' or not 0<len(value)<=512 or key_like(value):
+            raise BadKey('Проверьте пароль SSH или выберите закрытый ключ.')
+        tr.auth_password(req['user'],value,fallback=False)
+    if not tr.is_authenticated():raise paramiko.AuthenticationException()
+    # Fixed read-only probe. No command text, paths or arguments from the UI.
+    command='/usr/bin/id -u' if req['user']=='root' else "/usr/bin/sudo -n -- /bin/sh -c '/usr/bin/id -u'"
+    with tr.open_session(timeout=5) as chan:
+        chan.settimeout(5)
+        chan.exec_command(command)
+        chan.shutdown_write()
+        if chan.makefile('rb').read(64)!=b'0\n' or chan.recv_exit_status()!=0:
+            return {'error':'Нужен доступ root или пользователь с полными правами sudo без запроса пароля.'}
+    return {'adminVerified':True}
 
 def remote(tr,payload,sudo=False,timeout=380):
     with tr.open_session(timeout=10) as chan:
@@ -115,6 +155,10 @@ def connect(req,connected=None):
                 if connected is not None or automatic:return {'retry':True}
                 raise
             fp='SHA256:'+base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip('=')
+            if req['op']=='verify_admin':
+                if not any(hmac.compare_digest(fp,pin) for pin in req['hostPins']):
+                    return {'error':'Ключ SSH не совпадает с ключом входного VPS. Данные для входа не отправлены.'}
+                return check_admin(tr,req)
             if req['op']=='fingerprint':
                 return {'fingerprint':fp,'algorithm':key.get_name()}
             if not hmac.compare_digest(fp,req['fingerprint']):

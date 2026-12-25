@@ -487,18 +487,14 @@ def subscription_key(url):
     return 'import:'+hashlib.sha256(url.encode()).hexdigest()
 
 SSH_AUTO='direct-auto'
-def default_path(st,key):
-    # Legacy "direct" had no stored path. Use a fallback for reverse IPv4
-    # management only. Never reinterpret an explicit VPN-only path.
-    if key.startswith('ssh:'):
-        node=st.get('nodes',{}).get(key[4:],{})
-        if node.get('transport')=='reverse4' and ':' not in node.get('sshAccess',{}).get('host',''):
-            return SSH_AUTO
-    return 'direct'
+def default_path(key):
+    # The management path is independent of the tunnel transport. Only an
+    # absent SSH preference inherits the default, including on legacy nodes.
+    return SSH_AUTO if key.startswith('ssh:') else 'direct'
 
 def path_label(state,via,*,ssh=False):
     if via==SSH_AUTO:return 'Автоматически · сначала напрямую'
-    if via=='direct':return 'Напрямую'
+    if via=='direct':return 'Только напрямую' if ssh else 'Напрямую'
     if via=='auto':return 'Только через серверы' if ssh else 'Автоматически'
     return ' → '.join(state['nodes'][str(n)]['name'] for n in via)
 
@@ -524,7 +520,7 @@ def resolved_paths(st):
     return dict(translate_path(k,v,slots) for k,v in paths.items())
 
 def path_for(st,key):
-    default=default_path(st,key)
+    default=default_path(key)
     if not st.get('servicePaths'):return default
     numbers=N.server_numbers(st)
     stored=translate_path(key,'direct',numbers)[0]
@@ -533,7 +529,7 @@ def path_for(st,key):
     return translate_path(stored,via,{v:k for k,v in numbers.items()})[1]
 
 def set_path(st,key,via):
-    clear=via is None or via==default_path(st,key)
+    clear=via is None or via==default_path(key)
     key,via=translate_path(key,'direct' if clear else via,N.server_numbers(st))
     paths=st.setdefault('servicePaths',{})
     if clear:paths.pop(key,None)
@@ -1643,7 +1639,7 @@ def settings(q,st,c):
     for key,owners in path_owners(data).items():
         if not (owners.intersection(selected['servers']) or key.startswith('xray:') and selected.get('xray')):continue
         via=path_for(fresh,key)
-        old='direct'
+        old=default_path(key)
         if not key.startswith('ssh:') or key[4:] in st['nodes']:old=path_for(st,key)
         if key.startswith('import:'):
             if live_groups is None:live_groups=import_members(st,unreadable)
@@ -1876,6 +1872,27 @@ def protocol(head):
     elif any(k.startswith('I') for k in params):version='1.5'
     else:version=''
     return params,version
+
+def admin_template(st):
+    """Only the selected Amnezia container, without a client, SSH secret or server private key."""
+    endpoint=I.endpoint(st)
+    check(endpoint['ready'],'Проверьте порт VPN в настройках подключения.')
+    check(N.CT in ('amnezia-awg','amnezia-awg2'),'Полный доступ поддерживается только для штатного контейнера AmneziaWG.')
+    # Do not load the clients table, server key files, PSK or peer sections.
+    header=cmd('docker','exec',N.CT,'awk',
+               r'/^[ \t]*\[Peer\]/{exit} !/^[ \t]*PrivateKey[ \t]*=/{print}',destination(FILES[0]),
+               timeout=5,masked=True)
+    values=fields(header)
+    check(header.strip().startswith('[Interface]') and values.get('ListenPort')==str(N.INSIDE) and
+          cmd('docker','exec',N.CT,'awg','show',N.AWGIF,'listen-port',timeout=5,masked=True)==str(N.INSIDE),
+          'Настройки AmneziaWG изменились. Проверьте активный контейнер и порт.')
+    try:net=ip.IPv4Interface(values['Address'])
+    except (ValueError,KeyError):raise P.PairError('Проверьте адрес сети AmneziaWG.') from None
+    params,version=protocol(header)
+    awg=dict(params,port=str(endpoint['port']),transport_proto='udp',subnet_address=str(net.ip),
+             subnet_cidr=str(net.network.prefixlen))
+    if version:awg['protocol_version']=version
+    return dict(hostName=endpoint['ip'],container=N.CT,awg=awg)
 
 def encode_profile(name,net,addr,head,files,host,port):
     def b64(value):return base64.b64encode(value).decode()

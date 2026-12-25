@@ -231,6 +231,47 @@ def test_password_change():
         rpc.assert_not_called()
     print('PASS password change, session rotation and revocation, write failure, expiry, throttling and concurrent submissions')
 
+def test_amnezia_admin():
+    with tempfile.TemporaryDirectory() as tmp,patch.object(W,'DB',Path(tmp)), \
+         patch.object(W,'_admin_failures',[]),patch.object(W,'failures',{}):
+        client=W.app.test_client()
+        password=secrets.token_urlsafe(23)
+        secret=secrets.token_urlsafe(24)
+        W.set_password(password)
+        def post(endpoint,data):
+            return client.post('/api/'+endpoint,base_url=W.ORIGIN,json=data,headers={'Origin':W.ORIGIN,'X-MP':'1'})
+        q=dict(op='amnezia_admin',rev=1,password=password,expectedIP=os.environ['MP_IP'],
+               user='root',port=22,kind='password',credential=secret)
+        assert post('transfer',q).status_code==401
+        assert post('login',dict(username='admin',password=password)).status_code==200
+        def verified(packet):
+            assert packet=={k:v for k,v in q.items() if k!='password'}
+            return W.jsonify(hostName=packet['expectedIP']),200
+        with patch.object(W,'send_control',side_effect=verified) as send:
+            assert post('manage',q).status_code==403
+            assert post('transfer',dict(q,password='')).status_code==403
+            assert post('transfer',dict(q,password='incorrect-password')).status_code==403
+            for extra in (dict(host='other'),dict(credential=password),dict(expectedIP='192.0.2.5'),dict(via='auto')):
+                assert post('transfer',dict(q,**extra)).status_code==400
+            send.assert_not_called()
+            result=post('transfer',q)
+            assert result.status_code==200 and 'no-store' in result.headers['Cache-Control']
+            assert not W._admin_failures and 'credential' not in send.call_args.args[0]
+            assert secret.encode() not in result.data and password.encode() not in result.data
+            send.reset_mock()
+            for _ in range(5):assert post('transfer',dict(q,password=secret)).status_code==403
+            limited=post('transfer',q)
+            assert limited.status_code==429 and 'пять минут' in limited.get_json()['error']
+            send.assert_not_called()
+            W._admin_failures.clear()
+            def revoke(packet):
+                with W.session_store() as con:con.execute('DELETE FROM sessions')
+                return verified(packet)
+            send.side_effect=revoke
+            assert post('transfer',q).status_code==401
+        assert not any(secret.encode() in p.read_bytes() for p in W.DB.iterdir() if p.is_file())
+    print('PASS повторная авторизация Amnezia, лимит попыток, отзыв сеанса во время проверки и очистка данных')
+
 def test_country_flags():
     import re
     import xml.etree.ElementTree as ET
@@ -253,6 +294,7 @@ def test_country_flags():
     print('PASS local SVG flags for all country codes')
 
 def main():
+    test_amnezia_admin()
     test_country_flags()
     test_sessions()
     test_password_change()
@@ -390,6 +432,9 @@ def main():
             rpc.assert_not_called()
         print('PASS тема профиля, второй сеанс, отказ записи и безопасный возврат к автоматическому режиму')
         with patch.object(W,'send_control',return_value=dict(ok=True)) as send:
+            assert api('manage',op='client_add',name='test',admin=True).status_code==403
+            assert api('manage',op='client_add',name='test',credential='dummy').status_code==403
+            send.assert_not_called()
             for op in ('client_delete','client_prepare','addresses'):
                 assert api('manage',op=op).status_code==403 and api('transfer',op=op).status_code==403
                 assert api('transfer',op=op,password=pw).status_code==200 and 'password' not in send.call_args.args[0]
