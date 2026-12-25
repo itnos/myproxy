@@ -3388,7 +3388,25 @@
 		const open=()=>openEditor('Роутер Keenetic',c.name+' · '+c.address)
 		const removeLists='Удалить с Keenetic списки и маршруты MyProxy'
 		const removeToken='Удалить токен из MyProxy'
+		const deviceLabel=device=>[device?.model,device?.version&&'KeeneticOS\u00a0'+device.version].filter(Boolean).join(' · ')
+		let deviceRequest
+		async function loadDevice(line){
+			if(c.keeneticSync?.hold||c.keeneticSync?.device)return
+			const request=deviceRequest??=api({op:'keenetic_device',...identity(c)})
+			try{
+				const {device}=await request
+				const label=deviceLabel(device)
+				if(line.isConnected&&!c.keeneticSync?.device&&label)line.textContent=label
+			}catch{
+				// Optional first read for routers linked before device details were stored.
+			}finally{
+				if(deviceRequest===request)deviceRequest=null
+			}
+		}
 		function routerMenu(body,details,status){
+			const device=txt(deviceLabel(c.keeneticSync?.device)||'Токен сохранён в MyProxy','mp-keenetic-device')
+			details.insertBefore(device,status)
+			loadDevice(device)
 			const mode=make('small')
 			const totals=make('div','mp-keenetic-totals')
 			totals.setAttribute('role','group')
@@ -3467,6 +3485,7 @@
 			clear.parentElement.classList.add('mp-router-divider')
 			const when=t=>new Date(t*1000).toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})
 			updateMenu=(state,stale)=>{
+				device.textContent=deviceLabel(state.device)||'Токен сохранён в MyProxy'
 				const d=state.dns,last=state.checked||state.updated
 				const label=state.pending&&!state.applying?'Сверьте списки после прерванной записи':
 					state.hold?'Нужно подтвердить привязку роутера':
@@ -3662,7 +3681,8 @@
 			const status=txt('','mp-keenetic-status')
 			status.setAttribute('role','status')
 			if(result)c.keeneticSync=result.status
-			status.textContent=message||(result?'✓ Подключение проверено · '+clock(result.checkedAt):'Токен сохранён в MyProxy')
+			status.textContent=message||(result?'✓ Подключение проверено · '+clock(result.checkedAt):'')
+			status.hidden=!status.textContent
 			details.append(make('strong','',c.keenetic),status)
 			body.append(details)
 			routerMenu(body,details,status)
@@ -3683,6 +3703,7 @@
 				const result=await api({op:'keenetic_store',...identity(c),url:url.value.trim(),credential:token.value.trim()})
 				token.value=''
 				db.rev=result.rev
+				deviceRequest=null
 				update(result.url)
 				show(result)
 			},'Проверяю HTTPS, токен и доступ к спискам…'),'mp-mainbtn')

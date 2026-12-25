@@ -356,7 +356,7 @@ def amnezia_admin(q):
 
 def probe_keenetic(access):
     # Pinning, TLS and parsing of external input run without root. Pass the
-    # token over stdin only. The worker emits counts or a fixed diagnostic.
+    # token over stdin only. Return counts and optional device details.
     user=pwd.getpwnam('myproxy')
     try:
         p=sp.run(['/usr/bin/python3','-B',str(BASE/'ingress.py'),'--keenetic-test'],
@@ -370,12 +370,16 @@ def probe_keenetic(access):
     data=json.loads(p.stdout)
     require(type(data) is dict,error)
     if 'error' in data:raise Reject(data['error'][:180])
+    device=I.ks_device_fields(data.pop('device',None))
     require(set(data)=={'lists','routes'} and all(type(n) is int and n>=0 for n in data.values()),error)
+    if device:data['device']=device
     return data
 
 # Serialize writes with panel edits, but leave the panel and routing watchdog
 # available during the periodic HTTPS check. No RCI commands come from the UI.
 _ks_status={}
+_ks_device_requests={}
+_ks_device_slots=threading.BoundedSemaphore(2)
 _ks_changed=threading.Event()
 _ks_writer=threading.Lock()
 # DNS progress is operational state, deliberately separate from routes.json.
@@ -384,6 +388,36 @@ _ks_requests={}
 _ks_results={}
 _ks_retry={}
 _ks_writing={}
+
+# Last known model and firmware are local to a particular router binding.
+# Never change the routing revision or include this cache in a transfer.
+def ks_device_path(ref):
+    require(T.valid_ref(ref),I.KS_BAD)
+    return N.ROOT/('keenetic-device-'+ref+'.json')
+
+def ks_device_binding(ref,record):
+    return I.ks_hash([ref,record['url'],record['box']])
+
+def ks_device_read(ref,record):
+    try:
+        data=json.loads(ks_device_path(ref).read_text())
+        if isinstance(data,dict) and data.get('binding')==ks_device_binding(ref,record):
+            return I.ks_device_fields(data)
+    except (OSError,ValueError,RecursionError):pass
+    return {}
+
+def ks_device_save(ref,record,info):
+    device=I.ks_device_fields(info)
+    if not device:return
+    _ks_device_requests.pop(ref,None)
+    prior=ks_device_read(ref,record)
+    if 'model' not in device or device['model']==prior.get('model'):
+        device=dict(prior,**device)
+    if device==prior:return
+    data=dict(device,binding=ks_device_binding(ref,record))
+    try:N.put(ks_device_path(ref),json.dumps(data,separators=(',',':'))+'\n')
+    except OSError:pass  # Optional metadata must never interrupt a sync.
+
 def ks_dns_path(ref):
     require(T.valid_ref(ref),I.KS_BAD)
     return N.ROOT/('keenetic-dns-'+ref+'.json')
@@ -584,6 +618,8 @@ def ks_status(st,ref):
     sync=record.get('sync',{})
     status=dict(auto=sync.get('auto',False),exclusive=sync.get('exclusive',True),hold=sync.get('hold',False),updated=sync.get('updated',0),
                 count=len(sync.get('parts',{})),pending=bool(sync.get('pending')))
+    device=ks_device_read(ref,record)
+    if device:status['device']=device
     last=_ks_status.get(ref)
     if not status['hold'] and last and last[0]==record['box']:
         if status['auto'] or last[1].get('ipError') or 'synced' in last[1]:status.update(last[1])
@@ -636,9 +672,11 @@ def ks_job(st,ref,address,clear):
 
 def ks_worker(job):
     user=pwd.getpwnam('myproxy')
-    # Leave the diagnostic and preview deadlines alone. A large apply
-    # has several independently verified writes, each with its own timeout.
+    # Allow one bounded FQDN read per distinct group in a DNS batch.
     timeout=95+job.get('batchTime',0)
+    if job.get('deviceOnly'):timeout=16
+    elif job.get('warm') and not job.get('inventory'):
+        timeout+=(len(job['warm'])-1)*I.KS_FQDN_TIMEOUT
     try:
         p=sp.run(['/usr/bin/python3','-B',str(BASE/'ingress.py'),'--keenetic-sync'],
                  cwd=str(BASE),user=user.pw_uid,group=user.pw_gid,extra_groups=(),
@@ -651,6 +689,35 @@ def ks_worker(job):
     require(isinstance(data,dict),I.KS_BAD)
     if 'error' in data:raise Reject(data['error'][:200])
     return data
+
+def ks_device(ref,current):
+    # Bootstrap clients connected before device information was available.
+    # Most cards already have the result from the last probe or sync.
+    with lock:
+        st=current()
+        record=st.get('keenetic',{}).get(ref)
+        require(record,I.KS_CHANGED)
+        device=ks_device_read(ref,record)
+        if device or record.get('sync',{}).get('hold'):return dict(device=device)
+        now=time.monotonic()
+        binding=ks_device_binding(ref,record)
+        last=_ks_device_requests.get(ref)
+        if last and last[0]==binding and last[1]>now:return dict(device={})
+        access=T.open_keenetic(st,ref)
+        if not _ks_device_slots.acquire(False):return dict(device={})
+        # Coalesce concurrent requests and back off briefly after failure.
+        pending=(binding,now+60)
+        _ks_device_requests[ref]=pending
+    try:
+        device=I.ks_device_fields(ks_worker(dict(access,deviceOnly=True)))
+        with lock:
+            fresh=current().get('keenetic',{}).get(ref)
+            require(fresh and ks_device_binding(ref,fresh)==binding,I.KS_CHANGED)
+            if _ks_device_requests.get(ref) is not pending:return dict(device=ks_device_read(ref,fresh))
+            ks_device_save(ref,fresh,device)
+            return dict(device=device)
+    finally:
+        _ks_device_slots.release()
 
 def ks_execute(q,current,background=False,queued=False):
     ref=q['ref']
@@ -702,6 +769,7 @@ def ks_commit(q,current,job,before,preview,background):
         st=current()
         record=st['keenetic'][ref]
         require(record==before,I.KS_CHANGED)
+        ks_device_save(ref,record,preview.get('device'))
         if 'ipError' in preview:
             _ks_status[ref]=(record['box'],dict(checked=int(time.time()),ipError=preview['ipError']))
         if q['op']=='keenetic_preview':
@@ -895,6 +963,7 @@ def manage_keenetic(q,queued=False):
                 N.read_peers().get(q['address'])==(q['previous'],ref),
                 'Клиент или настройки изменились. Откройте карточку заново.')
         return st
+    if op=='keenetic_device':return ks_device(ref,current)
     if op in ('keenetic_preview','keenetic_apply','keenetic_compare'):return ks_execute(q,current,queued=queued)
     with lock:
         st=current()
@@ -926,10 +995,13 @@ def manage_keenetic(q,queued=False):
             if op=='keenetic_forget':
                 require(q['confirm']==q['previous'],'Подтвердите удаление доступа Keenetic.')
                 _ks_status.pop(ref,None)
+                _ks_device_requests.pop(ref,None)
                 del st['keenetic'][ref]
                 if not st['keenetic']:st.pop('keenetic')
                 st['rev']+=1
                 N.save(st)
+                try:ks_device_path(ref).unlink(missing_ok=True)
+                except OSError:pass
                 _ks_results.pop(ref,None)
                 _ks_retry.pop(ref,None)
                 ks_dns_write(ref,None)
@@ -937,7 +1009,8 @@ def manage_keenetic(q,queued=False):
             access=T.open_keenetic(st,ref)
     # A failed or timed out check must never replace a working credential.
     # Never hold the routing lock while waiting on the remote router.
-    counts=probe_keenetic(access)
+    counts=probe_keenetic(access).copy()
+    device=counts.pop('device',None)
     with lock:
         st=current()
         if op=='keenetic_store':
@@ -947,6 +1020,8 @@ def manage_keenetic(q,queued=False):
             _ks_status.pop(ref,None)
             st['rev']+=1
             N.save(st)
+        _ks_device_requests.pop(ref,None)
+        ks_device_save(ref,st['keenetic'][ref],device)
         return dict(ok=True,url=access['url'],rev=st['rev'],checkedAt=int(time.time()),
                     status=ks_status(st,ref),**counts)
 
@@ -3207,6 +3282,7 @@ def run(q):
         job=_tg_test
         require(set(q)=={'op','id','rev'} and job and q['id']==job['id'],'Запустите проверку ещё раз.')
         return dict(result=job.get('result'))
+    if op=='keenetic_device':return manage_keenetic(q)
     if op=='keenetic_progress':
         require(I.keenetic_fields(q) and T.valid_ref(q['ref']),I.KS_BAD)
         with lock:

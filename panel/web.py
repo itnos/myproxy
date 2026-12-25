@@ -447,7 +447,7 @@ def manage():
     active=authorized(touch=False)
     q=request_object() if active else None
     # A visible dashboard must still time out when the administrator is away.
-    poll=isinstance(q,dict) and (q.get('op') in ('server_status','keenetic_progress','traffic','resources','telegram_result','session_check') or
+    poll=isinstance(q,dict) and (q.get('op') in ('server_status','keenetic_progress','keenetic_device','traffic','resources','telegram_result','session_check') or
                                  (q.get('op') in ('state','session_list','share_status') and q.get('background') is True))
     if not active or (not poll and not authorized()):
         res=err('Сеанс завершён. Войдите снова.',401)
@@ -857,7 +857,8 @@ def send_control(q):
           or q.get('op') in ('enroll','xray_sub')):return err(code=401)
     try:
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
-            s.settimeout({'server_status':6,'traffic':6,'resources':5,'xray_sub':8,'share_check':12,'enroll':80}.get(q['op'],440))
+            s.settimeout({'server_status':6,'traffic':6,'resources':5,'keenetic_device':22,
+                          'xray_sub':8,'share_check':12,'enroll':80}.get(q['op'],440))
             s.connect(SOCKET)
             s.sendall(json.dumps(q,ensure_ascii=False).encode()+b'\n')
             for field in ('password','credential','keyPass','source'):q.pop(field,None)

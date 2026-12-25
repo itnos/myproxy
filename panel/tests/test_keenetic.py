@@ -32,6 +32,7 @@ class Access(unittest.TestCase):
         probe=patch.object(C,'probe_keenetic',return_value=COUNTS)
         self.probe=probe.start()
         self.addCleanup(probe.stop)
+        self.addCleanup(C._ks_device_requests.clear)
     def save(self):
         return lab.request('keenetic_store',**self.first,url=URL+'/',credential=self.token)
     def forget(self):
@@ -87,6 +88,97 @@ class Access(unittest.TestCase):
         self.assertEqual(set(data),{'client','ok','checkedAt','lists','routes'})
         self.assertEqual((data['lists'],data['routes']),(2,1))
         self.assertNotIn(self.token,output.getvalue())
+    def test_device_is_read_only_cached_and_bound_to_current_token(self):
+        self.save()
+        original=N.CONF.read_bytes()
+        device=dict(model='Viva (KN-1910)',version='5.2.2')
+        def read():return lab.request('keenetic_device',**self.first)['device']
+        with patch.object(C,'ks_worker',return_value=dict(device,serial='private',token=self.token)) as worker, \
+             patch.object(N,'apply',side_effect=AssertionError('routing changed')), \
+             patch.object(C.time,'monotonic',return_value=100) as now:
+            with C.busy:
+                self.assertEqual(read(),device)
+            worker.assert_called_once_with(dict(self.access,deviceOnly=True))
+            path=C.ks_device_path(self.ref)
+            self.assertEqual(path.stat().st_mode&0o777,0o600)
+            self.assertEqual(set(json.loads(path.read_text())),{'binding','model','version'})
+            self.assertNotIn(self.token,path.read_text())
+            now.return_value=30*86400
+            C._ks_device_requests.clear()
+            self.assertEqual(read(),device)
+            self.assertEqual(self.state()['clients'][0]['keeneticSync']['device'],device)
+            worker.assert_called_once()
+            self.assertEqual(N.CONF.read_bytes(),original)
+            self.assertNotIn('Viva',lab.request('export',format='json')['archive'])
+            for invalid in (self.second,dict(self.first,previous='wrong'),dict(self.first,query='info')):
+                lab.rejected(lab.request,'keenetic_device',**invalid)
+            worker.assert_called_once()
+            self.probe.return_value=dict(COUNTS,device=dict(device,version='5.2.3'))
+            lab.request('keenetic_test',**self.first)
+            self.assertEqual(read()['version'],'5.2.3')
+            worker.assert_called_once()
+            self.probe.return_value=COUNTS
+            self.assertNotIn('device',self.save()['status'])
+            worker.return_value=dict(model='Giga (KN-1012)',version='5.2.2')
+            self.assertEqual(read()['model'],'Giga (KN-1012)')
+            self.assertEqual(worker.call_count,2)
+            self.forget()
+            self.assertFalse(path.exists())
+            lab.rejected(read)
+
+    def test_device_failures_do_not_overwrite_last_good_result_or_block_access(self):
+        info=dict(model='Viva (KN-1910)',version='5.2.2')
+        self.probe.return_value=dict(COUNTS,device=info)
+        self.assertEqual(self.save()['status']['device'],info)
+        before=N.CONF.read_bytes()
+        path=C.ks_device_path(self.ref)
+        self.probe.return_value=COUNTS
+        self.assertEqual(lab.request('keenetic_test',**self.first)['status']['device'],info)
+        self.probe.side_effect=C.Reject('Нет связи')
+        lab.rejected(lab.request,'keenetic_test',**self.first)
+        self.assertEqual(lab.request('keenetic_progress',**self.first)['status']['device'],info)
+        self.probe.side_effect=None
+        self.probe.return_value=dict(COUNTS,device=info)
+        with patch.object(N,'put',side_effect=OSError('full')) as put:
+            lab.request('keenetic_test',**self.first)
+            put.assert_not_called()
+            path.write_text('{')
+            self.assertNotIn('device',lab.request('keenetic_progress',**self.first)['status'])
+            self.assertTrue(lab.request('keenetic_test',**self.first)['ok'])
+            put.assert_called_once()
+        self.assertEqual(lab.request('keenetic_test',**self.first)['status']['device'],info)
+        self.assertEqual(N.CONF.read_bytes(),before)
+
+    def test_device_failure_and_late_response(self):
+        self.save()
+        before=N.CONF.read_bytes()
+        with patch.object(C,'ks_worker',side_effect=C.Reject('Timeout')) as worker:
+            lab.rejected(lab.request,'keenetic_device',**self.first)
+            self.assertFalse(lab.request('keenetic_device',**self.first)['device'])
+            worker.assert_called_once()
+        self.assertEqual(before,N.CONF.read_bytes())
+        self.assertTrue(lab.request('keenetic_test',**self.first)['ok'])
+        def replace(job):
+            self.assertFalse(C.busy.locked())
+            self.save()
+            return dict(model='Viva')
+        with patch.object(C,'ks_worker',side_effect=replace):
+            lab.rejected(lab.request,'keenetic_device',**self.first)
+        self.assertNotIn(self.ref,C._ks_device_requests)
+        self.assertNotIn('error',lab.request('keenetic_progress',**self.first)['status'])
+
+    def test_device_not_reused_for_restore_or_another_client(self):
+        info=dict(model='Viva (KN-1910)',version='5.2.2')
+        self.probe.return_value=dict(COUNTS,device=info)
+        self.save()
+        st=N.settings()
+        fresh=T.with_client_state(st,T.serial(st),[self.ref])
+        self.assertNotIn('device',C.ks_status(fresh,self.ref))
+        self.probe.return_value=COUNTS
+        lab.request('keenetic_store',**self.second,url=URL,credential=self.token)
+        self.assertNotIn('device',lab.request('keenetic_progress',**self.second)['status'])
+        self.assertEqual(lab.request('keenetic_progress',**self.first)['status']['device'],info)
+
     def test_failure_and_stale_owner(self):
         self.save()
         old=N.settings()
@@ -207,19 +299,43 @@ class Access(unittest.TestCase):
         self.assertEqual(self.probe.call_count,2)
     def test_browser_boundary(self):
         browser=W.app.test_client()
-        def post(**more):
+        def post(op='keenetic_test',**more):
             return browser.post('/api/manage',base_url=W.ORIGIN,headers={'Origin':W.ORIGIN,'X-MP':'1'},
-                                json=dict(self.first,op='keenetic_test',rev=1,**more))
+                                json=dict(self.first,op=op,rev=1,**more))
         with patch.object(W,'send_control',return_value=W.app.response_class('{}')) as send:
             self.assertEqual(post().status_code,401)
+            self.assertEqual(post('keenetic_device').status_code,401)
             with patch.object(W,'authorized',return_value=True):
                 self.assertEqual(post(url=URL).status_code,400)
                 self.assertEqual(post(credential=self.token).status_code,400)
+                self.assertEqual(post('keenetic_device',url=URL).status_code,400)
+                self.assertEqual(post('keenetic_device',query=['version']).status_code,400)
                 send.assert_not_called()
                 self.assertEqual(post().status_code,200)
                 send.assert_called_once()
+                send.reset_mock()
+                self.assertEqual(post('keenetic_device').status_code,200)
+                send.assert_called_once_with(dict(self.first,op='keenetic_device',rev=1))
 
 class Transport(unittest.TestCase):
+    def test_device_fields(self):
+        def read(**row):return I.keenetic_device([dict(show=dict(version=row))])
+        self.assertEqual(read(model='Giga (KN-1012)',device='Giga',hw_id='KN-1012',title='5.2.2',
+                              release='5.02.C.2.0-1',serial='ignore',ndw='private'),
+                         dict(model='Giga (KN-1012)',version='5.2.2'))
+        self.assertEqual(read(device='Viva',hw_id='KN-1910',release='5.02.C.2.0-1'),
+                         dict(model='Viva (KN-1910)',version='5.02.C.2.0-1'))
+        self.assertEqual(read(model='Viva',title='invalid'),dict(model='Viva'))
+        self.assertEqual(read(title='5.2 Beta 4'),dict(version='5.2 Beta 4'))
+        self.assertFalse(read(model='<b>Viva</b>',title='5.2.2\nsecret',release='5.'+'2'*100))
+        self.assertFalse(read(model={},title=[],serial='secret',hw_id='unknown'))
+        for reply in (None,[],{},[1],[{}],[dict(show=None)],[dict(show=dict(version=[]))],
+                      [dict(status='error',show=dict(version=dict(model='Viva')))]):
+            self.assertEqual(I.keenetic_device(reply),{})
+        def old_firmware(query):
+            if len(query)>2:raise I.DeviceBatchUnsupported('unsupported')
+            return REPLY
+        self.assertEqual(I.ks_with_device(old_firmware,[{},{}]),(REPLY,{}))
     def test_origin_and_data(self):
         self.assertEqual(I.keenetic_url('router.example.org:8443/'),URL)
         self.assertEqual(I.keenetic_url('https://TEST.example.org:443/'),'https://test.example.org')
@@ -246,6 +362,7 @@ class Transport(unittest.TestCase):
         class Router(http.server.BaseHTTPRequestHandler):
             preflight=401
             response=200
+            reject_version=False
             data=json.dumps(REPLY).encode()
             def log_message(self,*args):pass
             def do_GET(self):
@@ -262,6 +379,10 @@ class Transport(unittest.TestCase):
             def do_POST(self):
                 msg=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
                 events.append((self.path,self.headers.get('X-NDMA-TKN')==token,self.headers['Host'],msg))
+                if self.reject_version and msg[-1:]==I.KS_DEVICE_QUERY:
+                    self.send_response(500)
+                    self.end_headers()
+                    return
                 self.send_response(self.response)
                 self.send_header('Content-Type','application/json')
                 self.end_headers()
@@ -291,7 +412,25 @@ class Transport(unittest.TestCase):
                          patch.object(ssl,'create_default_context',return_value=client):
                         self.assertEqual(I.keenetic_probe(URL,token),COUNTS)
                         self.assertEqual(events,[('/rci/show/system',True),('/rci/',True,'router.example.org:8443',
-                            [{'show':{'rc':{'object-group':{'fqdn':{}}}}},{'show':{'rc':{'dns-proxy':{'route':{}}}}}])])
+                            [{'show':{'rc':{'object-group':{'fqdn':{}}}}},{'show':{'rc':{'dns-proxy':{'route':{}}}}},
+                             {'show':{'version':{}}}])])
+                        events.clear()
+                        Router.data=json.dumps([{'show':{'version':dict(
+                            model='Viva (KN-1910)',title='5.2.2',serial='omitted')}}]).encode()
+                        self.assertEqual(I.keenetic_worker(dict(url=URL,token=token,deviceOnly=True)),
+                                         dict(model='Viva (KN-1910)',version='5.2.2'))
+                        self.assertEqual(events,[('/rci/show/system',True),('/rci/',True,'router.example.org:8443',
+                            [{'show':{'version':{}}}])])
+                        Router.data=json.dumps(REPLY+json.loads(Router.data)).encode()
+                        self.assertEqual(I.keenetic_probe(URL,token),dict(COUNTS,device=dict(
+                            model='Viva (KN-1910)',version='5.2.2')))
+                        events.clear()
+                        Router.reject_version=True
+                        Router.data=json.dumps(REPLY).encode()
+                        self.assertEqual(I.keenetic_probe(URL,token),COUNTS)
+                        self.assertEqual(len(events),3)
+                        self.assertEqual(events[1][3],events[2][3]+I.KS_DEVICE_QUERY)
+                        Router.reject_version=False
                         events.clear()
                         data=dict(host='site.example',count=1,packetsize=84)
                         def diagnostic(call,*_):
@@ -311,10 +450,16 @@ class Transport(unittest.TestCase):
                             return response(conn)
                         Router.data=b'[{}]'
                         write=[{'object-group':{'fqdn':{'test':{'include':[dict(address='8.8.8.8')]}}}}]
+                        fqdn=[{'show':{'object-group':{'fqdn':{'group':'test'}}}}]
+                        events.clear()
                         with patch.object(http.client.HTTPSConnection,'getresponse',observe):
                             I.keenetic_session(URL,token,lambda call,*_:I.ks_write(call,write))
                             I.keenetic_session(URL,token,lambda call,*_:call([{'show':{'interface':{}}}]))
-                        self.assertEqual(deadlines,[5,I.KS_WRITE_TIMEOUT,5,5])
+                            I.keenetic_session(URL,token,lambda call,*_:call(fqdn))
+                        self.assertEqual(deadlines,[5,I.KS_WRITE_TIMEOUT,5,5,5,I.KS_FQDN_TIMEOUT])
+                        self.assertEqual([event[0] for event in events[1::2]],['/rci/','/rci/','/rci/?json=compact'])
+                        self.assertEqual(events[-1][1:],(True,'router.example.org:8443',fqdn))
+                        self.assertGreater(I.KS_FQDN_TIMEOUT,10)
                         self.assertGreater(I.KS_WRITE_TIMEOUT,24)
                         def lost(conn):
                             result=response(conn)
@@ -325,6 +470,8 @@ class Transport(unittest.TestCase):
                         with patch.object(http.client.HTTPSConnection,'getresponse',lost):
                             with self.assertRaisesRegex(I.Stop,'подтвердить запись'):
                                 I.keenetic_session(URL,token,lambda call,*_:I.ks_write(call,write))
+                            with self.assertRaisesRegex(I.Stop,'активные адреса'):
+                                I.keenetic_session(URL,token,lambda call,*_:call(fqdn))
                             with self.assertRaisesRegex(I.Stop,'Нет связи'):I.keenetic_probe(URL,token)
                         # A single read contains both views. At the instant
                         # of switching the running view includes both sets.

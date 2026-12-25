@@ -487,7 +487,7 @@ OUTBOUND_REPAIR={'outbound_locations':{'id'},'outbound_verify_ip':{'id'},
 KEENETIC_OPS={'keenetic_store':{'url','credential'},'keenetic_test':set(),'keenetic_forget':{'confirm'},
               'keenetic_preview':{'clear'},'keenetic_apply':{'clear','ticket','auto','exclusive'},
               'keenetic_start':{'ticket','auto','exclusive'},'keenetic_progress':set(),'keenetic_dns':set(),
-              'keenetic_pause':set(),'keenetic_compare':set()}
+              'keenetic_pause':set(),'keenetic_compare':set(),'keenetic_device':set()}
 
 def keenetic_fields(q):
     return set(q)=={'op','rev','ref','previous','address'}|KEENETIC_OPS[q['op']]
@@ -532,12 +532,57 @@ def keenetic_counts(reply):
 
 def keenetic_probe(url,token):
     def check(request,address,hostname):
-        return keenetic_counts(request([{'show':{'rc':{'object-group':{'fqdn':{}}}}},
-                                        {'show':{'rc':{'dns-proxy':{'route':{}}}}}]))
+        rows,device=ks_with_device(request,[{'show':{'rc':{'object-group':{'fqdn':{}}}}},
+                                            {'show':{'rc':{'dns-proxy':{'route':{}}}}}])
+        counts=keenetic_counts(rows)
+        if device:counts['device']=device
+        return counts
     return keenetic_session(url,token,check)
+
+KS_DEVICE_QUERY=[{'show':{'version':{}}}]
+KS_MODEL=r'[A-Za-z0-9][A-Za-z0-9 ._()+/-]{0,63}'
+KS_VERSION=r'[0-9]{1,2}\.[0-9][A-Za-z0-9 ._()+/-]{0,36}'
+
+def ks_device_fields(info):
+    if type(info) is not dict:return {}
+    return {k:info[k] for k,pattern in (('model',KS_MODEL),('version',KS_VERSION))
+            if isinstance(info.get(k),str) and re.fullmatch(pattern,info[k])}
+
+def keenetic_device(reply):
+    # show version also contains identifying information. Only the two
+    # display fields may leave the unprivileged worker.
+    if type(reply) is not list or len(reply)!=1:return {}
+    row=reply[0]
+    if not isinstance(row,dict) or row.get('error') or row.get('status')=='error':return {}
+    show=row.get('show')
+    data=show.get('version') if isinstance(show,dict) else None
+    if not isinstance(data,dict) or data.get('error') or data.get('status')=='error':return {}
+    def field(key,pattern):
+        value=data.get(key)
+        return value.strip() if isinstance(value,str) and re.fullmatch(pattern,value) else ''
+    model=field('model',KS_MODEL) or field('device',KS_MODEL)
+    code=field('hw_id',r'(?:KN|NC)-[0-9]{4}')
+    if code and code not in model:
+        model=(model+' ('+code+')') if model else code
+    version=field('title',KS_VERSION) or field('release',KS_VERSION)
+    return ks_device_fields(dict(model=model,version=version))
+
+class DeviceBatchUnsupported(Stop):pass
+
+def ks_with_device(call,query):
+    # Add one read to an existing RCI request. A router that rejects the
+    # extra command must still be usable with its original read-only query.
+    try:rows=call(query+KS_DEVICE_QUERY)
+    except DeviceBatchUnsupported:return call(query),{}
+    if type(rows) is not list or len(rows) not in (len(query),len(query)+1):
+        return call(query),{}
+    if len(rows)==len(query)+1:
+        return rows[:-1],keenetic_device(rows[-1:])
+    return rows,{}
 
 def keenetic_worker(job):
     def run(request,address,hostname):
+        if job.get('deviceOnly'):return keenetic_device(request(KS_DEVICE_QUERY))
         if 'warm' in job:return ks_warm(request,job)
         job['hosts']=sorted(set(job['hosts']+[hostname]))
         job['ips']=sorted(set(job['ips']+[address]))
@@ -578,29 +623,40 @@ def keenetic_session(url,token,operation):
         def request(query,*,ping=False):
             writing=not ping and isinstance(query,list) and any(
                 key in cmd for cmd in query for key in ('object-group','dns-proxy','system'))
+            # A busy Viva can fail to serialize the expanded FQDN table (RCI
+            # 0xcffd0212) before sending a single byte. Ask for compact JSON
+            # on these reads only. Keep ping and all writes on their own paths.
+            fqdn=not ping and not writing and isinstance(query,list) and len(query)==1 and (
+                'fqdn' in query[0].get('show',{}).get('object-group',{}))
+            path='/rci/tools/ping' if ping else '/rci/?json=compact' if fqdn else '/rci/'
             with closing(connect()) as c:
-                c.request('GET' if ping and query is None else 'POST','/rci/tools/ping' if ping else '/rci/',
+                c.request('GET' if ping and query is None else 'POST',path,
                           body=None if query is None else json.dumps(query).encode(),headers={
                     **headers,'Content-Type':'application/json','X-NDMA-TKN':token,
                     'Origin':target.geturl(),'Referer':target.geturl()+'/'})
                 # A confirmed connection can take longer to return a large
                 # snapshot or apply hundreds of records than to open TLS.
                 if writing:c.sock.settimeout(KS_WRITE_TIMEOUT)
+                elif fqdn:c.sock.settimeout(KS_FQDN_TIMEOUT)
                 elif query==KS_VIEW_QUERY:c.sock.settimeout(15)
                 try:return response(c,query,ping)
                 except (TimeoutError,ConnectionResetError,http.client.RemoteDisconnected,http.client.IncompleteRead):
                     if writing:raise WriteUnconfirmed('Keenetic не успел подтвердить запись. Часть изменений могла сохраниться. Проверьте синхронизацию в карточке клиента.') from None
+                    if fqdn:raise Stop('Keenetic не успел передать активные адреса списка.') from None
                     if query==KS_VIEW_QUERY:raise Stop('Keenetic не успел передать списки и маршруты. Повторите проверку позже.') from None
                     raise
         def response(c,query,ping):
             with c.getresponse() as r:
                 expect(r.status!=401,'Роутер отклонил токен. Проверьте его или создайте новый.')
                 expect(r.status!=403,'Роутер запретил доступ. Проверьте права токена и удалённый доступ.')
+                if r.status in (400,500) and isinstance(query,list) and len(query)>1 and query[-1:]==KS_DEVICE_QUERY:
+                    raise DeviceBatchUnsupported(KS_BAD)
                 expect(r.status==200 and r.getheader('Content-Encoding','identity').lower()=='identity',
                        'Не удалось получить ответ Keenetic. Проверьте адрес и права токена.')
                 # A full read includes both running and saved groups. During
                 # replacement the running view can also include the old set.
-                limit=32768 if ping else (KS_VIEW_BYTES if query==KS_VIEW_QUERY else 4*1024*1024)
+                limit=32768 if ping or query==KS_DEVICE_QUERY else (
+                    KS_VIEW_BYTES if query==KS_VIEW_QUERY else 4*1024*1024)
                 data=r.read(limit+1)
                 expect(len(data)<=limit and r.length in (None,0),'Получен слишком большой или неполный ответ Keenetic.')
                 return json.loads(data)
@@ -616,6 +672,7 @@ def keenetic_session(url,token,operation):
 # network access. The browser never supplies router commands, addresses or IDs.
 KS_LIMIT=300
 KS_WRITE_TIMEOUT=45
+KS_FQDN_TIMEOUT=25
 KS_WRITE_BATCH=2*KS_LIMIT
 KS_SAVED_PARTS=64
 # Record old and new IDs until routes have been checked and saved. Only
@@ -688,8 +745,13 @@ def ks_read(call):
         values.append(row)
     return tuple(values[:3]),tuple(values[3:])
 
-def ks_interface(call,job):
-    data=call([{'show':{'interface':{}}}])[0]['show']['interface']
+def ks_interface(call,job,device=None):
+    query=[{'show':{'interface':{}}}]
+    if device is not None:
+        rows,info=ks_with_device(call,query)
+        device.update(info)
+    else:rows=call(query)
+    data=rows[0]['show']['interface']
     rows=data.values() if isinstance(data,dict) else data
     matches=[]
     for item in rows:
@@ -838,12 +900,13 @@ def ks_warm(call,job):
             reply=call(None,ping=True)
     # Query the exact object-group for each name. A ping may time out, or the
     # diagnostic may have succeeded without the route learning an address.
-    keys=sorted({where[name] for name in names})
-    rows=call([{'show':{'object-group':{'fqdn':{'group':key}}}} for key in keys])
-    expect(type(rows) is list and len(rows)==len(keys),KS_CHANGED)
+    # One response per group, even if the batch spans several lists. Do
+    # not make the router build a combined table of all resolved addresses.
     found=set()
-    for key,row in zip(keys,rows):
-        groups=[g for p in row['show']['object-group']['fqdn']['policy']
+    for key in sorted({where[name] for name in names}):
+        rows=call([{'show':{'object-group':{'fqdn':{'group':key}}}}])
+        expect(type(rows) is list and len(rows)==1,KS_CHANGED)
+        groups=[g for p in rows[0]['show']['object-group']['fqdn']['policy']
                 for g in p['group'] if g.get('group-name')==key and g.get('enabled') is True]
         expect(groups,'Keenetic не подтвердил работу DNS-маршрута.')
         for group in groups:
@@ -1089,7 +1152,8 @@ def ks_totals(snapshot,parts):
     return totals
 
 def ks_sync(call,job):
-    interface,title=ks_interface(call,job)
+    device={} if not job.get('ticket') and not job.get('compare') else None
+    interface,title=ks_interface(call,job,device)
     pair=ks_read(call)
     if job.get('compare'):
         return ks_conflicts(job,pair[0])
@@ -1103,6 +1167,7 @@ def ks_sync(call,job):
                 report['alternate']=None
             else:report['alternate']={k:alternate[k] for k in ('parts','ticket','changed','exclusive')}
         result=dict(report=report,journal=journal)
+        if device:result['device']=device
         sync=job.get('sync')
         if sync and not sync['pending'] and not sync['hold']:
             result['synced']=ks_totals(pair[0],old)

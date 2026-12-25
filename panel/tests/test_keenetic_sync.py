@@ -34,7 +34,10 @@ class Router:
         self.reads=0
         self.lose=None
         self.before_write=None
+        self.version={}
     def call(self,cmds):
+        if cmds==[{'show':{'interface':{}}},{'show':{'version':{}}}]:
+            return self.call(cmds[:1])+[{'show':{'version':clone(self.version)}}]
         if cmds==[{'show':{'interface':{}}}]:
             return [{'show':{'interface':{'Wireguard1':clone(self.interface)}}}]
         if 'object-group' in cmds[0].get('show',{}):
@@ -137,6 +140,21 @@ class Sync(unittest.TestCase):
         self.assertEqual(self.router.rc[1][:len(r)],r)
         self.assertEqual(self.router.rc[2],p)
         self.assertEqual(self.router.rc,self.router.sc)
+    def test_device_refreshed_by_automatic_check_without_routing_changes(self):
+        self.router.version=dict(model='Viva (KN-1910)',title='5.2.2',serial='secret')
+        result=self.apply(auto=True)
+        self.assertEqual(result['status']['device'],dict(model='Viva (KN-1910)',version='5.2.2'))
+        before=N.CONF.read_bytes()
+        self.router.writes.clear()
+        self.router.version['title']='5.2.3'
+        C.ks_tick({})
+        self.assertEqual(lab.request('keenetic_progress',**self.first)['status']['device']['version'],'5.2.3')
+        self.router.version={}
+        C.ks_tick({})
+        self.assertEqual(lab.request('keenetic_progress',**self.first)['status']['device']['version'],'5.2.3')
+        self.assertFalse(self.router.writes)
+        self.assertEqual(N.CONF.read_bytes(),before)
+
     def test_preview_selects_exact_client_and_protects_manual(self):
         st=N.settings()
         plan=self.preview()
@@ -1202,6 +1220,34 @@ class Dns(unittest.TestCase):
         for names in (['unmanaged.example'],['1.1.1.1'],['9.9.9.0/24'],['user.example']*2,
                       ['shared.example','manual.example','user.example','router.example.org']):
             with self.assertRaises(I.Stop):I.ks_warm(call,dict(job,warm=names))
+    def test_large_fqdn_groups_are_checked_individually_without_writes(self):
+        d=N.settings()['domainRouting']
+        d['rules']=d['rules'][:1]
+        d['lists'][0]['domains']=[f's{i:03}.example' for i in range(323)]
+        self.change(d)
+        self.apply(auto=True)
+        self.router.writes.clear()
+        groups=self.router.managed()
+        first,second=sorted(groups)
+        self.assertEqual([len(groups[k]) for k in (first,second)],[300,23])
+        batch=[groups[second][0],groups[first][0],groups[second][1]]
+        job=dict(C.ks_job(N.settings(),self.ref,self.addr,False),warm=batch)
+        reads=[]
+        def call(commands,*,ping=False):
+            if ping:return dict(message=['done'])
+            if 'object-group' not in commands[0]['show']:return self.router.call(commands)
+            self.assertEqual(len(commands),1)
+            k=commands[0]['show']['object-group']['fqdn']['group']
+            reads.append(k)
+            # Even a name returned by a different group does not confirm a hit.
+            values=[batch[1],batch[2]] if k==first else [batch[0]]
+            entries=[dict(fqdn=v,ipv4=[dict(address='192.0.2.7')]) for v in values]
+            row={'group-name':k,'enabled':True,'entry':entries}
+            return [{'show':{'object-group':{'fqdn':{'policy':[{'group':[row]}]}}}}]
+        self.assertEqual(I.ks_warm(call,job),dict(confirmed=[True,True,False]))
+        self.assertEqual(reads,[first,second])
+        self.assertFalse(self.router.writes)
+        self.check_foreign()
     def test_stale_confirmation_never_writes(self):
         plan=self.preview()
         lab.request('keenetic_start',**self.first,auto=True,exclusive=True,ticket=plan['ticket'])

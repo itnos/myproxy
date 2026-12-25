@@ -835,6 +835,7 @@ html:has(#mpl-editor[open]){overflow:hidden}
 #mp-route-lab .mp-keenetic-help li::marker{color:var(--ac);font-weight:600}
 #mp-route-lab .mp-keenetic-help strong{color:var(--ink)}
 #mp-route-lab .mp-keenetic-info{border-radius:10px;padding:11px 13px;background:var(--mat);font-size:13px;min-width:0}
+#mp-route-lab .mp-keenetic-device{color:var(--soft);font-size:12.5px;margin-top:4px;overflow-wrap:anywhere;text-wrap:balance}
 #mp-route-lab .mp-keenetic-status{color:var(--soft);font-size:12px;margin-top:4px}
 #mp-route-lab .mp-keenetic-info small{text-wrap:balance}
 #mp-route-lab .mp-keenetic-totals{display:flex;align-items:center;gap:6px 18px;flex-wrap:wrap;margin:9px 0 0;padding-top:5px;border-top:1px solid var(--edge);color:var(--soft);font-variant-numeric:tabular-nums}
