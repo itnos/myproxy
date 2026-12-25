@@ -28,9 +28,10 @@ def load_lab(root):
     N.read_peers=read_peers
     def read(*args,**kwargs):
         if args[0]!='docker':return None
-        if args[3]=='sh':return current[0]['clientsTable']
-        if args[-1]=='allowed-ips':return T.cmd(*args,**kwargs)
-        if args[-1] in ('latest-handshakes','transfer'):return ''
+        if args[3:6]==('sh','-c',N._READ_PEERS):
+            allowed=T.cmd('docker','exec',N.CT,'awg','show',N.AWGIF,'allowed-ips',masked=True)
+            return current[0]['clientsTable']+'\0'+allowed+'\0ok'
+        if args[3:6]==('sh','-c',N._READ_STATS):return '\0'.join(['','0','','0'])
         raise AssertionError('unexpected call')
     N.cmd=read
     return current,active,events
@@ -178,7 +179,7 @@ def live_stats(root):
         assert read()['clientStats'] is None
         assert 'clientStats' not in request('server_status')
         assert 'clientStats' not in C.run(dict(op='server_status',rev=rev-1,includeClients=True))
-        with patch.object(N,'_peer_stats',side_effect=[{key:(80,120)},{key:(101,)}]):
+        with patch.object(N,'_peer_stats',return_value=({key:(80,120)},{key:(101,)})):
             meter.poll()
         meter.xray(ref,5,6,119)
         with patch.object(N,'_named_peers') as names,patch.object(meter,'poll') as poll,patch.object(N,'apply') as apply:

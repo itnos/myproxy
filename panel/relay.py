@@ -59,9 +59,9 @@ def ours():
             need(not d.is_symlink() and (d/'.owner').is_file() and (d/'.owner').read_text()==OWNER,'Not managed: '+str(d))
     for u in (UNIT,GUARD,CHECK_DOCKER):
         if u.exists(): need(not u.is_symlink() and u.read_text().startswith('# '+OWNER+'\n'),'Unit already used')
-def netinfo(name,inside=None):
+def netinfo(name,inside=None,*,timeout=35):
     need(re.fullmatch('[a-zA-Z0-9_.-]+',name) is not None,'Container name')
-    raw=cmd('docker','inspect','-f','{{.State.Pid}} {{json .NetworkSettings.Networks}} {{json .NetworkSettings.Ports}}',name)
+    raw=cmd('docker','inspect','-f','{{.State.Pid}} {{json .NetworkSettings.Networks}} {{json .NetworkSettings.Ports}}',name,timeout=timeout)
     pid,net,ports=raw.split(' ',2)
     need(int(pid)>0,'AWG container stopped')
     ports=[int(x.split('/')[0]) for x,v in json.loads(ports).items() if x.endswith('/udp') and v]
@@ -70,7 +70,7 @@ def netinfo(name,inside=None):
     paths=[]
     for key,v in json.loads(net).items():
         addr=str(ip.IPv4Address(v['IPAddress']))
-        via=json.loads(cmd('ip','-j','-4','route','get',addr))[0]
+        via=json.loads(cmd('ip','-j','-4','route','get',addr,timeout=timeout))[0]
         dev=via['dev']
         need('gateway' not in via and re.fullmatch('[A-Za-z0-9_.-]{1,15}',dev),'Docker interface')
         paths.append([dev,addr])

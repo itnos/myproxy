@@ -1,5 +1,5 @@
 #!/bin/bash
-# MyProxy v1.7.10. Only verified regular files are materialized.
+# MyProxy v1.7.11. Only verified regular files are materialized.
 set -euo pipefail
 umask 077
 if [[ ${1:-} != --check ]]; then export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; fi
@@ -59,7 +59,7 @@ fi
 trap 'mp_stop_timer; rm -rf -- "$dir"' EXIT
 cd "$dir"
 mp_stage 'Загружаю файлы MyProxy с GitHub и проверяю их целостность'
-archive='https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.7.10'
+archive='https://codeload.github.com/itnos/myproxy/tar.gz/refs/tags/v1.7.11'
 if command -v curl >/dev/null; then
   curl -q --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 --max-filesize 4194304 -fsSL "$archive" -o source.tar.gz
 else
@@ -71,7 +71,7 @@ import hashlib, pathlib, tarfile
 files={
   "exit_profile.py": "75ec3adf723ff54f3a4cedf64613f2dd57f4a10bca7dc599ea4ec7de8adf8301",
   "fetch_tools.py": "1ad53ccc0afe5bca332b51ac0a81e8862ff633092fdba4d5038636efbf0ba29c",
-  "relay.py": "6f969eaf890b097c634b0ff60001a2d7c91e77ed6e4961d727816890b47a5e10",
+  "relay.py": "ce189a4fa09fb789b5ce530b5c959d82cd3fcca3aa299c90bd10cecad20f0bba",
   "reverse_exit.py": "bc76d2cb6467ae639e775a90f984a406b7f220199641ed0e485a1923bb080f89"
 }
 with tarfile.open('source.tar.gz','r:gz') as arc:
@@ -86,7 +86,7 @@ with tarfile.open('source.tar.gz','r:gz') as arc:
         path.parent.mkdir(parents=True,exist_ok=True)
         path.write_bytes(data)
 if files:raise SystemExit('Missing files: '+str(list(files)))
-print('PASS MyProxy v1.7.10 SHA-256')
+print('PASS MyProxy v1.7.11 SHA-256')
 PY
 mp_stop_timer
 if [[ ${1:-} = --check ]]; then exit 0; fi

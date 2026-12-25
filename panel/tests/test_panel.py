@@ -40,6 +40,18 @@ def test_sessions():
         assert all(part in cookie for part in ('Max-Age=604800','Secure','HttpOnly','SameSite=Strict','Path=/'))
         assert path.stat().st_mode&0o777==0o600 and raw.encode() not in path.read_bytes()
         assert pw.encode() not in path.read_bytes() and W.read()['hash'].encode() not in path.read_bytes()
+        # On reopening the login page WebKit can send Origin: null despite
+        # the cookie. Preserve the server check and fix the request policy.
+        script=(W.STATIC/'studio.js').read_text()
+        resume=script[script.index('async function resume()'):script.index('function show()')]
+        assert "referrerPolicy:'strict-origin'" in resume and "op:'session_resume'" in resume
+        for origin in ('null','https://other.example.org'):
+            assert first.post('/api/manage',base_url=host,json=dict(op='session_resume'),
+                              headers={'Origin':origin,'X-MP':'1'}).status_code==403
+        for address in ('198.51.100.1','2001:db8::1','192.0.2.23'):
+            reply=call(first,'session_resume',ip=address)
+            assert reply.status_code==200 and 'Set-Cookie' not in reply.headers
+            assert reply.headers['X-MP-Session-TTL']=='604800' and stored_sessions()[0]['ip']==address
         assert login(second,False,ip='192.0.2.24',ua='(iPhone) Version/18 Safari/604.1').status_code==200
         assert 'Max-Age' not in login(third,False,origin=W.ORIGIN).headers['Set-Cookie']
         W.sessions.clear()

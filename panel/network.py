@@ -326,9 +326,26 @@ def with_exit(st,ref,key):
     if pins and 'exitProfiles' not in st:st=dict(st,exitProfiles=exit_profiles(st))
     return dict(st,clientExits=pins)
 
+# One container invocation per fresh snapshot. No cached assignments between
+# routing passes. A literal NUL cannot occur in JSON or the awg text output.
+_READ_PEERS=r'''set -e
+if test -s "$1"; then cat "$1"; else printf '[]'; fi
+printf '\000'
+awg show "$2" allowed-ips
+printf '\000ok'
+'''
+
+def _peer_table():
+    data=cmd('docker','exec',CT,'sh','-c',_READ_PEERS,'read',FOLDER+'/clientsTable',AWGIF,masked=True)
+    need(data.count('\0')==2 and data.endswith('\0ok'),'Incomplete Amnezia client list')
+    table,allowed,_=data.split('\0')
+    return json.loads(table),allowed.strip()
+
 def _named_peers():
-    rows=json.loads(cmd('docker','exec',CT,'sh','-c','if test -s "$1"; then cat "$1"; else echo "[]"; fi','read',FOLDER+'/clientsTable',masked=True))
-    allowed=cmd('docker','exec',CT,'awg','show',AWGIF,'allowed-ips',masked=True)
+    rows,allowed=_peer_table()
+    # A writer may temporarily truncate the table while peers are still up.
+    # Re-read both sources once. Never reuse a previous assignment.
+    if rows==[] and allowed:rows,allowed=_peer_table()
     addr={}
     for line in allowed.splitlines():
         pub,*rest=line.split()
@@ -346,12 +363,7 @@ def _ref(key):
     return hashlib.sha256(key.encode()).hexdigest()[:24]
 def read_peers():
     return {addr:(name,_ref(key)) for addr,(name,key) in _named_peers().items()}
-def _peer_stats(field,count):
-    # Never request 'dump': it also contains private and preshared keys.
-    try:
-        text=cmd('docker','exec',CT,'awg','show',AWGIF,field,masked=True,soft=True,timeout=3)
-    except (OSError,subprocess.TimeoutExpired,UnicodeError):
-        return {}
+def _parse_stats(text,count):
     result={}
     for line in (text or '').splitlines():
         parts=line.split()
@@ -359,6 +371,34 @@ def _peer_stats(field,count):
             continue
         result[parts[0]]=tuple(map(int,parts[1:]))
     return result
+
+# Only the two public counters. Do not use "dump" (it includes private keys).
+# Keep the exit status of each read so one failed counter cannot erase another.
+_READ_STATS=r'''awg show "$1" transfer
+printf '\000%s\000' "$?"
+awg show "$1" latest-handshakes
+printf '\000%s' "$?"'''
+
+def _peer_stats():
+    # Keep the old budget of up to 3 s per field. If the combined read
+    # stalls, use only a completed first frame and retry the second alone.
+    try:
+        data=cmd('docker','exec',CT,'sh','-c',_READ_STATS,'stats',AWGIF,masked=True,soft=True,timeout=3)
+    except subprocess.TimeoutExpired as exc:
+        data=exc.stdout
+        if isinstance(data,bytes):data=data.decode('ascii','replace')
+    except (OSError,UnicodeError):
+        data=None
+    fields=(data or '').split('\0')
+    if len(fields)>4:return {},{}
+    traffic=_parse_stats(fields[0],2) if len(fields)>=3 and fields[1]=='0' else {}
+    if len(fields)==4 and fields[3].isdigit():
+        return traffic,_parse_stats(fields[2],1) if fields[3]=='0' else {}
+    try:
+        times=cmd('docker','exec',CT,'awg','show',AWGIF,'latest-handshakes',masked=True,soft=True,timeout=3)
+    except (OSError,subprocess.TimeoutExpired,UnicodeError):
+        times=None
+    return traffic,_parse_stats(times,1)
 # Stored per Amnezia public-key reference. Only byte counts, timestamps and
 # the last raw AWG counters survive restart. No addresses or flow history.
 class ClientUsage:
@@ -443,8 +483,7 @@ class ClientUsage:
         # arrive out of order and be mistaken for a reset.
         with self.sample:
             paths=history.plain if history is not None else None
-            traffic=_peer_stats('transfer',2)
-            times=_peer_stats('latest-handshakes',1)
+            traffic,times=_peer_stats()
             measured={}
             for key in traffic.keys()|times.keys():
                 ref=_ref(key)
@@ -743,8 +782,8 @@ def client_rows(st):
                          entry=st.get('clientEntries',{}).get(ref),
                          **usage.describe(ref,key in traffic,last,ref not in missing)))
     return rows
-def namespace():
-    pid,paths,port=R.netinfo(CT,INSIDE)
+def namespace(*,timeout=35):
+    pid,paths,port=R.netinfo(CT,INSIDE,timeout=timeout)
     return pid,['nsenter','-t',str(pid),'-n'],paths,port
 def exit_off(st,n):
     return st.get('nodes',{}).get(str(n),{}).get('disabled') is True
@@ -1037,6 +1076,10 @@ class ExitHealth:
             prior=old['recovering_from'] if old else 0
             if good and (not confirmed or stable>=RETURN_SECONDS):prior=0
             elif good and old:prior=max(prior,down_seconds(old),1 if not old['good'] else 0)
+            elif old and not continuous:
+                # Keep the previously confirmed outage across a gap without
+                # counting any unobserved time towards a longer threshold.
+                prior=max(prior,down_seconds(old))
             self.rows[n]=dict(key=key,at=now,good=good,confirmed=confirmed or good,since=since,recovering_from=prior,
                               tunnel_down=tunnel_down and not good,
                               ip=external or (old and old['ip']))
@@ -1307,8 +1350,8 @@ def tunnel_unreachable(n):
     return probe.returncode==1
 
 _TUNNEL_DOWN=object()
-def probe_exit(n,row):
-    try:return external_ip(n,None if row.get('imported') else row['ip'])
+def probe_exit(n,row,*,netns=None):
+    try:return external_ip(n,None if row.get('imported') else row['ip'],netns=netns)
     except DomainError:
         # Probe the tunnel itself only after a failed Internet check. Never
         # start probes from UI polling, on a stopped service or a broken bridge.
@@ -1318,19 +1361,49 @@ def probe_exit(n,row):
             return _TUNNEL_DOWN
         return None
 
+class _LookupFailed(Exception):pass
+_NOT_MEASURED=object()
+_PROBE_ERRORS=(RuntimeError,OSError,subprocess.TimeoutExpired,ValueError,TypeError,IndexError,KeyError,AttributeError)
+
+def _probe_namespace():
+    # Only the health check has a short timeout. Failure to identify the
+    # local container tells us nothing about the remote endpoint.
+    try:return tuple(namespace(timeout=3)[1])
+    except _PROBE_ERRORS as exc:raise _LookupFailed from exc
+
+def _exit_batch():
+    # One bounded container lookup per group. If Docker itself is unavailable,
+    # skip this sample rather than spawning one more inspect per exit.
+    lock=threading.Lock()
+    attempted=False
+    shared=None
+    def probe(n,row):
+        nonlocal attempted,shared
+        if not n:return probe_exit(n,row)
+        if not lock.acquire(timeout=3):raise _LookupFailed
+        try:
+            if not attempted:
+                attempted=True
+                shared=_probe_namespace()
+            if shared is None:raise _LookupFailed
+        finally:lock.release()
+        return probe_exit(n,row,netns=shared)
+    return probe
+
 def watch_exits():
-    _watch(health,checked_exits,probe_exit)
+    _watch(health,checked_exits,probe=None)
 
 def watch_dns():
     _watch(dns_health,dns_nodes,lambda n,row:dns_probe(n))
 
 def _watch(tracker,select_nodes,probe):
     from concurrent.futures import ThreadPoolExecutor,as_completed,TimeoutError as BatchTimeout
-    def check(n,row):
+    def check(n,row,run):
         try:
             if tracker is health and n and not (Path('/sys/class/net')/a(n)).exists():return None
             if (tracker is dns_health or row.get('imported')) and not (Path('/sys/class/net')/ifname(n)).exists():return None
-            return probe(n,row)
+            return run(n,row)
+        except _LookupFailed:return _NOT_MEASURED
         except Exception:return None
     due={}
     batch={}
@@ -1361,10 +1434,12 @@ def _watch(tracker,select_nodes,probe):
                     healthy=previous and previous['good'] and previous['key']==key
                     todo.append((not healthy,0 if fresh else due[n][1],n,key,generation,previous))
                 free=limit-len(batch)
+                run=probe
                 for _,_,n,key,generation,previous in sorted(todo)[:free]:
+                    if run is None:run=_exit_batch()
                     row=nodes[n]
                     scheduled=due[n]=(key,now+CHECK_SECONDS,generation)
-                    batch[pool.submit(check,n,row)]=(n,row,previous,scheduled)
+                    batch[pool.submit(check,n,row,run)]=(n,row,previous,scheduled)
                 for future in as_completed(tuple(batch),timeout=1):
                     n,row,previous,scheduled=batch.pop(future)
                     if due.get(n)!=scheduled:continue
@@ -1376,6 +1451,9 @@ def _watch(tracker,select_nodes,probe):
                         # За время проверки сервер могли выключить и включить
                         # снова или уже получить более свежий ответ вручную.
                         if generation!=tracker.generation[n] or tracker.rows.get(n) is not previous:continue
+                        if result is _NOT_MEASURED:
+                            due[n]=(key,min(next_at,time.monotonic()+START_RETRY),generation)
+                            continue
                         if result is _TUNNEL_DOWN:
                             result=None
                             tracker.record(n,row,None,tunnel_down=True)
@@ -1394,13 +1472,22 @@ def _watch(tracker,select_nodes,probe):
 
 
 
-def external_ip(n,want=None):
+def external_ip(n,want=None,*,netns=None):
     # Check the very same veth -> guarded tunnel used by the clients.
-    ns=namespace()[1] if n else []
+    ns=(netns or namespace()[1]) if n else []
     source=stub(n) if n else ifname(0)
     if n:
-        path=json.loads(cmd(*ns,'ip','-j','-4','route','get','1.1.1.1','from',source))[0]
-        need(path.get('dev')==b(n),'Unexpected path')
+        def verify_path(context):
+            path=json.loads(cmd(*context,'ip','-j','-4','route','get','1.1.1.1','from',source,
+                                timeout=3 if netns is not None else 35))[0]
+            need(path.get('dev')==b(n),'Unexpected path')
+        try:verify_path(ns)
+        except _PROBE_ERRORS:
+            # The container may have restarted since the shared lookup.
+            # Repeat the guard on a fresh namespace before any Internet test.
+            if netns is None:raise
+            ns=_probe_namespace()
+            verify_path(ns)
     for url in ('https://1.1.1.1/cdn-cgi/trace','https://api.ipify.org'):
         raw=cmd(*ns,'curl','-q','--noproxy','*','--interface',source,'--connect-timeout','2',
                 '--user-agent','MyProxy-Health/1','--max-time','4','--max-filesize','4096','-4fsS',url,timeout=6,soft=True)

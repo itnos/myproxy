@@ -470,6 +470,21 @@ def interrupted_observations():
         assert tick(280,{1:True,2:True})==2
         assert tick(340,{1:True,2:True})==2
         assert tick(400,{1:True,2:True})==1
+        # Ten minutes of confirmed failure, then a missing local measurement.
+        # An unobserved interval cannot erase the failure or extend its length.
+        for t in range(430,1031,30):
+            assert tick(t,{1:False,2:True})==(1 if t<490 else 2)
+        first=cfg['nodes']['1']
+        assert N.health.read(1,first)[0]=='down'
+        assert tick(1130,{2:True})==2 and N.health.read(1,first)[0]=='stale'
+        live=N.observed(N.health,{1,2},cfg)
+        assert 1 not in live['samples'] and 1 not in live['held']
+        assert tick(1150,{1:False,2:True})==2
+        assert N.health.read(1,first,600)[0]=='down'
+        assert N.health.read(1,first,660)[0]=='checking'
+        assert tick(1180,{1:True,2:True})==2 and N.health.read(1,first)[0]=='recovering'
+        assert tick(1240,{1:True,2:True})==2
+        assert tick(1300,{1:True,2:True})==1 and N.health.read(1,first)[0]=='up'
     print('PASS старый успешный замер держит только действующее назначение, пропуск не ускоряет возврат')
 
 def port_conflict():
@@ -691,6 +706,134 @@ def background():
     assert results==[True] and len(tracker.rows)==18,(results,len(tracker.rows))
     print('PASS повтор через 6 секунд, защита от запоздалых проверок и независимость быстрых выходов')
 
+
+def health_waves():
+    # Real worker pool, deterministic time and simulated namespace/PID changes.
+    class Done(Exception):pass
+    now=[0]
+    tracker=N.ExitHealth(lambda:now[0])
+    nodes={str(n):dict(ip='8.8.4.'+str(n)) for n in range(1,11)}
+    nodes['11']=dict(ip='8.8.4.11',disabled=True)
+    inspections=[]
+    visits={n:[] for n in range(1,11)}
+    def tick(seconds):
+        now[0]+=seconds
+        if now[0]>90:raise Done
+    def namespace(*,timeout=3):
+        assert timeout==3
+        inspections.append(now[0])
+        pid=500+now[0]
+        return pid,['nsenter','-t',str(pid),'-n'],[],12345
+    def run(*args,**opts):
+        assert args[:4]==('nsenter','-t',str(500+now[0]),'-n')
+        if args[4]=='ip':
+            n=int(args[-1].split('.')[2])
+            assert args[-2:]==('from',N.stub(n))
+            visits[n].append((now[0],'route'))
+            return json.dumps([dict(dev=N.b(n))])
+        assert args[4]=='curl'
+        src=args[args.index('--interface')+1]
+        n=int(src.split('.')[2])
+        assert src==N.stub(n)
+        visits[n].append((now[0],'curl'))
+        return 'ip='+nodes[str(n)]['ip']
+    with patch.object(N,'settings',return_value=dict(nodes=nodes)),patch.object(N,'health',tracker),\
+         patch.object(Path,'exists',return_value=True),patch.object(N.time,'monotonic',tracker.clock),\
+         patch.object(N.time,'sleep',side_effect=tick),patch.object(N,'cmd',side_effect=run),\
+         patch.object(N,'namespace',side_effect=namespace):
+        try:N.watch_exits()
+        except Done:pass
+    assert 11 not in tracker.rows
+    assert inspections==[0,30,60,90],inspections
+    for n,events in visits.items():
+        assert tracker.read(n,nodes[str(n)])==('up',nodes[str(n)]['ip'])
+        times=[at for at,kind in events if kind=='curl']
+        assert times==inspections
+        assert events==[(at,kind) for at in times for kind in ('route','curl')]
+    # A failed lookup is shared only in this group. The next one rechecks.
+    probe=N._exit_batch()
+    with patch.object(N,'namespace',side_effect=[RuntimeError('stopped'),namespace(),namespace()]) as inspect,\
+         patch.object(N,'cmd',return_value='[{"dev":"other"}]') as cmd:
+        for n in (1,2):
+            try:probe(n,nodes[str(n)])
+            except N._LookupFailed:pass
+            else:raise AssertionError('expected lookup failure')
+        assert inspect.call_count==1 and not cmd.called
+        try:N._exit_batch()(2,nodes['2'])
+        except RuntimeError:pass
+        else:raise AssertionError('route check skipped')
+        assert inspect.call_count==3 and cmd.call_count==2 and all('ip' in c.args for c in cmd.call_args_list)
+    # A container replaced between inspect and the path check must be
+    # rediscovered. Never run curl on the old PID or an unchecked path.
+    with patch.object(N,'namespace',side_effect=[(0,['old']),(1,['new'])]) as inspect,\
+         patch.object(N,'cmd',side_effect=[RuntimeError('gone'),json.dumps([dict(dev=N.b(1))]),'ip=8.8.4.1']) as cmd:
+        assert N._exit_batch()(1,nodes['1'])=='8.8.4.1'
+        assert [c.args[:2] for c in cmd.call_args_list]==[('old','ip'),('new','ip'),('new','curl')]
+        assert inspect.call_count==2
+    with patch.object(N,'namespace') as inspect,patch.object(N,'cmd',return_value='ip=8.8.4.1'):
+        assert N._exit_batch()(0,nodes['1'])=='8.8.4.1'
+        inspect.assert_not_called()
+    print('PASS per-exit route and IP checks, unchanged cadence, fresh namespace per round and bounded retry')
+
+def health_errors():
+    class Done(Exception):pass
+    nodes={str(n):dict(ip='8.8.4.'+str(n)) for n in range(1,4)}
+    # A slow Docker lookup leaves the native exit independent.
+    from concurrent.futures import ThreadPoolExecutor
+    entered=N.threading.Event()
+    release=N.threading.Event()
+    def blocked(*,timeout):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(4)
+        return 123,['ns'],[],12345
+    probe=N._exit_batch()
+    with patch.object(N,'namespace',side_effect=blocked),\
+         patch.object(N,'external_ip',side_effect=lambda n,want,**kw:want),ThreadPoolExecutor(2) as pool:
+        first=pool.submit(probe,1,nodes['1'])
+        try:
+            assert entered.wait(2)
+            assert pool.submit(probe,0,nodes['2']).result(timeout=2)==nodes['2']['ip']
+        finally:release.set()
+        assert first.result(timeout=2)==nodes['1']['ip']
+    # A broken local inspector must not confirm an outage. Stale samples
+    # keep their original timestamp until a real check succeeds.
+    for local in (True,False):
+        now=[0]
+        tracker=N.ExitHealth(lambda:now[0])
+        checks=[]
+        lookups=[]
+        observations={}
+        def lookup(*,timeout):
+            assert timeout==3
+            lookups.append(now[0])
+            if local and 0<now[0]<102:raise N.subprocess.TimeoutExpired('inspect',timeout)
+            return 123,['ns'],[],12345
+        def external(n,want,**kw):
+            checks.append((now[0],n))
+            if not local and now[0] and n<=2:raise N.DomainError('exit offline')
+            return want
+        def tick(seconds):
+            observations[now[0]]=[(tracker.read(n,nodes[str(n)])[0],tracker.rows[n]['at']) for n in (1,2,3)]
+            now[0]+=seconds
+            if now[0]>102:raise Done
+        with patch.object(N,'settings',return_value=dict(nodes=nodes)),patch.object(N,'health',tracker),\
+             patch.object(N.time,'monotonic',tracker.clock),patch.object(N.time,'sleep',side_effect=tick),\
+             patch.object(Path,'exists',return_value=True),patch.object(N,'namespace',side_effect=lookup),\
+             patch.object(N,'external_ip',side_effect=external):
+            try:N.watch_exits()
+            except Done:pass
+        if local:
+            assert lookups==[0,*range(30,103,6)],lookups
+            assert observations[90]==[('up',0)]*3 and observations[96]==[('stale',0)]*3
+            assert observations[102]==[('up',102)]*3
+            assert sorted(checks)==[(t,n) for t in (0,102) for n in (1,2,3)]
+        else:
+            assert lookups==[0,30,60,90]
+            assert observations[60]==[('checking',60)]*2+[('up',60)]
+            assert observations[90]==[('down',90)]*2+[('up',90)]
+            assert sorted(checks)==[(t,n) for t in (0,30,60,90) for n in (1,2,3)]
+    print('PASS slow inspector, missing local measurements, retry, stale status and simultaneous real outages')
 
 def counters():
     node=st['nodes']['1']
@@ -1008,7 +1151,7 @@ if __name__=='__main__':
     isolated_failures()
     with tempfile.TemporaryDirectory() as tmp:monitor_recovery(Path(tmp))
     direct_reserve()
-    priority();counters();background()
+    priority();counters();background();health_waves();health_errors()
     with tempfile.TemporaryDirectory() as tmp:startup(Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:tunnel_status(Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:server_status(Path(tmp))

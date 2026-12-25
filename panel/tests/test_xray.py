@@ -290,7 +290,7 @@ def statistics(root):
     peers={'10.8.1.2':('CZ-Alex',key),'10.8.1.3':('CZ-Alex',other)}
     traffic={key:(30,200),other:(0,0)}
     handshake={key:(100,),other:(0,)}
-    def stats(field,n):return traffic if field=='transfer' else handshake
+    def stats():return traffic,handshake
     def clients():return N.client_rows(dict(rules={'CZ':'3'},default=None))
     with patch.object(N,'usage',N.ClientUsage(store)),patch.object(N,'_named_peers',return_value=peers),patch.object(N,'_peer_stats',stats):
         meter.events(event(b'1',first.encode(),90,3,7)+event(b'2',shared.encode(),112,5,10))

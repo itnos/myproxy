@@ -319,23 +319,46 @@
     }
     return j
   }
+  let resumeInterrupted=false
+  async function resume() {
+    if(changing||el('login').hidden||el('enter').disabled)return
+    const id=++attempt
+    resumeInterrupted=false
+    // WebKit applies the document's no-referrer policy to this POST and
+    // sends Origin: null. Use the same policy as the password login.
+    for(const limit of [4000,8500]){
+      const request=new AbortController()
+      const timer=setTimeout(()=>request.abort(),limit)
+      try{
+        const r=await fetch('/api/manage',{method:'POST',mode:'same-origin',referrerPolicy:'strict-origin',
+          redirect:'error',signal:request.signal,headers:{'Content-Type':'application/json','X-MP':'1'},
+          body:JSON.stringify({op:'session_resume'})})
+        if(id!==attempt)return
+        if(r.status===401){
+          clearHint()
+          el('password').focus()
+          return
+        }
+        if(r.ok&&(await r.json())?.ok===true){
+          if(id===attempt)location.replace('/private/admin.html')
+          return
+        }
+        if(r.status<500)break
+      }catch{}finally{clearTimeout(timer)}
+      if(id!==attempt)return
+    }
+    if(id===attempt){
+      resumeInterrupted=true
+      notice('error','Не удалось проверить сохранённый сеанс. Откройте вход ещё раз.')
+    }
+  }
   function show() {
     el('art').hidden=true
     el('login').hidden=false
     state.art=false
     window.scrollTo(0,0)
-    el('password').focus()
     // Only check on explicit entry. The public home page stays public.
-    const id=++attempt,request=new AbortController()
-    const timer=setTimeout(()=>request.abort(),4000)
-    fetch('/api/manage',{method:'POST',mode:'same-origin',redirect:'error',signal:request.signal,
-      headers:{'Content-Type':'application/json','X-MP':'1'},body:JSON.stringify({op:'session_resume'})})
-      .then(r=>{
-        if(r.status===401)clearHint()
-        return r.ok?r.json():null
-      }).then(data=>{
-        if(id===attempt&&data?.ok===true)location.replace('/private/admin.html')
-      }).catch(()=>{}).finally(()=>clearTimeout(timer))
+    resume()
   }
   const rememberInfo=el('remember-info')
   if(rememberInfo){
@@ -345,10 +368,18 @@
   el('entrance').onclick=show
   el('close').onclick=()=>{attempt++;location.replace('/')}
   if(loginOnOpen)show()
+  function retryResume(){
+    if(!resumeInterrupted||changing||el('password').value||el('login').hidden)return
+    notice('error','')
+    resume()
+  }
+  window.addEventListener('online',retryResume)
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)retryResume()})
   window.addEventListener('hashchange',()=>{
     if(location.hash!=='#login')return
     history.replaceState(null,'','/')
     if(el('login').hidden)show()
+    else retryResume()
   })
   function changeMode(on) {
     changing=on
@@ -367,6 +398,7 @@
     e.preventDefault()
     if(el('enter').disabled)return
     attempt++
+    resumeInterrupted=false
     notice('error','')
     const pass=el('password').value
     if(changing && pass!==el('repeat').value) return notice('error','Пароли не совпадают.')
