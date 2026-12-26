@@ -4,7 +4,7 @@
 
 MyProxy помогает выбрать выходной сервер для каждого клиента VPN, сайта или IP-адреса.
 
-На входном сервере с AmneziaWG откройте Bash от `root`. Выберите одну команду. Обе используют последний стабильный выпуск.
+Выполните нужную команду в Bash от `root` на входном сервере с AmneziaWG. Обе команды загружают последний стабильный выпуск.
 
 <a name="шаг-2-установите-myproxy-на-первый-сервер"></a>
 
@@ -26,7 +26,7 @@ bash <(wget -nv -O- https://github.com/itnos/myproxy/releases/latest/download/se
 bash <(wget -nv -O- https://github.com/itnos/myproxy/releases/latest/download/setup.sh) --update
 ```
 
-Из браузера нажмите оранжевую кнопку **Обновить MyProxy** вверху панели.
+В браузере нажмите [**Обновить MyProxy**](docs/update.md#из-панели) вверху панели.
 
 [Как обновить и проверить версию](docs/update.md) · [Сделать резервную копию](docs/backup.md#скачать-копию)
 
