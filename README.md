@@ -21,17 +21,17 @@ MyProxy позволяет выбирать выходной сервер для
 
 ## Шаг 2. Установите MyProxy на первый сервер
 
-Войдите как `root` в консоль первого сервера. Скопируйте строку целиком и нажмите Enter.
+Откройте Bash на первом сервере от имени `root` и выполните команду.
 
 ```bash
-(set -eu; umask 077; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; wget --https-only -nv -T 30 -t 3 -O "$f" https://github.com/itnos/myproxy/releases/latest/download/setup.sh || exit 1; bash "$f")
+bash <(wget -nv -O- https://github.com/itnos/myproxy/releases/latest/download/setup.sh)
 ```
 
 Команда всегда скачивает [скрипт запуска](https://github.com/itnos/myproxy/releases/latest/download/setup.sh) из последнего стабильного выпуска (Latest). Скрипт загрузит установщик того же выпуска и сверит его контрольную сумму. Тот найдёт AmneziaWG, установит недостающие программы, проверит порты и настроит сайт. Если AmneziaWG не найдена или место для сайта занято, он остановится и подскажет, что делать. Установленные сайты он не отключает.
 
 После загрузки начнутся девять этапов установки. На долгих этапах каждые 10 секунд появится строка вроде `2/9 · Устанавливаю программы для сайта и сертификата · прошло 00:30`. Это время с начала текущего этапа. В конце вы увидите общее время установки.
 
-**Если нет wget**, но есть `curl`, замените `wget --https-only -nv -T 30 -t 3 -O "$f"` на `curl -q --proto '=https' --proto-redir '=https' -fsSL -o "$f"`. Если на сервере нет обеих программ, можно [скачать setup.sh](https://github.com/itnos/myproxy/releases/latest/download/setup.sh) на компьютер, передать на сервер в папку `/root` и выполнить `bash /root/setup.sh`.
+**Если нет wget**, замените `wget -nv -O-` на `curl -fsSL`. Если на сервере нет обеих программ, можно [скачать setup.sh](https://github.com/itnos/myproxy/releases/latest/download/setup.sh) на компьютер, передать на сервер в папку `/root` и выполнить `bash /root/setup.sh`.
 
 **Если вы на Mac**, вместо команды можно [скачать setup-panel.command](https://github.com/itnos/myproxy/releases/latest/download/setup-panel.command), открыть в Терминале и выбрать пункт 1. Введите адрес сервера. Если хостинг не менял порт SSH, нажмите Enter. Для входа по паролю оставьте поле пути к ключу пустым. Пункт 5 только проверяет VPN и порты.
 
@@ -72,7 +72,7 @@ MyProxy позволяет выбирать выходной сервер для
 На первом сервере откройте консоль от имени `root` и выполните одну команду.
 
 ```bash
-(set -eu; umask 077; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; wget --https-only -nv -T 30 -t 3 -O "$f" https://github.com/itnos/myproxy/releases/latest/download/setup.sh || exit 1; bash "$f" --reset-password)
+bash <(wget -nv -O- https://github.com/itnos/myproxy/releases/latest/download/setup.sh) --reset-password
 ```
 
 На Mac можно выбрать пункт 4 в новом установщике. Введите новый пароль от 15 до 192 символов и повторите его. Во время ввода символы не видны. Пароль в команду не добавляйте. При пустом первом вводе операция отменится.
@@ -626,7 +626,7 @@ ssh root@192.0.2.10 'python3 -IB - 10.8.1.5' < tools/check_keenetic.py
 Если панель доступна, предварительно сохраните зашифрованную резервную копию. Подключитесь по SSH к **входному серверу**, на котором установлена панель, и от имени `root` выполните команду.
 
 ```bash
-(set -eu; umask 077; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; wget --https-only -nv -T 30 -t 3 -O "$f" https://github.com/itnos/myproxy/releases/latest/download/setup.sh || exit 1; bash "$f" --update)
+bash <(wget -nv -O- https://github.com/itnos/myproxy/releases/latest/download/setup.sh) --update
 ```
 
 Ключ `--update` запускает штатное обновление установленной панели. Оно проверяет подпись пакета последнего стабильного выпуска и передаёт установку службе MyProxy. Личный пароль, клиенты, конфигурация Amnezia и маршруты сохраняются. Если изменился код служб, панель перезапустит их по очереди. Во время перезапуска некоторые действия в панели могут быть ненадолго недоступны.
