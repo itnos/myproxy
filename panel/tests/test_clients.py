@@ -257,6 +257,7 @@ def live_stats(root):
         assert read()['clientStats'] is None
         assert 'clientStats' not in request('server_status')
         assert 'clientStats' not in C.run(dict(op='server_status',rev=rev-1,includeClients=True))
+        meter.amnezia(ref,(60,90),100)
         with patch.object(N,'_peer_stats',return_value=({key:(80,120)},{key:(101,)})):
             meter.poll()
         meter.xray(ref,5,6,119)
@@ -265,6 +266,10 @@ def live_stats(root):
             data=status['clientStats'][ref]
             assert data['name']==name and data['address']==addr
             assert data['uploadBytes']==85 and data['downloadBytes']==126
+            for k in ('today','month'):
+                part=data['periods'][k]
+                assert part['uploadBytes']==25 and part['downloadBytes']==36
+                assert part['amnezia']['downloadBytes']==30 and part['xray']['downloadBytes']==6
             assert data['lastSeen']==119 and data['amnezia']['lastSeen']==101 and data['xray']['lastSeen']==119
             assert status['clientsAt']<=status['observedAt'] and key not in json.dumps(status)
             assert read()['clientStats']==status['clientStats']

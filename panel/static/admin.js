@@ -924,6 +924,13 @@
 		})
 	}
 	const clientRows=new Map()
+	let clientPeriod='today'
+	const clientFigures=c=>clientPeriod==='total'?c:c.periods?.[clientPeriod]
+	function chooseClientPeriod(value){
+		clientPeriod=value
+		el('client-periods').value=value
+		for(const {refreshTraffic} of clientRows.values())refreshTraffic()
+	}
 	let recentTimer,clockStamp,clockOffset=0
 	function markRecent(at){
 		clearTimeout(recentTimer)
@@ -965,6 +972,10 @@
 		const body=el('clients'), rows=document.createDocumentFragment()
 		const n=db.clients.length
 		say('client-count',n)
+		const periods=el('client-periods')
+		periods.value=clientPeriod
+		periods.hidden=!n
+		periods.onchange=()=>chooseClientPeriod(periods.value)
 		clientSync(true)
 		el('peer-table').hidden=!n
 		notice('empty',n?'':db.sync?'В Amnezia пока нет клиентов.':'Не удалось получить список клиентов.')
@@ -1003,6 +1014,13 @@
 			const seen=clientCell('mp-figure','Последняя связь','')
 			tr.append(name,clientCell('mp-assignment','Выход',pick),dest,make('td','mp-mono',c.address),entry,down,up,seen)
 			let lastSeen,via
+			function refreshTraffic(){
+				const figures=clientFigures(c)
+				for(const [cell,value] of [[down,figures?.downloadBytes],[up,figures?.uploadBytes]]){
+					const text=traffic(value)
+					if(cell.lastChild.data!==text)cell.lastChild.data=text
+				}
+			}
 			function refresh(){
 				incomplete.hidden=!c.incomplete
 				if(!dest.title||via!==c.serverId){
@@ -1012,16 +1030,13 @@
 					dest.replaceChildren(dest.firstChild,c.paused?'На паузе':unavailable(c)?clientExit(c):destination(via))
 					if(grouped(c)&&via&&gatewayIds(routeFor(c))[0]!==via&&!c.paused)dest.append(make('small','mp-mini','Резерв'))
 				}
-				for(const [cell,value] of [[down,c.downloadBytes],[up,c.uploadBytes]]){
-					const text=traffic(value)
-					if(cell.lastChild.data!==text)cell.lastChild.data=text
-				}
+				refreshTraffic()
 				if(lastSeen!==c.lastSeen||seen.childElementCount===1){
 					lastSeen=c.lastSeen
 					seen.lastChild.replaceWith(lastContact(lastSeen))
 				}
 			}
-			clientRows.set(c.ref,{c,tr,refresh})
+			clientRows.set(c.ref,{c,tr,refresh,refreshTraffic})
 			refresh()
 			trackRow(tr,'client',c.ref,captionType)
 			rows.append(tr)
@@ -3263,7 +3278,16 @@
 			},'Создаю одноразовую ссылку…'),'mp-mainbtn'))
 		}
 	}
-	function clientUsage(c){
+	function clientUsage(c,readout){
+		const periods=make('select')
+		for(const choice of el('client-periods').options)periods.add(choice.cloneNode(true))
+		periods.id='mpl-card-periods'
+		periods.setAttribute('aria-label','Период трафика клиента')
+		periods.value=clientPeriod
+		if(c.periods?.since)periods.title='Начало учёта по периодам · '+new Date(c.periods.since*1000).toLocaleString('ru-RU')
+		const totals=make('div','mp-client-bytes'),amount=make('span')
+		totals.append(periods,amount)
+		readout.append(totals)
 		const table=make('table','mp-usage')
 		table.setAttribute('aria-label','Статистика клиента')
 		const head=table.createTHead().insertRow()
@@ -3272,18 +3296,25 @@
 			cell.scope='col'
 			head.append(cell)
 		}
-		const body=table.createTBody()
+		const body=table.createTBody(),cells=[]
 		for(const [label,key] of [['Скачано','downloadBytes'],['Отправлено','uploadBytes'],['Последняя связь','lastSeen']]){
 			const tr=body.insertRow()
 			const caption=make('th','',label)
 			caption.scope='row'
 			tr.append(caption)
-			for(const stats of [c.amnezia,c.xray]){
+			for(const source of ['amnezia','xray']){
 				const td=tr.insertCell()
-				if(key==='lastSeen')td.append(lastContact(stats?.[key]))
-				else td.textContent=traffic(stats?.[key])
+				if(key==='lastSeen')td.append(lastContact(c[source]?.[key]))
+				else cells.push({td,source,key})
 			}
 		}
+		function draw(){
+			const figures=clientFigures(c)
+			amount.textContent='↓ '+traffic(figures?.downloadBytes)+' · ↑ '+traffic(figures?.uploadBytes)
+			for(const {td,source,key} of cells)td.textContent=traffic(figures?.[source]?.[key])
+		}
+		periods.onchange=()=>{chooseClientPeriod(periods.value);draw()}
+		draw()
 		const section=make('section','mp-usage-section')
 		const refresh=bt('Обновить статистику',()=>task(async()=>{
 			const fresh=await api({op:'state'})
@@ -3737,10 +3768,10 @@
 			const role=server&&(String(c.dnsExit)===c.serverId?'основной':'резерв')
 			fields.lastElementChild.textContent+='\nDNS · '+(server?server.name+' ('+role+')':'Запросы заблокированы')
 		}
-		fields.lastElementChild.textContent+='\nВсего · ↓ '+traffic(c.downloadBytes)+' · ↑ '+traffic(c.uploadBytes)
-		fields.lastElementChild.style.whiteSpace='pre-line'
+		const readout=fields.lastElementChild
+		readout.style.whiteSpace='pre-line'
 		option('Основной выход',exitName(c.exitId)+' · '+sourceLabel(c)+exitPolicy(c.exitId),()=>chooseExit(c))
-		clientUsage(c)
+		clientUsage(c,readout)
 		shareAction('amnezia',c)
 		option('Скачать конфиг','Для AmneziaVPN или роутера. Адрес и порт берутся из настроек.',()=>clientConfig(c))
 		keeneticOption(c)

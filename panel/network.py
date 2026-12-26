@@ -408,6 +408,8 @@ class ClientUsage:
         self.writer=threading.Lock()
         self.sample=threading.Lock()
         self.records={}
+        self.periods={}
+        self.day_stamp=None
         self.latest=None
         self.dirty=False
         self.error=False
@@ -423,10 +425,44 @@ class ClientUsage:
                 self.records[ref]={k:r[k] for k in ('a','x','raw')}
             if data['boot']!=self.boot():
                 for r in self.records.values():r['raw']=[0,0]
+            # Older snapshots only contain lifetime totals. A missing or bad
+            # calendar row must never discard those totals or another client.
+            periods=data.get('periods')
+            if isinstance(periods,dict):
+                for ref,p in periods.items():
+                    if ref in self.records and self.valid_period(p,self.records[ref]):
+                        self.periods[ref]=p
         except FileNotFoundError:pass
         except Exception:
             # Never overwrite an unreadable snapshot or break routing for stats.
-            self.records={};self.error=True;self.path=None
+            self.records={};self.periods={};self.error=True;self.path=None
+    @staticmethod
+    def valid_period(p,r):
+        if not isinstance(p,dict) or type(p.get('native'))!=bool:return False
+        if type(p.get('since'))!=int or p['since']<0:return False
+        if not isinstance(p.get('date'),str) or not re.fullmatch('[0-9]{4}-[0-9]{2}-[0-9]{2}',p['date']):return False
+        for key in ('today','month'):
+            v=p.get(key)
+            if not isinstance(v,list) or len(v)!=4 or any(type(i)!=int for i in v):return False
+        return all(0<=d<=m<=t for d,m,t in zip(p['today'],p['month'],r['a'][:2]+r['x'][:2]))
+    def period(self,ref):
+        # Same local calendar as ExitUsage. Each interval stores Amnezia
+        # upload/download followed by Xray upload/download, never raw totals.
+        now=int(time.time())
+        # Many Xray deltas can arrive in one second. Convert local time once
+        # for the whole batch, under the same lock as the counters.
+        if now!=self.day_stamp:
+            self.day=time.strftime('%Y-%m-%d',time.localtime(now))
+            self.day_stamp=now
+        day=self.day
+        p=self.periods.get(ref)
+        if p is None:
+            p=self.periods[ref]=dict(since=now,date=day,native=False,today=[0]*4,month=[0]*4)
+        elif p['date']!=day:
+            p['today']=[0]*4
+            if p['date'][:7]!=day[:7]:p['month']=[0]*4
+            p['date']=day
+        return p
     @staticmethod
     def boot():
         try:return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
@@ -436,7 +472,7 @@ class ClientUsage:
         with self.writer:
             with self.lock:
                 if not self.dirty:return
-                payload=json.dumps(dict(version=1,boot=self.boot(),clients=self.records),separators=(',',':'))
+                payload=json.dumps(dict(version=1,boot=self.boot(),clients=self.records,periods=self.periods),separators=(',',':'))
                 self.dirty=False
             try:
                 put(self.path,payload,0o600)
@@ -458,24 +494,45 @@ class ClientUsage:
                     dest[key][0]+=old[key][0]
                     dest[key][1]+=old[key][1]
                     dest[key][2]=max(dest[key][2],old[key][2])
+                if ref in self.periods:
+                    src=self.period(ref)
+                    target=self.period(new_ref)
+                    target['since']=min(src['since'],target['since'])
+                    target['native']|=src['native']
+                    for k in ('today','month'):
+                        target[k]=[a+b for a,b in zip(target[k],src[k])]
+            self.periods.pop(ref,None)
             self.dirty=True
         self.flush()
     def xray(self,ref,up,down,started):
         with self.lock:
             values=self.row(ref)['x']
             if up or down or started>values[2]:
+                # Deltas can arrive long after the connection started.
+                p=self.period(ref)
+                for k in ('today','month'):
+                    p[k][2]+=up;p[k][3]+=down
                 values[0]+=up;values[1]+=down
                 values[2]=max(values[2],started)
                 self.dirty=True
     def amnezia(self,ref,pair,last):
         with self.lock:
             r=self.row(ref)
-            if pair is not None and list(pair)!=r['raw']:
-                # When a peer is recreated both native counters start at zero.
-                base=r['raw'] if all(i>=p for i,p in zip(pair,r['raw'])) else (0,0)
-                for i in (0,1):r['a'][i]+=pair[i]-base[i]
-                r['raw']=list(pair)
-                self.dirty=True
+            if pair is not None:
+                p=self.period(ref)
+                if list(pair)!=r['raw'] or not p['native']:
+                    # The first sample may cover months before installation.
+                    # Keep it in lifetime totals and use it as the baseline,
+                    # even if zero. A recreated peer restarts both counters.
+                    base=r['raw'] if all(i>=v for i,v in zip(pair,r['raw'])) else (0,0)
+                    for i in (0,1):
+                        delta=pair[i]-base[i]
+                        r['a'][i]+=delta
+                        if p['native']:
+                            p['today'][i]+=delta;p['month'][i]+=delta
+                    p['native']=True
+                    r['raw']=list(pair)
+                    self.dirty=True
             if last is not None and last>r['a'][2]:
                 r['a'][2]=last;self.dirty=True
     def poll(self):
@@ -500,18 +557,21 @@ class ClientUsage:
             r=self.row(ref)
             au,ad,at=r['a']
             xu,xd,xt=r['x']
-        # Keep an unavailable measurement distinct from a measured zero.
-        a=dict(uploadBytes=au if known else None,downloadBytes=ad if known else None,
-               lastSeen=at if handshake is not None else None)
-        x=dict(uploadBytes=xu if connected or xt else None,downloadBytes=xd if connected or xt else None,
-               lastSeen=xt if connected or xt else None,available=connected)
-        # When just one live source is unavailable preserve the known combined
-        # amount and label it incomplete. Never substitute zero for missing data.
-        total=known or bool(xt)
-        return dict(amnezia=a,xray=x,uploadBytes=au+xu if total else None,
-                    downloadBytes=ad+xd if total else None,lastHandshake=handshake,
-                    lastSeen=max(at,xt) or (0 if connected and handshake is not None else None),
-                    incomplete=not known or handshake is None or not connected or self.error)
+            # Preserve known combined amounts during a partial outage. Never
+            # substitute a measured zero for an unavailable source.
+            def figures(au,ad,xu,xd):
+                total=known or bool(xt)
+                return dict(uploadBytes=au+xu if total else None,downloadBytes=ad+xd if total else None,
+                            amnezia=dict(uploadBytes=au if known else None,downloadBytes=ad if known else None),
+                            xray=dict(uploadBytes=xu if connected or xt else None,downloadBytes=xd if connected or xt else None))
+            result=figures(au,ad,xu,xd)
+            result['amnezia']['lastSeen']=at if handshake is not None else None
+            result['xray'].update(lastSeen=xt if connected or xt else None,available=connected)
+            p=self.period(ref) if ref in self.periods else None
+            result.update(periods=dict(since=p['since'],today=figures(*p['today']),month=figures(*p['month'])) if p else None,
+                          lastHandshake=handshake,lastSeen=max(at,xt) or (0 if connected and handshake is not None else None),
+                          incomplete=not known or handshake is None or not connected or self.error)
+            return result
 
 usage=ClientUsage()
 class ExitUsage:

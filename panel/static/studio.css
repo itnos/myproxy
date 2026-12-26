@@ -704,8 +704,10 @@ body.private{background:light-dark(#f5f7fb,#101724)}
   #mp-route-lab .mp-output-grid .mp-dash-head{padding-inline:10px;gap:6px}
   #mp-route-lab .mp-output-grid .mp-dash-head .mp-mainbtn span{display:none}
 }
-#mp-route-lab #mpl-periods{width:auto;min-height:34px;margin:0;padding:4px 3px;font-size:12px;font-weight:550;color:var(--ac);background:transparent;border:0;text-align:right}
-#mp-route-lab #mpl-periods option{background:var(--sheet);color:var(--ink)}
+#mp-route-lab :is(#mpl-periods,#mpl-client-periods,#mpl-card-periods){width:auto;min-height:34px;margin:0;padding:4px 3px;font-size:12px;font-weight:550;color:var(--ac);background:transparent;border:0;text-align:right;cursor:pointer}
+#mp-route-lab :is(#mpl-periods,#mpl-client-periods,#mpl-card-periods) option{background:var(--sheet);color:var(--ink)}
+#mp-route-lab .mp-client-bytes{display:flex;align-items:center;gap:0 10px;flex-wrap:wrap;font-variant-numeric:tabular-nums}
+#mp-route-lab #mpl-card-periods{font-size:13px;padding-inline-start:0;text-align:left}
 #mp-route-lab #mpl-servers:has(.mp-srow){
   display:grid;grid-template-columns:44px max-content max-content repeat(3,minmax(max-content,auto));column-gap:12px;min-width:max-content
 }
@@ -1096,13 +1098,12 @@ html:has(#mpl-editor[open]){overflow:hidden}
   #mp-route-lab .mp-editor-buttons button{padding-inline:8px}
 }
 @container mp (max-width:385px){
-  #mp-route-lab #mpl-periods{font-size:12px;padding-inline:3px}
   #mp-route-lab .mp-output-grid .mp-dash-head{gap:4px}
-  #mp-route-lab #mpl-add{padding-inline:7px}
+  #mp-route-lab :is(#mpl-add,#mpl-new-client){padding-inline:7px}
 }
 @container mp (max-width:355px){
-  #mp-route-lab #mpl-add{font-size:0;width:35px}
-  #mp-route-lab #mpl-add svg{margin-right:0}
+  #mp-route-lab :is(#mpl-add,#mpl-new-client){font-size:0;width:35px}
+  #mp-route-lab :is(#mpl-add,#mpl-new-client) svg{margin-right:0}
 }
 #mp-route-lab .mp-import-rows,#mp-route-lab .mp-import-row,#mp-route-lab .mp-server-order,#mp-route-lab .mp-priorities{display:grid;gap:8px;grid-template-columns:minmax(0,1fr)}
 #mp-route-lab .mp-import-row{background:var(--mat);padding:11px;border-radius:11px;border:1px solid var(--edge)}

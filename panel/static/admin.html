@@ -450,7 +450,8 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
       <div class="mp-dash-head">
         <h2 id="mpl-clients-title">Клиенты <span class="mp-count" id="mpl-client-count"></span></h2>
         <span id="mpl-client-feedback" role="status" hidden></span>
-        <button id="mpl-new-client" aria-haspopup="dialog" class="mp-mainbtn"><svg class="mp-ic" aria-hidden="true"><use href="#mpl-plus"/></svg>Создать<span> клиента</span></button>
+        <select id="mpl-client-periods" aria-label="Период трафика клиентов"><option value="today">Сегодня</option><option value="month">За месяц</option><option value="total">Всё время</option></select>
+        <button id="mpl-new-client" aria-haspopup="dialog" aria-label="Создать клиента" class="mp-mainbtn"><svg class="mp-ic" aria-hidden="true"><use href="#mpl-plus"/></svg>Создать<span> клиента</span></button>
       </div>
       <div id="mpl-client-scroll" class="mp-table-scroll" tabindex="0" role="region" aria-labelledby="mpl-clients-title">
       <table class="mp-peers" id="mpl-peer-table" aria-labelledby="mpl-clients-title" aria-describedby="mpl-stats-note">
@@ -465,6 +466,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         <button class="mp-question" aria-label="Как считается трафик клиентов" aria-controls="mpl-stats-note" aria-expanded="false">?</button>
       </div>
       <div class="mp-dash-help" id="mpl-stats-note" hidden>
+        <p>Период меняет «Скачано» и «Отправлено» в списке и карточке клиента. «Сегодня» считается с полуночи, «За месяц» — с первого числа по времени входного сервера. Учёт по периодам начинается с первого замера после обновления. «Всё время» включает и прежний трафик.</p>
         <p>Пока открыт список, данные обновляются каждые 10 секунд. Зелёная точка, время и дата означают, что с последней связи прошло меньше пяти минут. Серая точка — более ранняя связь или нет данных.</p>
         <p>Трафик Amnezia и Xray суммируется. Время последней связи берётся из более свежего подключения. Нажмите на имя клиента, чтобы открыть карточку и посмотреть данные отдельно. Для смены выхода нажмите на его название со стрелкой. Чтобы выделить строку при прокрутке, коснитесь подписи под именем клиента или его IP.</p>
         <p>«Вход» показывает адрес из последнего конфига, выданного MyProxy.</p>

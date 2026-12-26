@@ -862,8 +862,10 @@ def send_control(q):
             s.connect(SOCKET)
             s.sendall(json.dumps(q,ensure_ascii=False).encode()+b'\n')
             for field in ('password','credential','keyPass','source'):q.pop(field,None)
-            # A dashboard load and a successful policy save both return the lists.
+            # Full lists and background snapshots with per-client traffic
+            # can both exceed the small reply limit on a large installation.
             bulk=q['op'] in ('state','domains','domain_normalize','export','restore','preview','clients_preview')
+            if q['op']=='server_status' and q.get('includeClients') is True:bulk=True
             with s.makefile('rb') as stream: answer=json.loads(stream.readline(13*1024*1024 if bulk else 500000))
         # Router-wide counts are for the local diagnostic tool only.
         if q['op'] in ('keenetic_test','keenetic_store'):

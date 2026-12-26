@@ -34,6 +34,70 @@ def result(*args):
     rows=read(*args)['bins']
     return [sum(r[i] for r in rows if r) for i in (0,1)]
 
+def client_periods(path):
+    # Use local midnight, including on a server configured outside UTC.
+    start=int(time.mktime((2026,12,30,23,59,55,0,0,-1)))
+    legacy=dict(a=[1000,2000,start-30],x=[30,50,start-20],raw=[400,600])
+    path.write_text(json.dumps(dict(version=1,boot=N.ClientUsage.boot(),clients={a:legacy})))
+    def amounts(row):
+        return row['uploadBytes'],row['downloadBytes']
+    def check(ref,total,today,month):
+        data=meter.describe(ref,True,start,True)
+        assert amounts(data)==total,data
+        for key,expected in [('today',today),('month',month)]:
+            part=data['periods'][key]
+            assert amounts(part)==expected,part
+            assert tuple(map(sum,zip(amounts(part['amnezia']),amounts(part['xray']))))==expected
+        return data
+    with patch.object(time,'time',return_value=start) as now:
+        meter=N.ClientUsage(path)
+        meter.amnezia(a,None,start)
+        meter.amnezia(a,(450,670),start)
+        check(a,(1080,2120),(0,0),(0,0))
+        meter.amnezia(a,(460,700),start)
+        meter.amnezia(a,(460,700),start)
+        meter.xray(a,5,6,start)
+        data=check(a,(1095,2156),(15,36),(15,36))
+        assert amounts(data['periods']['today']['amnezia'])==(10,30)
+        assert amounts(data['periods']['today']['xray'])==(5,6)
+        meter.flush()
+        meter=N.ClientUsage(path)
+        assert meter.describe(a,True,start,True)==data
+        now.return_value=start+10
+        check(a,(1095,2156),(0,0),(15,36))
+        meter.xray(a,4,9,start)
+        meter.amnezia(a,(2,3),start)
+        check(a,(1101,2168),(6,12),(21,48))
+        missing=meter.describe(a,False,None,False)
+        assert missing['incomplete'] and amounts(missing['periods']['today'])==(6,12)
+        assert amounts(missing['periods']['today']['amnezia'])==(None,None)
+        meter.amnezia(b,(0,0),0)
+        meter.amnezia(b,(1,7),0)
+        check(b,(1,7),(1,7),(1,7))
+        meter.rekey(a,b)
+        meter=N.ClientUsage(path)
+        assert a not in meter.periods and a not in meter.records
+        assert check(b,(1102,2175),(7,19),(22,55))['periods']['since']==start
+        now.return_value=start+86410
+        check(b,(1102,2175),(0,0),(0,0))
+        meter.amnezia(b,(4,9),0)
+        check(b,(1105,2177),(3,2),(3,2))
+        meter.flush()
+        with patch.object(N.ClientUsage,'boot',return_value='next-boot'):
+            meter=N.ClientUsage(path)
+            meter.amnezia(b,(7,12),0)
+            check(b,(1112,2189),(10,14),(10,14))
+            meter.flush()
+            raw=json.loads(path.read_text())
+            raw['periods'][b]['today'][0]=-1
+            path.write_text(json.dumps(raw))
+            meter=N.ClientUsage(path)
+            meter.amnezia(b,(7,12),0)
+            check(b,(1112,2189),(0,0),(0,0))
+            meter.rekey(b,None)
+            assert not N.ClientUsage(path).periods and not meter.records
+    print('PASS client counters, migration, both protocols, rollover, restart, rekey, damaged period and deletion')
+
 def events(path):
     h=N.history=N.TrafficHistory(path)
     plan=N.SwitchPlan()
@@ -174,6 +238,24 @@ def http():
             auth.assert_called_once_with(touch=False)
     print('PASS graph is admin-only and background updates do not extend a session')
 
+def client_snapshot():
+    # A large status poll still fits the dashboard reply limit, but not
+    # the limit for small control messages.
+    meter=N.ClientUsage()
+    meter.amnezia(a,(0,0),100)
+    meter.amnezia(a,(500000000,100000000),101)
+    meter.xray(a,1100000000,9000000000,102)
+    row=meter.describe(a,True,101,True)
+    peers={f'{i:024x}':dict(name=f'Client {i}',address=f'10.8.{i//250}.{i%250+1}',**row) for i in range(800)}
+    payload=json.dumps(dict(clientStats=peers)).encode()+b'\n'
+    assert len(payload)>500000
+    with patch.object(W,'authorized',return_value=True),patch('socket.socket') as sock:
+        sock.return_value.__enter__.return_value.makefile.return_value=io.BytesIO(payload)
+        reply=W.app.test_client().post('/api/manage',base_url=W.ORIGIN,headers={'X-MP':'1','Origin':W.ORIGIN},
+                                       json=dict(op='server_status',rev=4,includeClients=True))
+        assert reply.status_code==200 and reply.get_json()['clientStats']==peers
+    print('PASS large client snapshot returned intact')
+
 def resource_history(path):
     h=C.ResourceHistory(path)
     with patch('builtins.open',return_value=io.StringIO('cpu  10 20 30 40 50 60 70 80 90 100\ncpu0 123\n')):
@@ -310,8 +392,10 @@ def concurrent(path):
 
 if __name__=='__main__':
     with tempfile.TemporaryDirectory() as tmp,patch.object(N,'settings',return_value=st),patch.object(N,'usage',N.ClientUsage()):
+        client_periods(Path(tmp)/'usage.json')
         with patch.object(time,'time',return_value=1800000000):
             for fn in (events,clock,counter,handoff,concurrent):fn(Path(tmp)/(fn.__name__+'.sqlite3'))
         http()
+        client_snapshot()
         resource_history(Path(tmp)/'resources.sqlite3')
         policies()
