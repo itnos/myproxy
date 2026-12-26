@@ -1,18 +1,25 @@
 """Signed panel updates. No caller-provided URLs, paths, archives or commands."""
-import fcntl,hashlib,json,os,re,socket,subprocess as sp,sys,tempfile,time
+import fcntl,hashlib,json,os,re,socket,subprocess as sp,sys,tempfile,threading,time
 from pathlib import Path
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 BASE=Path('/opt/myproxy-panel')
 RUN=Path('/run/myproxy-control')
-STAGED=RUN/'verified.mpupdate'
+STAGED=RUN/'verified.mpupdate'  # Only setup.sh --update stages an already downloaded package.
 STATE=Path('/etc/myproxy-panel/update-state.json')
 LOCK=Path('/run/myproxy-install.lock')
 UNIT='myproxy-update.service'
-SOURCE='https://github.com/itnos/myproxy/releases/latest/download/panel.mpupdate'
+RELEASES='https://github.com/itnos/myproxy/releases'
+SOURCE=RELEASES+'/latest/download/panel.mpupdate'
+MANIFEST=RELEASES+'/latest/download/panel.manifest.json'
 KEY='c97fd58502f8d7e810ac7e37220aac75485cb0801ac679e176d2034e8b320cc5'
 MAGIC=b'MyProxy panel update 1\n'
+MANIFEST_MAGIC=b'MyProxy panel manifest 1\n'
+MANIFEST_LIMIT=8192
+_check_lock=threading.Lock()
+_latest=None
+_check_error=None
 FILE_LIMIT=1024*1024
 LIMIT=4*1024*1024
 FILES="""control.py exit_install.py exit_profile.py fetch_tools.py ingress.py network.py
@@ -26,11 +33,44 @@ def require(ok,msg):
 def version(v):
     require(isinstance(v,str) and re.fullmatch(r'v(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}',v),'Неизвестный формат версии.')
     return tuple(map(int,v[1:].split('.')))
-def current():
-    value=json.loads((BASE/'repository.json').read_text())['ref']
-    version(value)
+def build_number(value):
+    require(type(value) is int and 0<value<2**31,'Неверный номер сборки.')
     return value
+def installed_release():
+    meta=json.loads((BASE/'repository.json').read_text())
+    version(meta['ref'])
+    return meta['ref'],build_number(meta['versionCode']) if 'versionCode' in meta else 0
+def current():return installed_release()[0]
+def newer_release(info,installed,code):
+    # Numeric ordering is authoritative. Never allow contradicting public labels.
+    newer=info['versionCode']>code
+    require(newer==(version(info['version'])>version(installed)) and
+            (info['versionCode']==code)==(info['version']==installed),
+            'Номер сборки не соответствует версии выпуска. Повторите проверку.')
+    return newer
 def identify(data):return hashlib.sha256(data).hexdigest()
+def manifest_fields(info,digest):
+    return dict(format=1,repo='itnos/myproxy',version=info['version'],versionCode=info['versionCode'],
+                notes=info['notes'],sha256=digest)
+def manifest_bytes(info):
+    return json.dumps(info,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()
+def verify_manifest(data):
+    require(0<len(data)<=MANIFEST_LIMIT,'Неверный размер описания выпуска.')
+    try:
+        info=json.loads(data)
+        if not isinstance(info,dict) or manifest_bytes(info)!=data:raise ValueError()
+        signature=bytes.fromhex(info.pop('signature'))
+        version(info['version'])
+        build_number(info['versionCode'])
+        if (type(info['format']) is not int or info!=manifest_fields(info,info['sha256'])
+            or not isinstance(info['notes'],str) or len(info['notes'])>1200
+            or not re.fullmatch('[a-f0-9]{64}',info['sha256'])):raise ValueError()
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(KEY)).verify(signature,MANIFEST_MAGIC+manifest_bytes(info))
+        return info
+    except InvalidSignature:
+        raise UpdateError('Подпись описания выпуска не совпала. Повторите проверку.') from None
+    except (KeyError,TypeError,ValueError,RecursionError):
+        raise UpdateError('Не удалось проверить описание выпуска.') from None
 def verify(data):
     require(len(data)>64,'Неполный пакет обновления.')
     require(len(data)<=LIMIT,'Пакет обновления превышает 4 МиБ.')
@@ -49,6 +89,7 @@ def verify(data):
             if name.endswith('.py'):compile(body,name,'exec')
         meta=json.loads(files['repository.json'])
         require(meta['ref']==info['version'] and meta['repo']==info['repo'] and re.fullmatch('[a-f0-9]{64}',meta['sha256']),'Версия пакета не совпадает с описанием.')
+        info['versionCode']=build_number(meta['versionCode']) if 'versionCode' in meta else 0
     except (KeyError,TypeError,ValueError,SyntaxError,RecursionError):
         raise UpdateError('Не удалось проверить содержимое обновления.') from None
     return info
@@ -60,8 +101,9 @@ def replace(path,data,mode=0o600):
             f.write(data);f.flush();os.fsync(f.fileno())
         os.replace(name,path)
     finally:Path(name).unlink(missing_ok=True)
-def record(phase,target,token,message):
+def record(phase,target,token,message,*,download_code=None):
     item=dict(phase=phase,target=target,token=token,message=message,at=int(time.time()))
+    if download_code is not None:item['downloadCode']=download_code
     replace(STATE,json.dumps(item,ensure_ascii=False).encode())
     return item
 def status():
@@ -71,34 +113,70 @@ def status():
         item.update(phase='failed',message='Истекло время обновления. Проверьте версию и повторите проверку.')
     return item
 def running():return (status() or {}).get('phase') in BUSY
-def download():
+def _fetch(url,limit,seconds):
     try:
         return sp.run(['/usr/bin/curl','-q','--noproxy','*','--proto','=https','--proto-redir','=https',
-                       '-fsSL','--max-redirs','4','--connect-timeout','7','--max-time','35','--max-filesize',str(LIMIT),SOURCE],
-                      stdout=sp.PIPE,stderr=sp.DEVNULL,timeout=40,check=True).stdout
+                       '-fsSL','--max-redirs','4','--connect-timeout','7','--max-time',str(seconds),'--max-filesize',str(limit),url],
+                      stdout=sp.PIPE,stderr=sp.DEVNULL,timeout=seconds+5,check=True).stdout
     except (OSError,sp.SubprocessError):
+        if url==MANIFEST:
+            raise UpdateError('Не удалось проверить версию на GitHub. Повторите проверку в настройках.') from None
         raise UpdateError('Не удалось получить выпуск с GitHub. Проверьте доступ к GitHub и повторите проверку.') from None
-def check():
-    data=download()
-    info=verify(data)
-    installed=current()
-    newer=version(info['version'])>version(installed)
-    if newer:replace(STAGED,data)
-    else:STAGED.unlink(missing_ok=True)
-    return dict(installed=installed,available=info['version'],newer=newer,token=identify(data),notes=info['notes'])
-def candidate(target,token):
-    require(STAGED.is_file() and 0<=time.time()-STAGED.stat().st_mtime<=900,'Повторите проверку обновлений.')
-    data=STAGED.read_bytes()
+def download(target=None):
+    if target is None:return _fetch(SOURCE,LIMIT,35)
+    version(target)
+    return _fetch(RELEASES+'/download/'+target+'/panel.mpupdate',LIMIT,35)
+def download_manifest():
+    return _fetch(MANIFEST,MANIFEST_LIMIT,12)
+def _release_info(refresh):
+    # A short success cache combines automatic checks from multiple tabs.
+    global _latest,_check_error
+    since=time.monotonic()
+    with _check_lock:
+        cached=_latest
+        if not _check_error and cached and (cached[0]>=since or (not refresh and since-cached[0]<30)):
+            return cached[1],None
+        if not _check_error or (_check_error[0]<since and (refresh or since-_check_error[0]>=10)):
+            try:data=download_manifest()
+            except UpdateError as exc:_check_error=(time.monotonic(),str(exc))
+            else:
+                _check_error=None
+                info=verify_manifest(data)
+                _latest=(time.monotonic(),info)
+                return info,None
+        # An outage must not hide an already verified offer or extend its lifetime.
+        if not refresh and cached and time.monotonic()-cached[0]<900:
+            return cached[1],_check_error[1]
+        raise UpdateError(_check_error[1])
+def check(refresh=False):
+    info,warning=_release_info(refresh)
+    installed,code=installed_release()
+    newer=newer_release(info,installed,code)
+    if warning and not newer:raise UpdateError(warning)
+    return dict(installed=installed,available=info['version'],newer=newer,token=info['sha256'],notes=info['notes'],warning=warning)
+def verified_files(data,target,token,code=None):
     require(identify(data)==token,'Выпуск изменился. Повторите проверку.')
     info=verify(data)
-    require(target==info['version'] and version(target)>version(current()),'Версия уже установлена или устарела. Повторите проверку.')
+    require(code is None or info['versionCode']==code,'Номер сборки в пакете не совпал с описанием.')
+    require(target==info['version'] and newer_release(info,*installed_release()),'Версия уже установлена или устарела. Повторите проверку.')
     return info['files']
+def candidate(target,token):
+    require(STAGED.is_file() and 0<=time.time()-STAGED.stat().st_mtime<=900,'Повторите проверку обновлений.')
+    return verified_files(STAGED.read_bytes(),target,token)
 def start(q):
-    require(set(q)=={'op','rev','target','token'},'Проверьте запрос обновления.')
+    require(set(q)=={'op','rev','target','token'} and q['op']=='update_install','Проверьте запрос обновления.')
     require(not running(),'Установка уже выполняется.')
     target,token=q['target'],q['token']
-    candidate(target,token)
-    item=record('queued',target,token,'Подготовка обновления…')
+    require(version(target)>version(current()),'Версия уже установлена или устарела. Повторите проверку.')
+    require(isinstance(token,str) and re.fullmatch('[a-f0-9]{64}',token),'Проверьте запрос обновления.')
+    cached=_latest
+    staged=STAGED.is_file() and 0<=time.time()-STAGED.stat().st_mtime<=900 and identify(STAGED.read_bytes())==token
+    if staged:candidate(target,token)
+    else:
+        require(cached and time.monotonic()-cached[0]<=900 and cached[1]['version']==target
+                and cached[1]['sha256']==token,'Сведения о выпуске изменились или устарели. Повторите проверку.')
+        require(newer_release(cached[1],*installed_release()),'Версия уже установлена или устарела. Повторите проверку.')
+    item=record('queued',target,token,'Подготовка обновления…',download_code=None if staged else cached[1]['versionCode'])
     try:
         sp.run(['systemctl','start','--no-block',UNIT],check=True,timeout=8,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
     except (OSError,sp.SubprocessError):
@@ -115,9 +193,11 @@ def control_ready(expected):
         return isinstance(reply,dict) and reply.get('version')==expected
     except (OSError,ValueError):return False
 def restart(services,expected,attempted):
+    # The existing systemd job has 210 seconds, including download, health
+    # probes, and a possible second pair of service restarts during rollback.
     if 'control' in services:
         attempted.add('control')
-        sp.run(['systemctl','restart','myproxy-control.service'],check=True,timeout=35)
+        sp.run(['systemctl','restart','myproxy-control.service'],check=True,timeout=25)
     if 'web' in services:
         # При совместном restart systemd останавливает сайт до запуска контроллера.
         # Если тот завис ещё до запуска Python, оставляем действующую форму входа.
@@ -130,7 +210,7 @@ def restart(services,expected,attempted):
             time.sleep(0.5)
         require(ready,'Служба управления не отвечает. Перезапуск сайта отменён.')
         attempted.add('web')
-        sp.run(['systemctl','restart','myproxy-web.service'],check=True,timeout=35)
+        sp.run(['systemctl','restart','myproxy-web.service'],check=True,timeout=25)
 def health(expected):
     deadline=time.monotonic()+12
     for attempt in range(12):
@@ -175,7 +255,14 @@ def worker():
         try:
             try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             except BlockingIOError:raise UpdateError('Уже запущен установщик. Повторите позже.') from None
-            files=candidate(target,token)
+            if 'downloadCode' in item:
+                record('running',target,token,'Загружаю '+target+' с GitHub…')
+                data=download(target)
+                record('running',target,token,'Проверяю подпись и содержимое обновления…')
+                files=verified_files(data,target,token,item['downloadCode'])
+            else:
+                files=candidate(target,token)
+                STAGED.unlink(missing_ok=True)
             record('running',target,token,'Устанавливаю '+target+'…')
             install(files,target)
             record('done',target,token,'Панель обновлена до '+target+'.')

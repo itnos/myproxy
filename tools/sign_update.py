@@ -20,6 +20,14 @@ def panel_files(terser=None):
         files['static/admin.js']=compact+'\n'+marker+library
     return files
 
+def signed_manifest(signing_key,package):
+    info=U.verify(package)
+    fields=U.manifest_fields(info,U.identify(package))
+    fields['signature']=signing_key.sign(U.MANIFEST_MAGIC+U.manifest_bytes(fields)).hex()
+    result=U.manifest_bytes(fields)
+    U.verify_manifest(result)
+    return result
+
 def sign(keypath,destination,notes,terser=None):
     if keypath.is_symlink() or not keypath.is_file() or keypath.stat().st_mode&0o077 or root in keypath.resolve().parents:
         raise SystemExit('Use a private signing key outside this repository with permissions 0600.')
@@ -31,14 +39,21 @@ def sign(keypath,destination,notes,terser=None):
     if signing_key.public_key().public_bytes(Encoding.Raw,PublicFormat.Raw).hex()!=U.KEY:
         raise SystemExit('Signing key does not match the public release key.')
     package=signing_key.sign(U.MAGIC+data)+data
-    U.verify(package)
+    manifest=signed_manifest(signing_key,package)
+    sidecar=destination.with_suffix('.manifest.json')
+    if sidecar==destination or sidecar.exists():raise SystemExit('Manifest destination already exists.')
     with destination.open('xb') as f:f.write(package)
-    print(meta['ref'],U.identify(package),destination)
+    try:
+        with sidecar.open('xb') as f:f.write(manifest)
+    except Exception:
+        destination.unlink()
+        raise
+    print(meta['ref'],U.identify(package),destination,sidecar)
 if __name__=='__main__':
     p=argparse.ArgumentParser()
     p.add_argument('--key',required=True,type=Path)
     p.add_argument('--out',required=True,type=Path)
     p.add_argument('--notes',required=True)
-    p.add_argument('--terser',type=Path,help='Путь к Terser 5.39.0 для необязательного сжатия кода интерфейса')
+    p.add_argument('--terser',type=Path,help='Terser 5.39.0 только для локальных сборок. Публикация требует исходный JavaScript из тега.')
     args=p.parse_args()
     sign(args.key,args.out,args.notes,args.terser)

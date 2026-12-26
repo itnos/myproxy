@@ -26,7 +26,7 @@ bash <(wget -nv -O- https://github.com/itnos/myproxy/releases/latest/download/se
 bash <(wget -nv -O- https://github.com/itnos/myproxy/releases/latest/download/setup.sh) --update
 ```
 
-В браузере нажмите [**Обновить MyProxy**](docs/update.md#из-панели) вверху панели.
+Вверху панели нажмите [**Доступно обновление MyProxy**](docs/update.md#из-панели), прочитайте описание и выберите **Установить**.
 
 [Как обновить и проверить версию](docs/update.md) · [Сделать резервную копию](docs/backup.md#скачать-копию)
 

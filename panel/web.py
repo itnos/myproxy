@@ -441,6 +441,7 @@ def manage_sessions(q):
                  started=int(s['started']),seen=int(s['seen']),expires=int(expires(s)),remember=bool(s['remember']))
             for s in rows])
 
+_release_slots=threading.BoundedSemaphore(2)
 @app.post('/api/manage')
 def manage():
     # Для анонимного обращения не разбираем тело и не вызываем контроллер.
@@ -448,6 +449,7 @@ def manage():
     q=request_object() if active else None
     # A visible dashboard must still time out when the administrator is away.
     poll=isinstance(q,dict) and (q.get('op') in ('server_status','keenetic_progress','keenetic_device','traffic','resources','telegram_result','session_check') or
+                                 (q.get('op')=='update_check' and not q.get('refresh')) or
                                  (q.get('op') in ('state','session_list','share_status') and q.get('background') is True))
     if not active or (not poll and not authorized()):
         res=err('Сеанс завершён. Войдите снова.',401)
@@ -497,7 +499,13 @@ def manage():
         finally:_xray_slots.release()
     if q['op'].startswith('update_'):
         allowed={'op','rev','target','token'} if q['op']=='update_install' else {'op','rev'}
+        if q['op']=='update_check' and type(q.get('refresh')) is bool:allowed.add('refresh')
         if set(q)!=allowed:return err('Неверный формат обновления.',400)
+        if q['op']=='update_check':
+            # Leave web threads free for administration even during a GitHub timeout.
+            if not _release_slots.acquire(False):return err('Проверка уже идёт. Повторите чуть позже.',503)
+            try:return send_control(q)
+            finally:_release_slots.release()
     return send_control(q)
 _enroll_slot=threading.BoundedSemaphore(1)
 

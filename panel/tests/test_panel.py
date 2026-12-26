@@ -84,6 +84,8 @@ def test_sessions():
         rpc.assert_not_called()
         assert 'Max-Age' not in login(second,False).headers['Set-Cookie']
         clock.time.return_value=start+1199
+        with patch.object(W,'send_control',return_value={'newer':False}):
+            assert call(second,'update_check').status_code==200
         assert check(second)==200 and call(second,'session_list',background=True).json['sessions'][0]['seen']==start
         clock.time.return_value=start+1200
         assert check(second)==401 and check(first)==200 and len(listing())==1
@@ -468,6 +470,10 @@ def main():
             for kind in ('exit','ipv6'):
                 assert api('manage',op='installer_check',rev=1,kind=kind).status_code==200
                 assert update.call_args.args[0]==dict(op='installer_check',rev=1,kind=kind)
+            assert api('manage',op='update_check',rev=1,url='elsewhere').status_code==400
+            assert api('manage',op='update_check',rev=1,refresh='yes').status_code==400
+            assert api('manage',op='update_check',rev=1,refresh=True).status_code==200
+            assert update.call_args.args[0]==dict(op='update_check',rev=1,refresh=True)
             assert api('manage',op='update_check',rev=1).status_code==200
             assert api('manage',op='update_install',rev=1,target='v1.2.1',token='test').status_code==200
             assert update.call_args.args[0]['target']=='v1.2.1'

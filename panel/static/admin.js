@@ -1451,74 +1451,108 @@
 	}
 	async function load(msg,keepPosition=false){db=await api({op:'state'});render(msg,keepPosition)}
 	const updating=u=>u&&['queued','running'].includes(u.phase)
-	let releaseRequest=null, releaseInfo=null, releaseError=''
-	const openUpdate=()=>task(checkUpdate,'Проверяю выпуск на GitHub и его подпись…')
+	let releaseRequest=null, releaseInfo=null, releaseError='',releaseChecked=0,releaseTimer
+	const openUpdate=()=>task(()=>checkUpdate(),'Проверяю сведения о выпуске…')
+	const refreshUpdate=()=>task(()=>checkUpdate(true),'Проверяю версию на GitHub…')
 	function updateAction(){
-		const button=bt('Обновить MyProxy',openUpdate,'mp-update')
-		button.prepend(icon('download'))
+		const button=bt('Обновление MyProxy',openUpdate,'mp-update')
+		button.append(icon('down'))
 		return button
 	}
 	function showRelease(){
 		const offer=releaseInfo?.newer && releaseInfo.installed===db.version && !updating(db.update)
 		const update=el('update')
 		update.hidden=!offer
-		if(offer)update.replaceChildren(icon('download'),make('span','','Обновить MyProxy до '+releaseInfo.available))
+		if(offer){
+			update.replaceChildren(make('span','','Доступно обновление MyProxy '+releaseInfo.available),icon('down'))
+			update.title='Открыть описание обновления'
+		}
 		const failed=db.update?.phase==='failed'&&(db.observedAt||Date.now()/1000)-db.update.at<3600
-		notice('update-result',releaseError||((failed||updating(db.update))?db.update.message:''))
+		notice('update-result',(!offer&&releaseError)||((failed||updating(db.update))?db.update.message:
+			releaseRequest&&!offer?'Проверяю версию MyProxy…':''))
 	}
-	function latestRelease(){
+	function latestRelease(refresh=false){
 		if(releaseRequest)return releaseRequest
-		releaseRequest=api({op:'update_check'}).then(info=>{
+		const slow=setTimeout(()=>keepDashboardPosition(showRelease),1000)
+		releaseRequest=api(refresh?{op:'update_check',refresh:true}:{op:'update_check'}).then(info=>{
 			releaseInfo=info
-			releaseError=''
+			releaseError=info.warning||''
 			return info
 		}).catch(error=>{
-			releaseInfo=null
+			if(!refresh)releaseInfo=null
 			releaseError=error.message||'Не удалось проверить обновления на GitHub.'
 			throw error
 		}).finally(()=>{
+			clearTimeout(slow)
+			releaseChecked=Date.now()
 			releaseRequest=null
 			keepDashboardPosition(showRelease)
+			pollRelease()
 		})
 		return releaseRequest
 	}
+	function pollRelease(){
+		clearTimeout(releaseTimer)
+		if(!db||document.hidden||updating(db.update)||releaseRequest)return
+		const delay=releaseChecked+(releaseError?30000:300000)-Date.now()
+		if(delay>0||loading||el('admin').hidden){
+			releaseTimer=setTimeout(pollRelease,delay>0?delay:5000)
+			return
+		}
+		latestRelease().catch(()=>{})
+	}
 	async function trackUpdate(job){
 		screen('Обновление MyProxy',job.target)
-		summary('Установка версии '+job.target)
-		detail('Обновление продолжится, даже если закрыть страницу. После перезапуска сайта может понадобиться повторный вход.')
-		for(let i=0;i<90;i++){
+		summary('Обновление до '+job.target)
+		say('wait',job.message)
+		const background=txt('Обновление продолжится, даже если закрыть страницу. После перезапуска сайта может понадобиться повторный вход.')
+		fields.append(background)
+		for(let i=0;i<125;i++){
 			await new Promise(resolve=>setTimeout(resolve,2000))
 			let state
 			try{state=await api({op:'update_status'})}
 			catch{say('wait','Жду перезапуска панели…');continue}
 			const u=state.update
 			if(!u||u.token!==job.token)break
+			db.update=u
 			if(updating(u)){say('wait',u.message);continue}
 			if(u.phase==='done'&&state.version===job.target){
 				say('wait',u.message);location.reload();return
 			}
+			background.remove()
+			main('Проверить ещё раз',refreshUpdate)
 			throw Error(u.message||'Установку не удалось подтвердить. Проверьте версию панели.')
 		}
 		detail('Проверка заняла больше времени. Вернитесь к маршрутам и проверьте установленную версию.')
 	}
-	async function checkUpdate(){
-		screen('Обновление MyProxy','Подтверждение')
+	async function checkUpdate(settings=false){
+		screen('Обновление MyProxy','Подтверждение',settings)
 		const state=await api({op:'update_status'})
 		if(updating(state.update))return trackUpdate(state.update)
-		const info=await latestRelease()
+		if(state.version!==db.version){location.reload();return}
+		let info
+		try{info=await latestRelease(settings)}
+		catch(error){main('Проверить ещё раз',refreshUpdate);throw error}
 		if(!info.newer){
-			detail('У вас актуальная версия. На GitHub опубликована '+info.available+'.')
-			main('К маршрутам',()=>task(()=>load()))
+			detail('Установлена '+info.installed+'. Новых версий на GitHub нет.')
+			main('Проверить ещё раз',refreshUpdate)
 			return
 		}
 		summary(info.installed+' → '+info.available)
-		detail(info.notes)
-		detail('Цифровая подпись проверена. Обновятся файлы панели. Пароль, профили Amnezia и маршруты сохранятся.')
+		fields.append(txt(info.notes,'mp-info mp-release-notes'))
+		if(info.warning)detail('GitHub временно недоступен. Показано последнее проверенное описание.')
+		detail('Панель скачает обновление и проверит его подпись после нажатия «Установить». Пароль, профили Amnezia и маршруты сохранятся.')
 		detail('Если сайт перезапустится, войдите с прежним паролем.')
 		main('Установить '+info.available,()=>task(async()=>{
-			const result=await api({op:'update_install',target:info.available,token:info.token})
+			let result
+			try{result=await api({op:'update_install',target:info.available,token:info.token})}
+			catch(error){
+				fields.querySelector('.mp-mainbtn')?.remove()
+				main('Проверить ещё раз',refreshUpdate)
+				throw error
+			}
 			await trackUpdate(result.update)
-		},'Запускаю обновление…'))
+		},'Готовлю загрузку обновления…'))
 	}
 	const change=(req,msg)=>task(async()=>{const result=await api(req);await load(result.warning||msg)},'Применяю и проверяю…')
 	const specificServers=()=>Object.entries(db.nodes).map(([id,s])=>[id,s.name+' · '+transport(s)+(s.disabled?' · выключен':'')])
@@ -6348,6 +6382,8 @@
 			'Откройте настройки на новом сервере сразу после установки MyProxy. Перенос вместе с клиентами доступен только на чистой установке.':
 			'Перенесутся маршруты и отмеченные профили Amnezia. Тестовый профиль заменится.')
 		fields.append(make('h2','mp-pref-title','Система'))
+		preference('refresh-icon','Проверить обновления',refreshUpdate,
+			'Показывает доступную версию и описание изменений. Загрузка начнётся только после нажатия «Установить».',db.version)
 		preference('devices','Активные сеансы',()=>activeSessions(),
 			'Здесь видны устройства, с которых вошли в панель, и время последнего действия. Можно завершить один сеанс или все сеансы, кроме текущего. VPN продолжит работать.')
 		const result=preference('lock','Сменить пароль',()=>changePassword(result),
@@ -6935,14 +6971,14 @@
 		checkIdle()
 		markRecent()
 		pollServers()
+		pollRelease()
 	})
 	window.addEventListener('pagehide',stopStatus)
 	window.addEventListener('pageshow',e=>{if(e.persisted)location.reload()})
 	task(async()=>{
 		const saved=history.state
 		await load()
-		// Do not block the dashboard on GitHub. Installation is a separate,
-		// explicit action that requires the version and the signed package ID.
+		// Only the signed release description is requested in the background.
 		if(updating(db.update))return trackUpdate(db.update)
 		restoreView(saved)
 		latestRelease().catch(()=>{})

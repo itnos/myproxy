@@ -1,6 +1,7 @@
 """Offline updater integration with a disposable signing key and fake services."""
 import fcntl,json,sys,tempfile,time
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding,PublicFormat
@@ -13,17 +14,31 @@ def refused(func,*args):
     raise AssertionError('Should have refused this update')
 def package(key,v,extra=None):
     files={n:'pass\n' for n in U.FILES}
-    files.update({'repository.json':json.dumps(dict(ref=v,repo='itnos/myproxy',sha256='e'*64)),
+    files.update({'repository.json':json.dumps(dict(ref=v,repo='itnos/myproxy',versionCode=9 if v=='v1.2.9' else 11 if v=='v1.2.11' else 10,sha256='e'*64)),
                   'static/admin.js':'release '+v,'control.py':'# '+v+'\n'})
     if extra:files.update(extra)
     body=json.dumps(dict(repo='itnos/myproxy',version=v,format=1,files=files,notes='test'),ensure_ascii=False).encode()
     return key.sign(U.MAGIC+body)+body
+def description(key,payload,**overrides):
+    info=U.manifest_fields(U.verify(payload),U.identify(payload))
+    info.update(overrides)
+    info['signature']=key.sign(U.MANIFEST_MAGIC+U.manifest_bytes(info)).hex()
+    return U.manifest_bytes(info)
 def check_limits(key):
     assert U.FILE_LIMIT==1024**2 and U.LIMIT==4*1024**2
     with patch.object(U.sp,'run') as curl:
         U.download()
         args=curl.call_args.args[0]
         assert args[args.index('--max-filesize')+1]==str(U.LIMIT)
+        assert args[-1]==U.SOURCE
+        target='v1.2.10'
+        U.download(target)
+        assert curl.call_args.args[0][-1]=='https://github.com/itnos/myproxy/releases/download/v1.2.10/panel.mpupdate'
+        refused(U.download,'../v1.2.10')
+        U.download_manifest()
+        args=curl.call_args.args[0]
+        assert args[-1]=='https://github.com/itnos/myproxy/releases/latest/download/panel.manifest.json'
+        assert args[args.index('--max-filesize')+1]=='8192'
     # Проверяем байты UTF-8, включая границу ровно в 1 МиБ.
     js='Я'*(U.FILE_LIMIT//2)
     assert len(js.encode())==U.FILE_LIMIT
@@ -75,20 +90,72 @@ def main():
             assert [c.args[0] for c in ready.call_args_list]==['v1.2.10','v1.2.10','v1.2.9']
             assert U.current()=='v1.2.9'
         print('PASS сайт остаётся запущенным при сбое контроллера, очерёдность и откат обеих служб')
-        with patch.object(U,'download',return_value=good) as fetch,patch.object(U.sp,'run') as system,patch.object(U,'health',return_value=True) as health:
+        manifest=description(key,good)
+        assert json.loads(manifest)['versionCode']==10 and json.loads(manifest)['version']=='v1.2.10'
+        assert U.installed_release()==('v1.2.9',9)
+        assert U.newer_release(U.verify_manifest(manifest),'v1.2.9',9)
+        assert not U.newer_release(U.verify_manifest(manifest),'v1.2.10',10)
+        for v,c in [('v1.2.9',10),('v1.2.10',9),('v1.2.11',8)]:
+            refused(U.newer_release,U.verify_manifest(manifest),v,c)
+        for bad in [False,0,-1,2**31,'10',10.5]:
+            refused(U.verify_manifest,description(key,old,versionCode=bad))
+        refused(U.verify_manifest,manifest.replace(b'"test"',b'"oops"'))
+        refused(U.verified_files,good,'v1.2.10',U.identify(good),11)
+        refused(U.verify_manifest,manifest[:-1]+b'!')
+        refused(U.verify_manifest,b'x'*(U.MANIFEST_LIMIT+1))
+        for change in (dict(version='v1.2.10/other'),dict(notes='x'*1201),dict(repo='other'),
+                       dict(sha256='-'),dict(format=True),dict(url='other')):
+            refused(U.verify_manifest,description(key,old,**change))
+        refused(U.verify_manifest,old)
+        refused(U.verify,manifest)
+        with patch.object(U,'download_manifest',return_value=manifest) as meta, \
+                patch.object(U,'download',return_value=good) as fetch,patch.object(U.sp,'run') as system, \
+                patch.object(U,'health',return_value=True) as health:
+            initial=set(U.BASE.iterdir())
+            with ThreadPoolExecutor(10) as pool:
+                offers=list(pool.map(lambda _:U.check(),range(10)))
             info=U.check()
+            assert all(item==info for item in offers) and meta.call_count==1
+            assert U.check(refresh=True)==info and meta.call_count==2
+            assert not fetch.called and not U.STAGED.exists() and initial==set(U.BASE.iterdir())
+            assert info['notes']=='test' and info['token']==U.identify(good)
             assert info['newer'] and U.current()=='v1.2.9' and not system.called
             req=dict(op='update_install',target=info['available'],token=info['token'],rev=1)
             refused(U.start,dict(req,url='other'))
+            refused(U.start,dict(req,op='update_check'))
             refused(U.start,dict(req,target='v1.2.11'))
             refused(U.start,dict(req,token='0'*64))
-            with patch.object(U.time,'time',return_value=time.time()+920):refused(U.start,req)
+            with patch.object(U.time,'monotonic',return_value=time.monotonic()+920):refused(U.start,req)
+            meta.return_value=description(key,package(key,'v1.2.11'))
+            U.check(refresh=True)
+            refused(U.start,req)
+            meta.return_value=manifest
+            U.check(refresh=True)
+            with patch.object(U,'download_manifest',side_effect=U.UpdateError('offline')):
+                refused(U.check,True)
+                last=U._latest
+                assert U.check()==dict(info,warning='offline')
+                with patch.object(U.time,'monotonic',return_value=last[0]+901):
+                    refused(U.check)
+                    refused(U.start,req)
+                assert U._latest==last
+            U._check_error=None
+            assert U.check(refresh=True)==info
+            assert not fetch.called and not system.called
+            print('PASS repeated checks, explicit refresh, offline and changed release without package download')
             U.start(req)
             refused(U.start,req)
             assert system.call_args.args[0]==['systemctl','start','--no-block',U.UNIT]
-            U.STAGED.write_bytes(good[:-1]+b'?')
+            fetch.assert_not_called()
+            fetch.return_value=good[:-1]+b'?'
             U.worker()
+            fetch.assert_called_once_with('v1.2.10')
             assert U.status()['phase']=='failed' and U.current()=='v1.2.9'
+            fetch.side_effect=U.UpdateError('offline')
+            U.start(req);U.worker()
+            assert U.status()['phase']=='failed' and U.status()['message']=='offline'
+            fetch.side_effect=None
+            fetch.return_value=good
             U.check();U.start(req)
             with U.LOCK.open('a') as f:
                 fcntl.flock(f,fcntl.LOCK_EX)
@@ -97,15 +164,30 @@ def main():
             U.start(req);health.side_effect=[False,True];U.worker()
             assert U.status()['phase']=='failed' and 'Восстановлена' in U.status()['message']
             assert U.current()=='v1.2.9' and (U.BASE/'static/admin.js').read_text()=='release v1.2.9'
-            health.side_effect=None
+            # The SSH installer stages its own package. Never fetch it a second time.
+            U.STAGED.write_bytes(good)
+            health.side_effect=[False,True]
+            fetch.reset_mock()
             U.start(req);U.worker()
+            fetch.assert_not_called()
+            assert not U.STAGED.exists() and U.status()['phase']=='failed' and U.current()=='v1.2.9'
+            health.side_effect=None
+            with patch.object(U,'record',wraps=U.record) as status:
+                U.start(req);U.worker()
+            fetch.assert_called_once_with('v1.2.10')
+            assert [call.args[0] for call in status.call_args_list]==['queued','running','running','running','done']
+            assert not U.STAGED.exists()
             assert system.call_args.args[0]==['systemctl','restart','myproxy-control.service']
             assert U.status()['phase']=='done' and U.current()=='v1.2.10' and not U.running()
             assert (U.BASE/'static/admin.js').stat().st_size==U.FILE_LIMIT
             assert (U.BASE/'routes.json').read_bytes()==b'keep'
             assert not U.check()['newer']
-            fetch.return_value=old
-            assert not U.check()['newer']
+            meta.return_value=description(key,old)
+            assert not U.check(refresh=True)['newer']
+            with patch.object(U,'download_manifest',side_effect=U.UpdateError('offline')):
+                refused(U.check,True)
+                refused(U.check)
+            fetch.assert_called_once_with('v1.2.10')
             refused(U.start,req)
     print('PASS signed updates, explicit approval, lock, tamper checks, rollback, version order, no downgrade')
 if __name__=='__main__':main()

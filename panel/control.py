@@ -3228,6 +3228,9 @@ def run(q):
     op=q['op']
     if op=='amnezia_admin':return amnezia_admin(q)
     if op=='update_status':return dict(version=U.current(),update=U.status())
+    if op=='update_check':
+        require(set(q)<={'op','rev','refresh'} and type(q.get('refresh',False)) is bool,'Проверьте запрос обновления.')
+        return U.check(refresh=q.get('refresh',False))
     if op=='installer_check':
         require(set(q)=={'op','rev','kind'} and q['kind'] in ('exit','ipv6') and type(q['rev']) is int,
                 'Проверьте параметры команды.')
@@ -3321,7 +3324,7 @@ def run(q):
             if roster and roster[0]==st['rev'] and time.monotonic()-roster[1]<35:
                 result['clientsAt'],result['clientStats']=N.client_stats(roster[2],result['observedAt'])
         return result
-    if op in I.KEENETIC_OPS or op in I.OUTBOUND_REPAIR or op in ('outbound_preview','outbound_lookup','outbound_path','outbound_add','outbound_refresh','xray_save','xray_remove','xray_link','xray_original','xray_pause','xray_resume','xray_test','xray_rotate','add','channel_add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','ssh_repair','update_check','update_install','addresses','domains','domain_preview','route_probe','settings_restore','restore'):
+    if op in I.KEENETIC_OPS or op in I.OUTBOUND_REPAIR or op in ('outbound_preview','outbound_lookup','outbound_path','outbound_add','outbound_refresh','xray_save','xray_remove','xray_link','xray_original','xray_pause','xray_resume','xray_test','xray_rotate','add','channel_add','fingerprint','ssh_pin','ssh_test','ssh_store','ssh_forget','ssh_move','ssh_repair','update_install','addresses','domains','domain_preview','route_probe','settings_restore','restore'):
         reserve_operation(op)
         notify_routers=False
         try:
@@ -3341,7 +3344,6 @@ def run(q):
                 notify_routers=op=='domains' and result.get('saved') is True
                 return result
             if op=='addresses':return I.save_endpoint(q,sys.modules[__name__])
-            if op=='update_check':return U.check()
             if op=='update_install':
                 with lock:
                     require(not T.journal().exists(),'Дождитесь восстановления настроек.')
