@@ -83,9 +83,9 @@ def api(root):
     source='https://vpn.example.org/u/provider-secret'
     refused(run,'xray_save',url=source,name='CZ-A')
     refused(run,'xray_save',url=source,client='f'*24)
-    a=run('xray_save',url=source,name='IL-Alex',client=cz)['ref']
+    a=run('xray_save',url=source,name='IL-Test',client=cz)['ref']
     b=run('xray_save',url=source,name='CZ-Phone',client=il)['ref']
-    refused(run,'xray_save',url=source,name='IL-Alex',client=cz)
+    refused(run,'xray_save',url=source,name='IL-Test',client=cz)
     refused(run,'xray_save',url=source,client=a)
     rows=T.open_xray(N.settings());assert len(rows)==2
     link=lambda ref:run('xray_link',ref=ref)['link']
@@ -287,7 +287,7 @@ def statistics(root):
         meter=N.XrayMeter({first:ref,shared:ref,foreign:second})
     opts=json.loads(meter.configure('{}'))['services'][0]
     assert opts['listen']=='127.0.0.1' and opts['secret'] and not opts['dashboard']
-    peers={'10.8.1.2':('CZ-Alex',key),'10.8.1.3':('CZ-Alex',other)}
+    peers={'10.8.1.2':('CZ-Test',key),'10.8.1.3':('CZ-Test',other)}
     traffic={key:(30,200),other:(0,0)}
     handshake={key:(100,),other:(0,)}
     def stats():return traffic,handshake

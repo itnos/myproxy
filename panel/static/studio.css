@@ -274,7 +274,11 @@ body.private{background:light-dark(#f5f7fb,#101724)}
 #mp-route-lab .mp-account .mp-logo{width:34px;height:34px;border-radius:10px}
 #mp-route-lab .mp-account .mp-logo svg{width:25px;height:25px}
 #mp-route-lab .mp-brandname{font-weight:660;font-size:20px;letter-spacing:-.035em}
-#mp-route-lab #mpl-version{color:var(--soft);font-size:13px;font-weight:460;letter-spacing:0;margin-left:3px}
+#mp-route-lab #mpl-version{display:inline-block;color:var(--ac);font-size:13px;font-weight:460;line-height:24px;letter-spacing:0;margin-left:3px;text-decoration:none;white-space:nowrap;border-radius:4px}
+#mp-route-lab #mpl-version:empty{display:none}
+#mp-route-lab #mpl-version::after{content:"↗";margin-left:3px;font-size:.9em}
+#mp-route-lab #mpl-version:is(:hover,:focus-visible){text-decoration:underline;text-underline-offset:3px}
+#mp-route-lab #mpl-version:focus-visible{outline:2px solid var(--ac);outline-offset:2px}
 #mp-route-lab .mp-account-tools{margin-left:auto;gap:8px}
 #mp-route-lab button.mp-update{background:#ff9f38;color:#281705;min-height:40px;border:1px solid #b9600d;font-size:14px;font-weight:670;padding:9px 15px;gap:8px}
 #mp-route-lab button.mp-update .mp-ic{width:18px;height:18px;stroke-width:2.2;flex:none}
@@ -379,7 +383,7 @@ body.private{background:light-dark(#f5f7fb,#101724)}
   #mp-route-lab .mp-account .mp-logo{width:28px;height:28px;border-radius:9px}
   #mp-route-lab .mp-account .mp-logo svg{width:21px;height:21px}
   #mp-route-lab .mp-brandname{font-size:17px;line-height:1.15}
-  #mp-route-lab #mpl-version{display:block;font-size:11px;margin:2px 0 0}
+  #mp-route-lab #mpl-version{display:block;width:fit-content;font-size:12px;margin:0}
   #mp-route-lab .mp-account-tools :is(#mpl-logout,#mpl-domains) span{display:none}
   #mp-route-lab .mp-account-tools button{padding:0 5px;gap:4px;min-height:44px;min-width:44px}
   #mp-route-lab .mp-dash-head{padding-block:8px;gap:6px}

@@ -552,7 +552,7 @@ def main():
     draft_checks()
     probe_redirects()
     one,two,blocked='a'*24,'b'*24,'c'*24
-    peers={'10.8.1.1':('CZ-Alex',one),'10.8.1.2':('CZ-Test',two),'10.8.1.3':('ZZ-New',blocked)}
+    peers={'10.8.1.1':('CZ-Phone',one),'10.8.1.2':('CZ-Test',two),'10.8.1.3':('ZZ-New',blocked)}
     st=dict(nodes={'1':{},'2':{}},routingVersion=2,rules=dict(CZ='1',IL='2'),default='1',rev=9)
     for n in (1,2):N.health.record(n,st['nodes'][str(n)],True)
     assert not N.domain_enabled(st)
@@ -594,7 +594,7 @@ def main():
     raw,allowed,direct=N.domain_config(dict(st,domainRouting=on),peers)
     assert direct and set(allowed)=={'10.8.1.1','10.8.1.2'}
     assert json.loads(raw)['log']['disabled']
-    assert one not in raw and 'Alex' not in raw and '10.8.1.3/32' not in raw
+    assert one not in raw and 'Phone' not in raw and '10.8.1.3/32' not in raw
     # Отсутствующий сервер закрывает выход даже при прямом маршруте по умолчанию.
     raw,allowed,direct=N.domain_config(dict(st,nodes={'1':{}},domainRouting=dict(on,default='direct'),paused=[two]),peers)
     assert list(allowed)==['10.8.1.1']

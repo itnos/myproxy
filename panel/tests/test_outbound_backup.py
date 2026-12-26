@@ -62,7 +62,7 @@ def route_roundtrip(root,enabled):
         assert restored['domainRouting']==routes
         for k in ('rules','default','dnsOrder','routingVersion','nodes'):assert restored[k]==saved[k],k
         assert T.link_keys(restored)==snapshots[0]['peers']
-        assert N.classify('HOME-A',restored)=='4' and N.classify('Alex',restored)=='1'
+        assert N.classify('HOME-A',restored)=='4' and N.classify('Test',restored)=='1'
         assert N.domain_decision(routes,owner,'a.example.org')==('chain:4,1@120','Сайт')
         assert N.domain_decision(routes,owner,'example.net')==('chain:4,3,direct@120',None)
         with patch.object(N,'health',N.ExitHealth()):

@@ -1047,7 +1047,7 @@
 		body.replaceChildren(rows)
 		markRecent(db.observedAt)
 	}
-	const sampleName='Alex'
+	const sampleName='Test'
 	// На открытой главной читаем готовые замеры без запуска проверок и продления сеанса.
 	let statusRequest=null,pendingTimer=0
 	const checksPending=()=>Object.values(db.nodes).some(s=>s.subscriptionChecking||(!s.disabled&&s.health==='pending'))

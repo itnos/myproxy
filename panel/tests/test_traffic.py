@@ -329,7 +329,7 @@ def resource_history(path):
     print('PASS gaps, tick resets, changed core count, full disk, retry and 24-hour eviction')
 
 def policies():
-    peers={'10.8.1.1':('CZ-Alex',a),'10.8.1.2':('CZ-Tablet',b),'10.8.1.3':('IL-Home','c'*24)}
+    peers={'10.8.1.1':('CZ-Phone',a),'10.8.1.2':('CZ-Tablet',b),'10.8.1.3':('IL-Home','c'*24)}
     common=dict(list='site',target='direct',client='')
     own=dict(list='site',target='node:2',client=a)
     d=dict(enabled=True,default='direct',unknown='client',confirmed='direct',
@@ -361,7 +361,7 @@ def policies():
         # List contents no longer consume the per-client label budget.
         common['target']='direct'
         state.update(nodes=st['nodes'],paused=[])
-        peers={f'10.8.1.{n}':('CZ-Alex',f'{n:024x}') for n in range(1,151)}
+        peers={f'10.8.1.{n}':('CZ-Phone',f'{n:024x}') for n in range(1,151)}
         d['lists'][0]['domains']=[f'long-domain-{n}.example.org' for n in range(500)]
         plan=N.SwitchPlan(True)
         expanded=N.domain_config(state,peers,plan)

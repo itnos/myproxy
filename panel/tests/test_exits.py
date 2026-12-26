@@ -25,7 +25,7 @@ def ordinary(root):
     a,b,d,e=map(client,range(4))
     default=N.assignments(before,peers)
     assert list(default.values())==[1,3,1,1]
-    assert N.classify('cZ-Алекс',before)=='3' and N.classify('Unknown-Router',before)=='1'
+    assert N.classify('cZ-Тест',before)=='3' and N.classify('Unknown-Router',before)=='1'
     assert N.classify('',before) is None
     legacy=dict(before,exitProfiles=N.exit_profiles(before))
     assert N.assignments(legacy,peers)==default and C.routing_stamp(legacy)==C.routing_stamp(before)

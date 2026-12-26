@@ -303,7 +303,7 @@ def main():
                    ('Office-Router','IL'),('Office Router','IL'),('Дом-Роутер','IL'),('CZ-','IL'),('  ',None)]:
         assert N.classify(name,st)=={'IL':'0','CZ':'1',None:None}[c]
     st['default']=None
-    assert N.classify('Alex',st) is None and N.classify('Office-Router',st) is None
+    assert N.classify('Test',st) is None and N.classify('Office-Router',st) is None
     assert N.classify('IL-Олег',st)=='0'
     for addr in ['10.0.0.4','127.0.0.1','::1','169.254.169.254','::ffff:127.0.0.1','something','ff02::1','fe80::12','224.0.0.1','192.168.1.1']:
         try: C.netparse(addr,{'nodes':{}})
