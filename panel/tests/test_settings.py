@@ -675,6 +675,7 @@ def access_roundtrip(root):
         assert not N.settings()['nodes']['1'].get('relocated') and N.settings()['nodes']['3']['relocated']
     print('PASS SSH save, metadata only, pinning, access-only recovery, encrypted move, fresh vault, explicit channel change')
 
+@patch.object(P,'installer_status',new=lambda kind='exit':dict(installer='ok'))
 def channel_tests(root,netparse):
     st,events,_,_=fixture(root)
     N.BASE=Path(__file__).resolve().parents[1]
@@ -690,6 +691,22 @@ def channel_tests(root,netparse):
         if args[2]=='show':return peer+' '+commands[-1]
         raise AssertionError(args[:2])
     def run(op,**kwargs):return C.run(dict(op=op,rev=N.settings()['rev'],**kwargs))
+    with patch.object(C.U,'BASE',N.BASE):
+        assert run('installer_check',kind='ipv6')==dict(installer='ok',ref=C.U.current())
+    with patch.object(C.U,'current',side_effect=['v1.2.3','v1.2.4']):
+        refused(run,'installer_check',kind='exit')
+    refused(run,'installer_check',kind='other')
+    refused(run,'installer_check',kind='exit',url='elsewhere')
+    for error in ('missing','invalid'):
+        with patch.object(P,'installer_status',return_value=dict(installer=error,message='file unavailable')):
+            for op in ('transport_invite','invite'):
+                assert run(op,id=1,mode='reverse4')==dict(installer=error,error='file unavailable')
+                assert not P.pending()
+            q=dict(id=1,mode='repair4',owner=st['nodes']['1']['ownerKey'])
+            with patch.object(C,'repair_check',side_effect=[True,False]):
+                assert run('transport_invite',**q)==dict(working=True)
+                assert run('transport_invite',**q)==dict(installer=error,error='file unavailable')
+            assert not P.pending()
     def ticket(mode):
         result=run('transport_invite',id=1,mode=mode)
         assert result['token'] not in result['command']+str(P.view()) and ' switch ' in result['command']
@@ -725,7 +742,9 @@ def channel_tests(root,netparse):
         add=dict(host='1.1.1.1',name='IL (IPv4)',code='IL')
         sk=key()
         with patch.object(P,'candidates',return_value=[5,6]),patch.object(P,'keypair',return_value=(sk,public(sk))):
-            result=run('invite',**add)
+            with patch.object(P,'installer_status',return_value=dict(installer='unavailable',message='network')):
+                result=run('invite',**add)
+                assert result['warning']=='network' and 'sha256sum' in result['command']
             claim=dict(op='enroll',id=result['pending']['id'],token=result['token'],used=[5],
                        pub=public(key()),**{'from':add['host']})
             refused(C.run,claim)

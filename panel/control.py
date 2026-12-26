@@ -3228,6 +3228,20 @@ def run(q):
     op=q['op']
     if op=='amnezia_admin':return amnezia_admin(q)
     if op=='update_status':return dict(version=U.current(),update=U.status())
+    if op=='installer_check':
+        require(set(q)=={'op','rev','kind'} and q['kind'] in ('exit','ipv6') and type(q['rev']) is int,
+                'Проверьте параметры команды.')
+        ref=U.current()
+        result=P.installer_status(q['kind'])
+        require(ref==U.current(),'Версия изменилась. Обновите страницу.')
+        return dict(result,ref=ref)
+    # No network waits under the panel lock. Do not create a one-time code
+    # if the matching installer is gone or its checksum is wrong.
+    if op in ('invite','transport_invite'):
+        availability=P.installer_status()
+        installer_error=None
+        if availability['installer'] in ('missing','invalid'):
+            installer_error=dict(error=availability['message'],installer=availability['installer'])
     if op=='domain_normalize':
         # Pure draft validation. It must never reserve the writer, resolve
         # names on the network, save the configuration or trigger router sync.
@@ -3354,10 +3368,15 @@ def run(q):
             require('exitProfiles' not in st and not st.get('clientExits') and not st.get('skipCommonRules'),
                     'Обновите страницу и откройте раздел «Выходы».')
         if op in T.CLIENT_OPS:return T.manage_client(q,st,sys.modules[__name__])
-        if op=='invite':
-            return P.invite(q,st,sys.modules[__name__])
-        if op=='transport_invite':
-            return P.change_ticket(q,st,sys.modules[__name__])
+        if op in ('invite','transport_invite'):
+            if op=='invite':
+                if installer_error:return installer_error
+                result=P.invite(q,st,sys.modules[__name__])
+            else:
+                result=P.change_ticket(q,st,sys.modules[__name__],installer_error=installer_error)
+            if availability['installer']=='unavailable' and 'command' in result:
+                result['warning']=availability['message']
+            return result
         if op=='revoke':return P.revoke(q)
         if op in ('export','preview','clients_preview','clients_restore',
                   'settings_preview','settings_plan','settings_reset'):

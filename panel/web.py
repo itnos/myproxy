@@ -465,6 +465,10 @@ def manage():
         if set(q)!={'op','rev',field}:return err('Проверьте параметры уведомлений Telegram.',400)
         return send_control(q)
     if isinstance(q,dict) and q.get('op')=='domain_normalize':return normalize_draft(q)
+    if isinstance(q,dict) and q.get('op')=='installer_check':
+        if set(q)!={'op','rev','kind'} or q['kind'] not in ('exit','ipv6') or type(q['rev']) is not int:
+            return err('Проверьте параметры команды.',400)
+        return send_control(q)
     if isinstance(q,dict) and q.get('op')=='resources':
         if set(q)!={'op','rev','period'} or q['period'] not in ('now','hour','day'):return err()
         return send_control(q)

@@ -34,9 +34,10 @@ def main(d):
     C.probe=lambda n,s:True
     request=dict(op='invite',host='9.9.9.9',name='CZ-01',code='CZ',prefix='CZ',rev=1)
     result=C.run(request)
-    assert result['command'].startswith('bash <(wget -nv -O- https://raw.githubusercontent.com/')
-    assert '/setup.sh) --exit 8.8.8.8 join 9.9.9.9 ' in result['command']
-    assert 'sha256sum' not in result['command']
+    meta=json.loads((base/'repository.json').read_text())
+    assert 'https://github.com/itnos/myproxy/releases/download/'+meta['ref']+'/install-exit.sh' in result['command']
+    assert 'bash "$f" 8.8.8.8 join 9.9.9.9 ' in result['command']
+    assert 'sha256sum' in result['command'] and meta['sha256'] in result['command']
     denied(C.run,request)
     assert result['token'] not in result['command']+(d/'pending.json').read_text()+str(P.view())
     C.run(dict(op='revoke',id=result['pending']['id'],rev=1))
@@ -118,4 +119,5 @@ def main(d):
     assert data['amnezia']['clientsTable']==current[0]['clientsTable']
     assert T.serial(N.settings())['peers']==data['peers']
     print('PASS archive round-trip, tampering, wrong password, safe preview, deletion, rollback and restore with test keys')
-with tempfile.TemporaryDirectory() as tmp:main(Path(tmp))
+with tempfile.TemporaryDirectory() as tmp,patch.object(P,'installer_status',return_value={'installer':'ok'}):
+    main(Path(tmp))

@@ -1,4 +1,4 @@
-import sys, os, tempfile, secrets, time, base64
+import sys, os, tempfile, secrets, time, base64, io
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
@@ -450,9 +450,24 @@ def main():
             assert login_origin('https://vpn.example.com','https://vpn.example.com')==401
             W.failures.clear()
         assert not W.read()['must_change'] and 'until' not in W.read()
+        # Test the web boundary including send_control. Only the local controller socket is synthetic.
+        with patch.object(W.socket,'socket') as sock:
+            channel=sock.return_value.__enter__.return_value
+            for endpoint,request in [('manage',dict(op='invite',host='192.0.2.1',name='Test',code='')),
+                                     ('transfer',dict(op='transport_invite',id=1,mode='reverse4',password=pw))]:
+                channel.makefile.return_value=io.BytesIO(b'{"error":"update first","installer":"missing"}\n')
+                response=api(endpoint,rev=1,**request)
+                assert response.status_code==400 and response.json==dict(error='update first',installer='missing')
+                assert pw.encode() not in channel.sendall.call_args.args[0]
         with patch.object(W,'send_control',return_value=dict(ok=True)) as update:
             assert api('manage',op='update_install',rev=1,url='elsewhere').status_code==400
             assert not update.called
+            assert api('manage',op='installer_check',rev=1,kind='exit',url='elsewhere').status_code==400
+            assert api('manage',op='installer_check',rev=1,kind='other').status_code==400
+            assert not update.called
+            for kind in ('exit','ipv6'):
+                assert api('manage',op='installer_check',rev=1,kind=kind).status_code==200
+                assert update.call_args.args[0]==dict(op='installer_check',rev=1,kind=kind)
             assert api('manage',op='update_check',rev=1).status_code==200
             assert api('manage',op='update_install',rev=1,target='v1.2.1',token='test').status_code==200
             assert update.call_args.args[0]['target']=='v1.2.1'

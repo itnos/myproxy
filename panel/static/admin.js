@@ -167,6 +167,7 @@
 		if(!r.ok){
 			const error=new ResponseError(result?.error||'Операция не завершена.')
 			if(result?.sourceIssue===true)error.sourceIssue=true
+			if(result?.installer==='missing')error.updateRequired=true
 			throw error
 		}
 		const ttl=r.headers.get('X-MP-Session-TTL')
@@ -188,8 +189,10 @@
 		if(editor.open){notice('editor-error','');notice('editor-wait',wait)}
 		else say('wait',wait)
 		try{await fn()}catch(e){
-			notice(editor.open?'editor-error':el('flow').hidden?'message':'error',e.message||'Ошибка сети. Обновите страницу.')
-			if(editor.open)el('editor-error').scrollIntoView({block:'nearest'})
+			const target=editor.open?'editor-error':el('flow').hidden?'message':'error'
+			notice(target,e.message||'Ошибка сети. Обновите страницу.')
+			if(e.updateRequired)el(target).append(updateAction())
+			if(editor.open||e.updateRequired)el(target).scrollIntoView({block:'nearest'})
 		}finally{
 			loading=false
 			lock.forEach(n=>n.disabled=false)
@@ -1449,9 +1452,17 @@
 	async function load(msg,keepPosition=false){db=await api({op:'state'});render(msg,keepPosition)}
 	const updating=u=>u&&['queued','running'].includes(u.phase)
 	let releaseRequest=null, releaseInfo=null, releaseError=''
+	const openUpdate=()=>task(checkUpdate,'Проверяю выпуск на GitHub и его подпись…')
+	function updateAction(){
+		const button=bt('Обновить MyProxy',openUpdate,'mp-update')
+		button.prepend(icon('download'))
+		return button
+	}
 	function showRelease(){
 		const offer=releaseInfo?.newer && releaseInfo.installed===db.version && !updating(db.update)
-		notice('update',offer?'Обновить MyProxy до '+releaseInfo.available:'')
+		const update=el('update')
+		update.hidden=!offer
+		if(offer)update.replaceChildren(icon('download'),make('span','','Обновить MyProxy до '+releaseInfo.available))
 		const failed=db.update?.phase==='failed'&&(db.observedAt||Date.now()/1000)-db.update.at<3600
 		notice('update-result',releaseError||((failed||updating(db.update))?db.update.message:''))
 	}
@@ -1959,17 +1970,44 @@
 			'Сервер также исчезнет из выбранных серверов Telegram.')
 		if(s.imported)detail('Конфиг этого выхода будет удалён из MyProxy.'+(s.subscription?' Остальные серверы подписки сохранятся.':''))
 		else detail('Будут удалены локальный туннель и его ключи.'+(s.ssh?' Сохранённый доступ SSH тоже удалится.':'')+' Выходной VPS и подключения других входов сохранятся.')
-		if(s.cleanup){
-			detail('Если хотите также убрать эту связку на выходном VPS, сохраните команду сейчас и выполните её там после удаления.')
-			copyBox('Команда для выходного VPS',s.cleanup)
+		let checking=false
+		const cleanup=s.cleanup?make('div'):null
+		if(cleanup){
+			detail('Чтобы убрать связку и на выходном VPS, сохраните команду заранее. После удаления сервера из панели получить эту команду будет нельзя. Выполните её на выходном VPS после удаления.')
+			fields.append(cleanup)
 		}
 		const name=input('Для подтверждения введите '+s.name)
 		const submit=bt('Удалить сервер из панели',()=>change({op:'remove',id,confirm:name.value,confirmKey:check?.checked?db.nodes[dest.value]?.fingerprint:null,replacement:dest?.value?+dest.value:null},'Связка '+s.name+' удалена на этом входе.'),'mp-mainbtn')
-		const validate=()=>{submit.disabled=name.value!==s.name||!!(dest&&!dest.value&&tags(String(id)).length)}
+		const validate=()=>{submit.disabled=checking||name.value!==s.name||!!(dest&&!dest.value&&tags(String(id)).length)}
 		name.oninput=validate
 		if(dest)dest.addEventListener('change',validate)
 		fields.append(submit)
 		validate()
+		if(cleanup)installerBox('Команда для выходного VPS',s.cleanup,cleanup,'exit',busy=>{checking=busy;validate()})
+	}
+	// Move, cleanup and IPv6 help don't issue a ticket. Check only when
+	// the administrator actually opens the relevant instructions.
+	async function installerBox(label,value,parent=fields,kind='exit',busy=()=>{}){
+		const box=make('div','mp-install-command')
+		parent.append(box)
+		async function check(){
+			busy(true)
+			box.replaceChildren(txt('Проверяю файл на GitHub…'))
+			let result
+			try{
+				result=await api({op:'installer_check',kind})
+				if(result.ref!==db.version)throw Error('Версия панели изменилась. Обновите страницу.')
+			}catch(e){
+				box.replaceChildren(txt(e.message,'mp-error'),bt('Повторить проверку',check))
+				return
+			}finally{busy(false)}
+			if(!box.isConnected)return
+			box.replaceChildren()
+			if(result.message)box.append(txt(result.message,'mp-backup-warning'))
+			if(result.installer==='missing')box.append(updateAction())
+			if(['ok','unavailable'].includes(result.installer))copyBox(label,value,box)
+		}
+		await check()
 	}
 	function copyBox(label,value,parent=fields){
 		const box=make('textarea','mp-copy')
@@ -2082,6 +2120,7 @@
 		screen(p.name+' · '+p.ip,p.repair?'Восстановление подключения':p.change?'Переход на '+transport({transport:p.change}):'Обратный IPv4')
 		summary('Код действует один раз до '+clock(p.until)+' по времени устройства. После закрытия этой страницы код больше не показывается.')
 		detail('В консоли выходного VPS выполните команду от root. Дождитесь запроса кода, затем вставьте его отдельно.')
+		if(result.warning)fields.append(txt(result.warning,'mp-backup-warning'))
 		copyBox(p.repair?'1. Команда восстановления':p.change?'1. Команда переключения':'1. Команда установки',result.command)
 		copyBox('2. Одноразовый код',result.token)
 		if(p.change){
@@ -2419,8 +2458,12 @@
 		if(!db.ipv6Command)return
 		const help=make('details','mp-ip-help')
 		help.append(make('summary','','Проверить IPv6 в консоли VPS'))
-		help.append(txt('Откройте консоль выходного VPS у хостера или подключитесь к нему по SSH через IPv4. Выполните команду от root. Она загрузит утилиту этой версии MyProxy с GitHub и сверит контрольную сумму.'))
-		copyBox('Команда для выходного VPS',db.ipv6Command,help)
+		help.append(txt('Откройте консоль выходного VPS у хостера или подключитесь к нему по SSH через IPv4. Выполните команду от root. Команда загрузит утилиту для установленной версии MyProxy и проверит её контрольную сумму.'))
+		const slot=make('div')
+		help.append(slot)
+		help.ontoggle=()=>{
+			if(help.open&&!slot.childElementCount)installerBox('Команда для выходного VPS',db.ipv6Command,slot,'ipv6')
+		}
 		help.append(txt('Сначала утилита только проверит сеть. Если найдёт однозначный шлюз, предложит временный маршрут до MyProxy. Для изменения маршрута всего VPS она отдельно попросит подтверждение. Enter отменяет действие. После исправления вернитесь сюда и повторите проверку.'))
 		parent.append(help)
 	}
@@ -2489,7 +2532,7 @@
 		if(reverse){
 			const host=source?null:input('Публичный IPv4 выходного VPS',draft.host||'')
 			detail('Одноразовый код будет привязан к этому адресу на 10 минут. Нужны Linux x86_64, systemd, TUN и прямой публичный IPv4.')
-			main('Создать приглашение',()=>task(async()=>ticket(await api({op:'invite',host:source?source.ip:host.value.trim(),code:geo.value,name:name.value.trim()}))))
+			main('Создать приглашение',()=>task(async()=>ticket(await api({op:'invite',host:source?source.ip:host.value.trim(),code:geo.value,name:name.value.trim()})),'Проверяю установщик на GitHub…'))
 			return
 		}
 		if(saved){
@@ -2625,7 +2668,7 @@
 			fields.append(make('h2','mp-divider','Вручную через терминал'))
 		}else if(paired(id,s))fields.append(bt('Настроить доступ SSH',()=>sshSettings(id)))
 		detail('Выполните команду на выходном VPS от root. Сверьте адрес нового входа, подтвердите MOVE и проверьте внешний IPv4.')
-		copyBox('Команда переключения',s.move)
+		installerBox('Команда переключения',s.move)
 	}
 	function sshInput({confirmAdmin=false,fullAccess=false,parent=fields}={}){
 		const field=input(fullAccess?'Пароль сервера или закрытый SSH-ключ':'Пароль или закрытый SSH-ключ','','password',10240,parent)
@@ -6855,7 +6898,7 @@
 		})
 	}
 	el('add-exit').onclick=()=>editExit()
-	el('update').onclick=()=>task(checkUpdate,'Проверяю выпуск на GitHub и его подпись…')
+	el('update').onclick=openUpdate
 	el('add').onclick=()=>onboard()
 	// A second tab may have extended the idle deadline or ended this session.
 	// Ask the server without keeping the session alive, even in an open editor.

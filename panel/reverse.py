@@ -1,6 +1,7 @@
 """One short-lived, IP-bound invitation. Only public metadata is visible via state()."""
 import base64,hashlib,hmac,ipaddress as ip,json,re,secrets,socket,time,shlex
 from pathlib import Path
+import subprocess as sp
 import network as N
 import exit_profile as E
 from network import R,cmd,put
@@ -30,25 +31,61 @@ def parallel(node,mode):
 def address_scope(st,mode):
     return {'nodes':{k:v for k,v in st['nodes'].items() if not parallel(v,mode)}}
 def gateway():return str(ip.IPv4Address((N.ROOT/'gateway').read_text().strip()))
-def release():
+def release(kind='exit'):
     meta=json.loads((N.BASE/'repository.json').read_text())
-    check(re.fullmatch('[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',meta['repo']) and
-          re.fullmatch(r'v\d+\.\d+\.\d+',meta['ref']) and re.fullmatch('[0-9a-f]{64}',meta['sha256']),'Проверьте настройки релиза.')
-    return 'https://raw.githubusercontent.com/'+meta['repo']+'/'+meta['ref']+'/setup.sh'
+    tag=meta['ref']
+    check(meta['repo']=='itnos/myproxy' and re.fullmatch(r'v(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}',tag)
+          and kind in ('exit','ipv6'),'Проверьте настройки релиза.')
+    name,key=('install-exit.sh','sha256') if kind=='exit' else ('check_ipv6.py','ipv6Sha256')
+    digest=meta.get(key)
+    if kind=='ipv6' and not digest:return None
+    check(re.fullmatch('[0-9a-f]{64}',digest),'Проверьте контрольную сумму выпуска.')
+    return tag,'https://github.com/itnos/myproxy/releases/download/'+tag+'/'+name,digest
+
+def installer_status(kind='exit'):
+    # Only on demand. No GitHub API token and no user-supplied URL or ref.
+    asset=release(kind)
+    if not asset:return dict(installer='missing',message='Сначала обновите панель MyProxy.')
+    tag,url,digest=asset
+    try:
+        data=sp.run(['/usr/bin/curl','-q','--noproxy','*','--proto','=https','--proto-redir','=https',
+                     '-sSL','--max-redirs','4','--connect-timeout','3','--max-time','6','--max-filesize','131072',
+                     '--write-out','%{http_code}',url],stdout=sp.PIPE,stderr=sp.DEVNULL,timeout=7,check=True).stdout
+    except (OSError,sp.SubprocessError):
+        data=b''
+    if data[-3:] in (b'404',b'410'):
+        return dict(installer='missing',message=f'Файл MyProxy {tag} больше недоступен на GitHub. Сначала обновите панель, затем получите новую команду.')
+    if data[-3:]!=b'200':
+        return dict(installer='unavailable',message='Панель не смогла проверить файл на GitHub. Команда проверит его на выходном VPS перед запуском.')
+    if hashlib.sha256(data[:-3]).hexdigest()!=digest:
+        return dict(installer='invalid',message=f'Контрольная сумма файла MyProxy {tag} не совпала. Запуск отменён.')
+    return dict(installer='ok')
+
+def verified_command(asset,interpreter,args):
+    # Recheck at the exit even if the panel has just verified the same release.
+    # Neither downloading nor checksum verification consumes the invitation code.
+    tag,url,digest=asset
+    family='-4 ' if interpreter=='python3 -IB' else ''
+    return ('(set -eu; umask 077; f=$(mktemp); trap \'rm -f -- "$f"\' EXIT; '
+            'log=$(LC_ALL=C wget '+family+'--https-only -S -nv -T 30 -t 3 -O "$f" '+url+' 2>&1) || { rc=$?; '
+            'if echo "$log" | grep -Eq "HTTP/[0-9.]+ (404|410)( |$)"; then '
+            'echo "Файл MyProxy '+tag+' недоступен. Сначала обновите панель и получите новую команду." >&2; '
+            'else case $rc in 127) echo "Не найден wget. Установите wget и повторите попытку.";; '
+            '5) echo "Ошибка TLS. Проверьте сертификаты и время на VPS.";; '
+            '3) echo "Ошибка записи. Проверьте место на диске.";; '
+            '*) echo "Ошибка загрузки с GitHub (wget $rc). Повторите попытку.";; esac >&2; fi; exit 1; }; '
+            'printf "%s  %s\\n" '+digest+' "$f" | sha256sum -c - >/dev/null || '
+            '{ echo "Контрольная сумма не совпала. Запуск отменён." >&2; exit 1; }; '
+            +interpreter+' "$f" '+shlex.join(list(map(str,args)))+')')
+
 def command(*args):
-    return 'bash <(wget -nv -O- '+release()+') --exit '+shlex.join([gateway(),*map(str,args)])
+    return verified_command(release(),'bash',[gateway(),*args])
 def ipv6_command(peer):
-    # Manual console only. Pin both the release tag and the script hash from this panel build.
-    meta=json.loads((N.BASE/'repository.json').read_text())
-    digest=meta.get('ipv6Sha256')
-    if not digest:return None
+    asset=release('ipv6')
+    if not asset:return None
     addr=ip.IPv6Address(peer)
-    check(meta['repo']=='itnos/myproxy' and re.fullmatch('[0-9a-f]{64}',digest)
-          and not addr.scope_id and addr.is_global and addr in ip.ip_network('2000::/3'),'Проверьте версию утилиты IPv6.')
-    url=release().removesuffix('setup.sh')+'tools/check_ipv6.py'
-    return ('(set -eu; umask 077; dir=$(mktemp -d); trap \'rm -f -- "$dir/ipv6.py"; rmdir -- "$dir"\' EXIT; '
-            'cd "$dir"; wget -4 --https-only -T 15 -t 2 -nv -O ipv6.py '+shlex.quote(url)+'; '
-            'echo "'+digest+'  ipv6.py" | sha256sum -c -; python3 -IB ipv6.py '+str(addr)+' --interactive)')
+    check(not addr.scope_id and addr.is_global and addr in ip.ip_network('2000::/3'),'Проверьте адрес IPv6.')
+    return verified_command(asset,'python3 -IB',[addr,'--interactive'])
 # Access is serialized by the controller. The responder runs independently
 # and holds no panel lock while the exit waits for UDP replies.
 _trial=None
@@ -128,7 +165,7 @@ def invite(q,st,c):
     store(d)
     return dict(command=line,token=secret,pending=view())
 
-def change_ticket(q,st,c):
+def change_ticket(q,st,c,*,installer_error=None):
     """Only an authenticated administrator can choose the slot and transport."""
     check(not pending(),'Сначала завершите подключение по коду или отзовите код.')
     n=q.get('id')
@@ -138,6 +175,8 @@ def change_ticket(q,st,c):
     if mode=='repair4':
         check(set(q)=={'op','rev','id','mode','owner'},'Проверьте запрос восстановления.')
         if c.repair_check(st,n,q['owner']):return dict(working=True)
+    if installer_error:return installer_error
+    if mode=='repair4':
         secret=secrets.token_urlsafe(24)
         peer=route4(row['ip'])[1]
         d=dict(name=row['name'],code=row['code'],ip=row['ip'],until=int(time.time())+600,id=secrets.token_hex(10),
