@@ -1732,7 +1732,8 @@
 		body.append(options)
 		return optionWithHelp(options,'Не использовать общие правила',skipCommon(id),
 			'Для каждого клиента этого выхода действуют только его персональные правила для сайтов и IP. Общие правила, включая блокировки, не учитываются.',
-			'Остальной трафик идёт через этот выход даже в режиме «Напрямую». Для резерва DNS можно использовать только серверы этого выхода. Если ни один из них не отвечает, сайты по имени могут не открыться.',
+			'Если персональных правил нет или ни одно не подошло, трафик идёт через этот выход. Настройки маршрутов в разделе «Если правило не подошло» не учитываются, даже если там выбрано «Напрямую».',
+			'Для резерва DNS можно использовать только серверы этого выхода. Если ни один из них не отвечает, сайты по имени могут не открыться.',
 			'Настройка действует для Amnezia и Xray. Списки на Keenetic остаются прежними.')
 	}
 	function editDefault(){
@@ -5502,11 +5503,22 @@
 				const body=make('div','mp-route-body')
 				wrap.append(head,body)
 				sections.append(wrap)
-				return {wrap,body,caption}
+				return {wrap,head,body,caption}
 			}
 			displayLists(section('lists','Списки',d.lists.length))
 			const selected=displayRules(section('rules','Правила маршрутизации',d.rules.length),edited)
 			const fallback=section('fallback','Если правило не подошло')
+			const scope=make('span','mp-route-scope')
+			const label=make('span','','Только для выходов с общими правилами')
+			label.id='mp-fallback-scope'
+			fallback.head.setAttribute('aria-describedby',label.id)
+			const help=optionHelp('Когда действуют эти маршруты?',
+				'MyProxy проверяет сначала персональные правила, затем общие. Если совпадений нет, выбирает один из трёх маршрутов ниже.',
+				'Если на выходе включено «Не использовать общие правила», эти три маршрута не учитываются. Если персональных правил нет или ни одно не подошло, трафик идёт через назначенный выход.',
+				'Если проверка ECH включена, она действует и при прямом выходе по персональному правилу.')
+			help.addEventListener('click',event=>event.preventDefault())
+			scope.append(label,help)
+			fallback.caption.before(scope)
 			const guard=make('div','mp-ech')
 			const ech=toggle('Проверять ECH','',checkEch(d))
 			ech.setAttribute('role','switch')
@@ -5635,8 +5647,7 @@
 				unnamed.querySelector('#mp-route-unknown option[value=direct]').textContent=guarded?'Напрямую с проверкой ECH':'Напрямую с вашего сервера'
 				risk.textContent=safeIp?'HTTPS по IP без видимого имени пойдёт через основной шлюз клиента. Другие запросы могут выйти напрямую.':
 					'Напрямую пойдут и сайты без видимого домена. Они увидят IP вашего сервера.'
-				fallback.caption.textContent=(db.skipCommonRules?.length?'Для выходов с общими правилами\n':'')+
-					'Домен виден · '+short(d.default)+(guarded&&d.default==='direct'?' без ECH':'')+
+				fallback.caption.textContent='Домен виден · '+short(d.default)+(guarded&&d.default==='direct'?' без ECH':'')+
 					'\nHTTP по IP · '+short(d.confirmed)+'\n'+(safeIp?'HTTPS по IP · основной шлюз клиента\nПрочее · '+short(d.unknown):'HTTPS по IP и прочее · '+short(d.unknown))
 				refreshDns()
 				risk.hidden=d.unknown!=='direct'
