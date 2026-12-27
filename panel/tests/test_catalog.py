@@ -1,5 +1,6 @@
 """Service catalog integration. Local files, isolated routes, no live services."""
 import copy
+import ipaddress
 import json
 import secrets
 import sys
@@ -76,6 +77,42 @@ class Catalog(unittest.TestCase):
         for key, values in rows.items():
             (self.repo / 'lists' / (key+'.txt')).write_bytes(N.catalog_text(values))
         return build(self.repo, self.private, revision, self.labels)
+
+    def test_only_reviewed_individual_ips_may_be_shared_by_ai_services(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        base = self.root / 'test-pair'
+        (base / 'lists').mkdir(parents=True)
+        addr = '11.2.3.4'
+        labels = dict(claude='Claude', chatgpt='ChatGPT', video='Видео')
+        for key in labels:
+            items = [key+'.example'] + ([addr] if key != 'video' else [])
+            (base / 'lists' / (key+'.txt')).write_bytes(N.catalog_text(items))
+        shared = base / 'shared-ipv4.txt'
+        answers = base / 'answers.txt'
+        answers.write_text('chatgpt.example '+addr+'\n')
+        with patch.object(build_catalog, 'LABELS', labels), redirect_stdout(StringIO()):
+            self.assertEqual(build_catalog.review(base), 1)
+            shared.write_text(addr+'\n')
+            self.assertEqual(build_catalog.review(base, answers=answers), 0)
+            build(base, self.private, 1)
+            lookup = check_catalog.routes(base)
+            self.assertEqual(lookup(addr)[1], 'claude')
+            self.assertEqual(lookup('chatgpt.example', addr)[1], 'chatgpt')
+            answers.write_text('video.example '+addr+'\n')
+            self.assertGreater(build_catalog.review(base, answers=answers), 0)
+            video = base / 'lists/video.txt'
+            for forbidden in (addr, '11.2.3.0/24'):
+                video.write_bytes(N.catalog_text(['video.example', forbidden]))
+                self.assertGreater(build_catalog.review(base), 0)
+            video.write_bytes(N.catalog_text(['video.example']))
+            (base / 'lists/chatgpt.txt').write_bytes(N.catalog_text(['chatgpt.example', '11.2.3.4/31']))
+            self.assertGreater(build_catalog.review(base), 0)
+            (base / 'lists/chatgpt.txt').write_bytes(N.catalog_text(['chatgpt.example']))
+            self.assertGreater(build_catalog.review(base), 0)
+            shared.write_text('11.2.3.0/24\n')
+            with self.assertRaises(N.DomainError):
+                build_catalog.review(base)
 
     def test_review_added_service_and_dns_control(self):
         from contextlib import redirect_stdout
@@ -169,9 +206,9 @@ class Catalog(unittest.TestCase):
                     b'1.1.1.1\nx.example\n',b'x.example\n1.1.1.1\n',b'*.example.org\n'):
             with self.assertRaises(N.DomainError):N.catalog_parse(raw)
         self.assertEqual(N.catalog_parse(b'x.example\n\n1.1.1.1\n'),['x.example','1.1.1.1'])
-        self.assertEqual(len(N.catalog_parse(N.catalog_text(['x%d.example'%i for i in range(10000)]))),10000)
+        self.assertEqual(len(N.catalog_parse(N.catalog_text(['x%d.example'%i for i in range(10001)]))),10001)
         with self.assertRaises(N.DomainError):
-            N.catalog_parse(N.catalog_text(['x%d.example'%i for i in range(10001)]))
+            N.catalog_parse(N.catalog_text(['x%d.example'%i for i in range(N.CATALOG_ENTRIES+1)]))
 
     def test_signed_update_transaction_and_priority(self):
         self.assertFalse(C.refresh_catalog())
@@ -426,6 +463,96 @@ class Catalog(unittest.TestCase):
             undo.assert_called_once()
         self.assertEqual(N.settings(),old)
         self.assertFalse(C._ks_changed.is_set())
+
+    def test_independent_limits_at_capacity_and_signed_pins(self):
+        values=['11.%d.%d.%d'%(i>>16,(i>>8)&255,i&255) for i in range(100_000)]
+        doc=self.publish(2,video=values)
+        signed=C.catalog_read(doc,['video'])['video']
+        self.assertEqual(signed[1],values)
+        with self.assertRaisesRegex(C.Reject,'100 000'):C.catalog_read(doc,['video','audio'])
+        base=dict(id='media',name='Видео',subdomains=True)
+        manual=values[:1]+['manual%d.example'%n for n in range(9999)]
+        group=N.catalog_group(base,manual,[signed],True)
+        d=dict(self.d,lists=[group],rules=self.d['rules'][:2])
+        self.assertEqual(N.domain_settings(d),d)
+        self.assertEqual(len(group['domains']),109_999)
+        self.assertEqual(N.catalog_parts(group)[0],manual)
+        more=N.catalog_group(base,manual+[values[1]],[signed],True)
+        with self.assertRaisesRegex(N.DomainError,'10 000'):N.domain_settings(dict(d,lists=[more]))
+        with self.assertRaisesRegex(N.DomainError,'10 000'):
+            N.domain_settings(dict(d,lists=[dict(base,domains=values)]))
+        with self.assertRaisesRegex(N.DomainError,'100 000'):
+            N.domain_settings(dict(d,lists=[N.catalog_group(base,[],[signed,self.sources[1]],True)]))
+        forged=copy.deepcopy(group)
+        forged['catalog']['manual'].pop()
+        with self.assertRaises(N.DomainError):N.domain_settings(dict(d,lists=[forged]))
+        # A real signature and a valid source in another list cannot
+        # increase the number of unrelated manual entries.
+        with self.assertRaisesRegex(N.DomainError,'10 000'):
+            N.domain_settings(dict(d,lists=[group,self.d['lists'][-1]]))
+
+    def test_catalog_router_confirmation_and_backup(self):
+        import test_keenetic_sync as ks
+        server=self.files[0][T.FILES[3]].strip()
+        self.replace(C,'cmd',return_value=server)
+        self.replace(I.time,'sleep',return_value=None)
+        self.replace(C,'probe_keenetic',return_value=ks.base.COUNTS)
+        owner=ks.base.owner(N.client_rows(self.st)[0])
+        ref=owner['ref']
+        router=ks.Router(owner['address'],N._named_peers()[owner['address']][1],server)
+        router.version=dict(model='Viva',hw_id='KN-1910',title='5.2.2')
+        router.ip_limit=1000
+        router.extra_groups={'ip':{'g%d'%i:{} for i in range(58)}}
+        self.replace(C,'ks_worker',side_effect=router.worker)
+        lab.request('keenetic_store',**owner,url='https://router.example.org:8443',credential=secrets.token_urlsafe(25))
+        def preview():return lab.request('keenetic_preview',**owner,clear=False)['plan']
+        def apply(plan,**kw):
+            return lab.request('keenetic_apply',**owner,clear=False,auto=True,exclusive=True,ticket=plan['ticket'],**kw)
+        apply(preview())
+        prior=copy.deepcopy(router.rc)
+        router.writes.clear()
+        values=['video.example']+['11.22.%d.%d'%(i//128,(i%128)*2) for i in range(1200)]
+        doc=self.publish(2,video=values)
+        group=N.catalog_group(self.d['lists'][0],['11.23.0.1'],[C.catalog_read(doc,['video'])['video']],True)
+        d=dict(self.d,lists=[group],rules=self.d['rules'][:2])
+        lab.request('domains',config=d)
+        plan=preview()
+        self.assertTrue(plan['confirmExpansion'])
+        info=plan['coverage']
+        self.assertEqual(info['source'],1201)
+        self.assertLessEqual(info['rows'],1000)
+        self.assertGreater(info['extra'],0)
+        C.ks_background(N.settings(),ref)
+        self.assertIn('подтвердите',C._ks_status[ref][1]['error'])
+        with self.assertRaises(C.Reject):apply(plan)
+        self.assertEqual(router.rc,prior)
+        self.assertFalse(router.writes)
+        router.version['title']='5.2.3'
+        with self.assertRaises((C.Reject,I.Stop)):apply(plan,allowExpansion=True)
+        self.assertFalse(router.writes)
+        router.version['title']='5.2.2'
+        result=apply(plan,allowExpansion=True)
+        self.assertEqual(result['status']['coverage'],info)
+        self.assertEqual(result['status']['synced'],dict(domains=1,ips=info['rows']))
+        self.assertEqual(router.rc,router.sc)
+        rows={v for terms in router.managed().values() for v in terms}
+        self.assertIn('11.23.0.1',rows)
+        self.assertIn('video.example',rows)
+        self.assertTrue(set(values[1:])<={str(ip) for v in rows if I.ks_is_ip(v) for ip in ipaddress.IPv4Network(v)})
+        self.assertEqual(N.settings()['domainRouting'],d)
+        router.writes.clear()
+        self.assertFalse(preview()['confirmExpansion'])
+        C.ks_background(N.settings(),ref)
+        self.assertFalse(router.writes)
+        for opts in (dict(format='json'),dict(phrase=secrets.token_urlsafe(25))):
+            copy_data=T.read_archive(dict(opts,archive=lab.request('export',**opts)['archive']))
+            self.assertEqual(copy_data['routes']['domainRouting'],d)
+            binding=copy_data['keenetic'][ref]
+            self.assertEqual(I.ks_validate(binding['sync'])['coverage'],info)
+            fresh={}
+            T.restore_router(fresh,ref,binding,binding['sync'])
+            self.assertTrue(fresh['keenetic'][ref]['sync']['hold'])
+        self.assertFalse(router.writes)
 
     def test_offline_backup_and_selective_restore(self):
         for args in [dict(format='json'),dict(phrase=secrets.token_urlsafe(24))]:

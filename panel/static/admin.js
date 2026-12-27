@@ -3498,6 +3498,11 @@
 		const removeLists='Удалить с Keenetic списки и маршруты MyProxy'
 		const removeToken='Удалить токен из MyProxy'
 		const deviceLabel=device=>[device?.model,device?.version&&'KeeneticOS\u00a0'+device.version].filter(Boolean).join(' · ')
+		function coverageLabel(c){
+			const n=value=>value.toLocaleString('ru-RU')
+			return 'IP-записи · '+n(c.source)+' в MyProxy → '+n(c.rows)+' на Keenetic'+
+				(c.extra?' · дополнительно '+n(c.extra)+' IPv4':' · без дополнительных адресов')
+		}
 		let deviceRequest
 		async function loadDevice(line){
 			if(c.keeneticSync?.hold||c.keeneticSync?.device)return
@@ -3533,7 +3538,9 @@
 				'DNS показывает ход последней проверки доменов. Домены без ответа остаются в списке. Адреса из ответов DNS в счётчик IP не входят.'))
 			detailMeter=make('div','mp-dns-meter')
 			detailMeter.setAttribute('role','status')
-			details.append(mode,totals,detailMeter)
+			const coverage=make('small')
+			coverage.hidden=true
+			details.append(mode,totals,coverage,detailMeter)
 			const menu=make('div','mp-router-menu')
 			menu.setAttribute('role','group')
 			menu.setAttribute('aria-label','Действия с Keenetic')
@@ -3601,6 +3608,8 @@
 					state.auto?'Автосинхронизация включена':state.count?'Синхронизация вручную':'Синхронизация не настроена'
 				mode.textContent=label+(last?' ·\u00a0'+when(last).replace(/\s/g,'\u00a0'):'')
 				totals.hidden=stale||!state.synced
+				coverage.hidden=totals.hidden||!state.coverage
+				if(!coverage.hidden)coverage.textContent=coverageLabel(state.coverage)
 				if(!totals.hidden){
 					domains.textContent=state.synced.domains.toLocaleString('ru-RU')
 					ips.textContent=state.synced.ips.toLocaleString('ru-RU')
@@ -3677,7 +3686,7 @@
 						const change=p.action==='update'?' · +'+p.added+' / −'+p.removed:''
 						line(p.name,(p.kind==='i'?'IPv4 и подсети':'Домены')+' · '+actions[p.action]+change,p.action==='remove'?p.removed:p.count)
 					}
-					if(!clear&&plan.parts.length)footer.append(txt('Каждый адрес записывается один раз. В одном списке до 300 записей.'))
+					if(!clear&&plan.parts.length)footer.append(txt('В группе до 300 доменов или до '+(plan.ipLimit||300).toLocaleString('ru-RU')+' IP-записей.'))
 				}
 				if(!list.childElementCount)list.append(txt('Списков пока нет.'))
 				const request=new AbortController()
@@ -3724,6 +3733,7 @@
 				targetCard(total,note+(total&&!clear?' · '+entries(plan.domains+plan.ips):''))
 			}
 			summary()
+			if(base.coverage)body.append(txt(coverageLabel(base.coverage),'mp-info mp-block'))
 			if(state.ipError)body.append(txt(state.ipError,'mp-info mp-block'))
 			if(!base.canApply){
 				body.append(txt('Маршрутизация выключена. Списки на Keenetic сохранены.','mp-editor-note'))
@@ -3747,8 +3757,11 @@
 				'Без галочки при сбое VPN трафик может пойти напрямую через провайдера.')
 			if(!clear&&base.alternate===null){
 				exclusive.disabled=true
-				body.append(txt('Сначала завершите прерванную синхронизацию. Затем можно будет изменить режим маршрута.','mp-info'))
+				body.append(txt('Для смены режима нужны свободные группы и завершённая синхронизация.','mp-info'))
 			}
+			const expansion=base.confirmExpansion&&setting('Разрешить дополнительные IP',false,
+				'Для Keenetic часть адресов готовых списков объединится в подсети до /24. Соседние IP тоже пойдут через VPN. Это может увеличить трафик.',
+				'На сервере останутся точные списки и порядок правил. Для дополнительных IP сервер выберет маршрут по вашим настройкам. При расширении охвата потребуется новое подтверждение.')
 			const auto=!clear&&setting('Автосинхронизация',state.auto,
 				'Как только вы сохраните списки или правила, MyProxy обновит свои списки и маршруты на Keenetic.',
 				'При первой синхронизации MyProxy попросит Keenetic определить IP всех доменов. Дальше проверяются только новые имена. Карточку можно закрыть. Если после повторной проверки IP в списке Keenetic не появился, домен попадёт в счётчик «без адреса».',
@@ -3759,7 +3772,8 @@
 			const submit=bt('',()=>task(async()=>{
 				let saved
 				try{
-					saved=await api({...(clear?{op:'keenetic_apply',clear:true}:{op:'keenetic_start'}),...identity(c),ticket:plan.ticket,auto:!!auto.checked,exclusive:plan.exclusive})
+					saved=await api({...(clear?{op:'keenetic_apply',clear:true}:{op:'keenetic_start'}),...identity(c),
+						ticket:plan.ticket,auto:!!auto.checked,exclusive:plan.exclusive,...(expansion?.checked?{allowExpansion:true}:{})})
 				}catch(error){
 					show()
 					throw error
@@ -3776,11 +3790,12 @@
 				warning.hidden=!plan.changed&&!auto.checked
 				const unchanged=!clear&&!plan.changed&&!state.hold&&auto.checked===state.auto&&exclusive.checked===state.exclusive
 				const resume=unchanged&&(state.dns?.stopped||state.dnsError)
-				submit.disabled=unchanged&&!resume&&!state.applyError
+				submit.disabled=!!(expansion&&!expansion.checked)||unchanged&&!resume&&!state.applyError
 				submit.textContent=clear?'Удалить с Keenetic':plan.changed?'Применить на Keenetic':resume?'Продолжить обновление DNS':submit.disabled&&!plan.waiting?'Уже совпадает':'Сохранить'
 				if(submit.disabled&&state.ipError)submit.textContent='IP не подтверждены'
 			}
 			if(!clear){auto.onchange=refresh;exclusive.onchange=refresh}
+			if(expansion)expansion.onchange=refresh
 			refresh()
 			editorButtons(submit,()=>show())
 		}
@@ -4055,7 +4070,12 @@
 		const clients=routeClients.map(c=>[c.ref,c.name+' · '+c.address+(c.paused||(!c.serverId&&!unavailable(c))?' · заблокирован':!c.serverId?' · нет обычного выхода':'')])
 		const outputsFor=t=>t&&!serverIds(t).length&&!targets.some(([k])=>t===k)?[...targets,[t,routeLabel(t)]]:targets
 		const group=id=>d.lists.find(g=>g.id===id)
-		const listLimit=10_000, entryCount=n=>n.toLocaleString('ru-RU')
+		const listLimit=10_000, catalogLimit=100_000, entryCount=n=>n.toLocaleString('ru-RU')
+		const manualUsed=skip=>d.lists.reduce((n,g)=>n+(g===skip?0:(g.catalog?.manual.length??g.domains.length)),0)
+		const serviceRows=sources=>sources.reduce((n,s)=>n+s.meta.domains+s.meta.ips,0)
+		const catalogUsed=skip=>d.lists.reduce((n,g)=>n+(g===skip?0:serviceRows(g.catalog?.sources||[])),0)
+		const manualError='Вручную можно добавить до '+entryCount(listLimit)+' записей во всех списках вместе.'
+		const catalogError='В готовых списках доступно до '+entryCount(catalogLimit)+' записей суммарно.'
 		const plurals=new Intl.PluralRules('ru')
 		const countLabel=(n,one,few,many)=>entryCount(n)+' '+({one,few,many}[plurals.select(n)]||many)
 		const isIP=v=>/^(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:\/(?:[0-9]|[12][0-9]|3[0-2]))?$/.test(v)
@@ -4208,7 +4228,9 @@
 						if(ids.some(id=>!resolved.has(id)))throw Error('Получены не все списки.')
 					}
 					if(!dialog.open||!filter.isConnected)return
-					accept([...checked].map(id=>resolved.get(id)),keep.checked)
+					const next=[...checked].map(id=>resolved.get(id))
+					if(catalogUsed(g)+serviceRows(next)>catalogLimit)throw Error(catalogError)
+					accept(next,keep.checked)
 					dialog.close()
 				}catch(e){message.className='mp-error';message.hidden=false;message.textContent=e.message}
 				finally{ok.disabled=false;body.inert=false}
@@ -4246,6 +4268,7 @@
 				message.hidden=!index.warning
 			}catch(e){message.textContent=e.message;message.className='mp-error'}
 			for(const s of selected)if(!items.some(m=>m.id===s.meta.id))items.push(s.meta)
+			items.sort((a,b)=>a.name.localeCompare(b.name,'ru',{sensitivity:'base',numeric:true}))
 			render()
 			ok.disabled=!items.length
 		}
@@ -4261,7 +4284,9 @@
 				if(keep){
 					const retained=new Set(next.map(s=>s.meta.id))
 					const removed=sources.filter(s=>!retained.has(s.meta.id)).flatMap(s=>s.values)
-					raw.value=[...new Set([...tokens(),...removed])].join('\n')
+					const merged=new Set([...tokens(),...removed])
+					if(removed.length&&other+merged.size>listLimit)throw Error(manualError+' Чтобы убрать сервис, снимите галочку «Сохранить адреса снятых сервисов вручную».')
+					if(removed.length)raw.value=[...merged].join('\n')
 				}
 				sources=next
 				if(!g&&(!name.value||name.value===suggested)){
@@ -4332,7 +4357,8 @@
 			const help=bt('',()=>{
 				const box=make('div','mp-ip-body')
 				box.append(make('p','','Разделяйте адреса переносами строк, пробелами, запятыми или точками с запятой.'),
-					make('p','','Домен, IPv4 или подсеть занимают по одной записи. Повторы внутри списка убираются. В разных списках один и тот же адрес учитывается в каждом.'),
+					make('p','','Домен, IPv4 или подсеть занимают по одной записи. Лимит ручных записей общий для всех списков. Готовые считаются отдельно по каждому сервису.'),
+					make('p','','Если адрес есть в двух сервисах или добавлен ещё и вручную, он учитывается в каждом источнике. Внутри списка в маршрутизацию попадёт одна запись.'),
 					make('p','','Панель пропускает локальные и служебные адреса, IPv6, неверные IPv4 и подсети. Для подсети укажите её начало, например 1.0.0.0/24.'),
 					make('p','','Одним списком могут пользоваться несколько правил. Число клиентов на лимит записей не влияет.'))
 				showHelp('Как считаются записи',box)
@@ -4344,7 +4370,7 @@
 			report.setAttribute('aria-live','polite')
 			const info=make('div','mp-cat-summary')
 			fields.append(row(count,help),report,info)
-			const other=d.lists.reduce((sum,v)=>sum+(v===g?0:v.domains.length),0)
+			const other=manualUsed(g),otherCatalog=catalogUsed(g)
 			const subOptions=make('div','mp-sync-options mp-cat-options')
 			const sub=optionWithHelp(subOptions,'Включать поддомены',g?.subdomains??true,'Для microsoft.com подойдут и login.microsoft.com, и a.b.microsoft.com.')
 			fields.append(subOptions)
@@ -4404,7 +4430,7 @@
 					if(added.length||removed.length)info.append(bt('Изменения · +'+added.length+' / −'+removed.length,()=>addressViewer('Изменения списка',
 						[...added.map(v=>[v,['Добавится',...owners.get(v)]]),...removed.map(v=>[v,['Удалится']])])))
 				}
-				if(!info.hidden&&values.length&&other+values.length<=listLimit){
+				if(!info.hidden&&values.length&&other+manual.length<=listLimit&&otherCatalog+serviceRows(sources)<=catalogLimit){
 					const candidate={domains:values,subdomains:sub.checked,name:name.value}
 					const matches=listOverlaps([...d.lists.filter(x=>x!==g),candidate])
 					const rows=[]
@@ -4415,11 +4441,13 @@
 					if(rows.length)info.append(bt('Совпадения с другими списками · '+rows.length,()=>addressViewer('Совпадения с другими списками',rows),'mp-action mp-cat-risk'))
 				}
 				if(!info.childElementCount)info.hidden=true
-				showCount(owners.size)
+				showCount(manual.length)
 			}
 			function showCount(here){
-				count.textContent='В списке — '+entryCount(here)+' · Всего — '+entryCount(other+here)+' из '+entryCount(listLimit)
-				count.className=other+here>listLimit?'mp-error':'mp-info'
+				const ready=otherCatalog+serviceRows(sources)
+				count.textContent='Вручную · '+entryCount(other+here)+' из '+entryCount(listLimit)
+				if(ready)count.append(make('br'), 'Готовые · '+entryCount(ready)+' из '+entryCount(catalogLimit))
+				count.className=other+here>listLimit||ready>catalogLimit?'mp-error':'mp-info'
 			}
 			// Use the routing engine's IDNA and IP validation for both the
 			// counter and the draft. Only explicit refusals can drop an entry.
@@ -4514,7 +4542,8 @@
 				const entry=composeList({id,name:label,subdomains:item.subdomains},manual,sources,auto.checked)
 				const domains=entry.domains
 				if(!domains.length)return notice('error','Нет подходящих записей. Добавьте домен, публичный IPv4 или подсеть IPv4.')
-				if(other+domains.length>listLimit)return notice('error','Во всех списках вместе доступно до '+entryCount(listLimit)+' записей.')
+				if(other+manual.length>listLimit)return notice('error',manualError)
+				if(otherCatalog+serviceRows(sources)>catalogLimit)return notice('error',catalogError)
 				if(item.skipped.size)skippedByList.set(id,item.skipped)
 				else skippedByList.delete(id)
 				if(g){delete g.catalog;Object.assign(g,entry)}
@@ -5465,7 +5494,7 @@
 			const list=make('div','mp-resolve-list'),before=txt(''),after=txt(''),warnings=make('div','mp-resolve-warnings')
 			const apply=bt('В черновик',commit,'mp-mainbtn')
 			const original=JSON.stringify(d)
-			const total=d.lists.reduce((n,g)=>n+g.domains.length,0)
+			const total=manualUsed()
 			const route=()=>{
 				const first=common.find(r=>ruleOn(r)&&choices.some(c=>c.box.checked&&c.g.id===r.list))
 				return first?group(first.list).name+' → '+routeLabel(first.target):'Нет совпадений'
@@ -5531,7 +5560,7 @@
 					confirmChange('Удалить пустые списки'+(rules.length?' и связанные правила':''),
 						[...empty].map(id=>group(id).name).join(', ')+(rules.length?'\nПравил к удалению · '+rules.length:''))
 				}
-				if(count>listLimit)warnings.append(txt('Получится '+entryCount(count)+' записей. Лимит — '+entryCount(listLimit)+'. Измените выбор.','mp-error'))
+				if(count>listLimit)warnings.append(txt(manualError+' Получится '+entryCount(count)+'. Измените выбор.','mp-error'))
 				validate()
 			}
 			function commit(){

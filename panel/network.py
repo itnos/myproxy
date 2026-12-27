@@ -921,6 +921,12 @@ DOMAIN_DEVICE='mpdomain'
 DOMAIN_MARK='0x4d50ff00'
 DOMAIN_VERSION='1.14.9'
 DOMAIN_ENTRIES=10_000
+# A pin is a manual entry even when a service publishes the same value.
+# Catalog capacity is reserved per signed source, independent of grouping.
+CATALOG_ENTRIES=100_000
+LIST_ENTRIES=DOMAIN_ENTRIES+CATALOG_ENTRIES
+MANUAL_LIMIT_ERROR='Вручную можно добавить до 10 000 записей во всех списках вместе.'
+CATALOG_LIMIT_ERROR='В готовых списках доступно до 100 000 записей суммарно.'
 ROUTE_RULE_BYTES=4_000_000
 DOMAIN_HASH={
     'x86_64':('amd64','24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33',
@@ -991,7 +997,7 @@ def domain_item(raw,subdomains):
 
 # Revalidation happens in the same control process on each routing pass.
 # Cache only immutable, bounded individual values, never a policy or a decision.
-_short_item=lru_cache(maxsize=DOMAIN_ENTRIES)(domain_item)
+_short_item=lru_cache(maxsize=LIST_ENTRIES)(domain_item)
 
 def target_nodes(value):
     if not isinstance(value,str) or len(value)>145:return ()
@@ -1589,7 +1595,7 @@ def catalog_meta(meta):
         and meta['name'].isprintable() and type(meta['sha256']) is str and re.fullmatch('[a-f0-9]{64}',meta['sha256'])
         and all(type(meta[k]) is int and 0<=meta[k]<2**53 for k in ('revision','updated','domains','ips','size'))
         and meta['revision'] and meta['updated'] and 0<meta['size']<=CATALOG_LIMIT
-        and 0<meta['domains']+meta['ips']<=DOMAIN_ENTRIES,CATALOG_ERROR)
+        and 0<meta['domains']+meta['ips']<=CATALOG_ENTRIES,CATALOG_ERROR)
     catalog_verify('service',meta)
     return meta
 
@@ -1623,9 +1629,9 @@ def catalog_parse(raw):
     domain_check(0<len(raw)<=CATALOG_LIMIT,CATALOG_ERROR)
     try:lines=raw.decode('utf-8').splitlines()
     except UnicodeError:raise DomainError(CATALOG_ERROR) from None
-    domain_check(len(lines)<=DOMAIN_ENTRIES+1 and all(len(s)<=253 for s in lines),CATALOG_ERROR)
+    domain_check(len(lines)<=CATALOG_ENTRIES+1 and all(len(s)<=253 for s in lines),CATALOG_ERROR)
     items=[_short_item(s,False) for s in lines if s]
-    domain_check(0<len(items)<=DOMAIN_ENTRIES and len(set(items))==len(items) and
+    domain_check(0<len(items)<=CATALOG_ENTRIES and len(set(items))==len(items) and
                  raw==catalog_text(items),'Проверьте TXT. Сначала домены, затем через пустую строку IPv4 и подсети. Уберите повторы.')
     return items
 
@@ -1693,7 +1699,7 @@ def domain_settings(d):
                      all(domain_target(t) for t in mode.values()) and mode['uncertain']!='direct',
                      'Для неподтверждённых запросов выберите шлюз, страну или блокировку.')
     domain_check(len(d['lists'])<=64 and len(d['rules'])<=256,'Доступно до 64 списков и 256 правил.')
-    lists={};names=set();used=set();count=0
+    lists={};names=set();used=set();manual=0
     catalog_ids=set();members=0
     for group in d['lists']:
         domain_check(isinstance(group,dict) and set(group)-{'catalog'}=={'id','name','subdomains','domains'} and
@@ -1712,22 +1718,28 @@ def domain_settings(d):
         for raw in values:
             domain_check(isinstance(raw,str))
             validate=_short_item if len(raw)<=253 and raw.isascii() else domain_item
-            item=validate(raw,group['subdomains'])
+            # Only wildcards need different cache keys for subdomain mode.
+            item=validate(raw,group['subdomains'] and '*' in raw)
             if item in items:continue
-            count+=1
-            domain_check(count<=DOMAIN_ENTRIES,'Во всех списках вместе доступно до 10 000 записей.')
+            if 'catalog' not in group:
+                domain_check(manual+len(items)<DOMAIN_ENTRIES,MANUAL_LIMIT_ERROR)
+            else:
+                domain_check(manual+members+len(items)<LIST_ENTRIES,CATALOG_LIMIT_ERROR)
             items[item]=None
         domain_check(items,'В списке «'+name+'» нет доменов или IP.')
         lists[group['id']]=dict(group,name=name,domains=list(items))
         if 'catalog' in group:
             domain_check(group['domains']==list(items),CATALOG_ERROR)
-            _,sources=catalog_parts(group)
+            pins,sources=catalog_parts(group)
+            manual+=len(pins)
             for meta,rows in sources:
                 domain_check(meta['id'] not in catalog_ids,'Этот сервис уже привязан к списку.')
                 catalog_ids.add(meta['id'])
                 members+=len(rows)
-            domain_check(len(catalog_ids)<=CATALOG_IDS and members<=DOMAIN_ENTRIES*4,
-                         'Слишком много источников или повторов в готовых списках.')
+            domain_check(len(catalog_ids)<=CATALOG_IDS,'Слишком много источников в готовых списках.')
+            domain_check(members<=CATALOG_ENTRIES,CATALOG_LIMIT_ERROR)
+            domain_check(manual<=DOMAIN_ENTRIES,MANUAL_LIMIT_ERROR)
+        else:manual+=len(items)
     for rule in d['rules']:
         domain_check(isinstance(rule,dict) and set(rule)-{'enabled'}=={'list','client','target'} and
                      type(rule.get('enabled',True)) is bool and
@@ -1737,9 +1749,13 @@ def domain_settings(d):
         key=(rule['list'],rule['client'])
         domain_check(key not in used,'Для этого клиента и списка уже есть правило. Измените его выход.')
         used.add(key)
-    # Names are at most 253 ASCII bytes after IDNA. The count, field lengths
-    # and rule limits already bound this document, including in backups.
-    return dict(d,lists=list(lists.values()))
+    result=dict(d,lists=list(lists.values()))
+    # Keep enough space for other settings in both backup formats, even
+    # when many services contain long names, not the usual short IPv4 rows.
+    if members:
+        domain_check(len(json.dumps(result,ensure_ascii=False,separators=(',',':')).encode())<=6*1024*1024,
+                     'Списки и правила занимают больше 6 МиБ. Уменьшите объём данных для резервной копии.')
+    return result
 
 def separate_routes(d):
     """Present the effective v1.4.0–2 settings without changing stored data."""

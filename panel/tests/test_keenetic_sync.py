@@ -1,5 +1,6 @@
 """Offline Keenetic RCI and client-card tests. No change to a real router."""
 import copy, json, secrets, unittest
+import ipaddress
 from unittest.mock import Mock, patch
 import test_keenetic as base
 C,N,T,P,I,lab=base.C,base.N,base.T,base.P,base.I,base.lab
@@ -35,7 +36,11 @@ class Router:
         self.lose=None
         self.before_write=None
         self.version={}
+        self.extra_groups={}
+        self.ip_limit=300
     def call(self,cmds):
+        if cmds==I.KS_GROUPS_QUERY:
+            return [{'show':{'rc':{'object-group':dict(self.extra_groups,fqdn=clone(self.rc[0]))}}}]
         if cmds==[{'show':{'interface':{}}},{'show':{'version':{}}}]:
             return self.call(cmds[:1])+[{'show':{'version':clone(self.version)}}]
         if cmds==[{'show':{'interface':{}}}]:
@@ -45,7 +50,7 @@ class Router:
             assert len(cmds)==1 and key in self.managed() and I.ks_kind(key)=='i'
             enabled=any(r['group']==key for r in self.rc[1])
             entries=[dict(fqdn=v,type='config') for v in self.managed()[key]] if enabled else []
-            row={'group-name':key,'enabled':enabled,'entry':entries}
+            row={'group-name':key,'enabled':enabled,'entry':entries,'ipv4-addresses-count':len(entries)}
             return [{'show':{'object-group':{'fqdn':{'policy':[{'group':[row]}]}}}}]
         if 'show' in cmds[0]:
             self.reads+=1
@@ -76,7 +81,7 @@ class Router:
                         item=dict(address=x['address'])
                         if x.get('no'):rows.remove(item)
                         else:
-                            assert item not in rows and len(rows)<300
+                            assert item not in rows and len(rows)<(self.ip_limit if I.ks_kind(k)=='i' else 300)
                             rows.append(item)
             elif 'dns-proxy' in cmd:
                 row=cmd['dns-proxy']['route']
@@ -105,6 +110,86 @@ class Router:
         return I.ks_sync(self.call,dict(job,hosts=job['hosts']+['router.example.org']))
     def managed(self):
         return {k:I.ks_addresses(v) for k,v in self.rc[0].items() if k not in self.original[0]}
+
+class Projection(unittest.TestCase):
+    def test_exact_collapse_preserves_manual_and_large_blocks(self):
+        fixed={'11.0.0.0/8','12.0.0.1'}
+        rows=fixed|{'11.22.33.44','12.0.0.0','12.0.0.2/31','13.0.0.0/9','13.128.0.0/9'}
+        result,extra=I.ks_cover(rows,fixed,set(),4)
+        self.assertEqual(result,fixed|{'12.0.0.0/30','13.0.0.0/8'})
+        self.assertEqual(extra,[])
+
+    def test_partial_last_merge_and_reproducibility(self):
+        required={'11.0.0.'+str(v) for v in (1,3,5,7)}
+        result,extra=I.ks_cover(required,set(),set(),3)
+        self.assertEqual(len(result),3)
+        self.assertEqual(sum(hi-lo for lo,hi in extra),2)
+        self.assertEqual((result,extra),I.ks_cover(set(reversed(sorted(required))),set(),set(),3))
+        self.assertTrue(required<={str(v) for row in result for v in ipaddress.IPv4Network(row)})
+
+    def test_never_skip_or_expand_a_protected_range(self):
+        required={'11.0.0.1','11.0.0.2'}
+        for forbidden in ('11.0.0.0','11.0.0.3','11.0.0.2/31','11.0.0.0/24'):
+            with self.subTest(forbidden=forbidden),self.assertRaises(I.Stop):
+                I.ks_cover(required,set(),{forbidden},1)
+        for rows,pins in ((required,required),({'11.0.0.0/25','11.0.1.0/25'},set()),
+                          ({'11.0.0.1','11.0.0.254'},set())):
+            with self.assertRaises(I.Stop):I.ks_cover(rows,pins,set(),1)
+
+    def test_profiles_and_other_groups(self):
+        groups={'a':group('a','one.example')}
+        def call(cmd):
+            self.assertEqual(cmd,I.KS_GROUPS_QUERY)
+            return [{'show':{'rc':{'object-group':{'ip':{'b':{}},'fqdn':groups}}}}]
+        for model,version,limit in (('Giga (KN-1012)','5.2.2',1000),('Viva (KN-1910)','5.2.2',1000),
+                                     ('KN-1910','5.2.1',300),('KN-19101','5.2.2',300),('','',300)):
+            self.assertEqual(I.ks_capacity(call,dict(model=model,version=version),groups),dict(slots=63,limit=limit))
+        with self.assertRaises(I.Stop):I.ks_capacity(call,{}, {})
+
+    def test_manual_and_excluded_service(self):
+        selected=['11.0.%d.%d'%(i//128,(i%128)*2) for i in range(1200)]
+        job=dict(sources=[dict(domains=selected,manual=[0]),dict(domains=['11.5.0.1'])],
+                 protect=['11.0.0.3'],ips=['11.0.0.1'],sync=None,capacity=dict(slots=4,limit=1000))
+        wanted,info,confirm=I.ks_projection(job,{'another':group('Other','11.0.0.5')},{})
+        self.assertTrue({'11.0.0.0','11.5.0.1'}<=wanted['i'])
+        expanded={str(v) for row in wanted['i'] for v in ipaddress.IPv4Network(row)}
+        self.assertFalse(expanded & {'11.0.0.1','11.0.0.3','11.0.0.5'})
+        self.assertTrue(set(selected)<=expanded)
+        self.assertEqual(info['extra'],len(expanded)-1201)
+        self.assertTrue(confirm)
+
+    def test_active_count_must_match_entries_in_the_same_enabled_policy(self):
+        k='mp-'+'1'*16+'-v01'
+        values=['11.0.0.1','12.0.0.0/8']
+        entries=[dict(fqdn=v,type='config') for v in values]
+        ok={'group-name':k,'enabled':True,'entry':entries,'ipv4-addresses-count':2}
+        expected=set(map(ipaddress.IPv4Network,values))
+        def check(*rows):
+            call=lambda q:[{'show':{'object-group':{'fqdn':{'policy':[{'group':[r]} for r in rows]}}}}]
+            return I.ks_ips_ready(call,k,expected)
+        self.assertTrue(check(ok))
+        for n in [0,1,3,None,'2',True]:
+            self.assertFalse(check(dict(ok,**{'ipv4-addresses-count':n})))
+        self.assertFalse(check(dict(ok,enabled=False),dict(ok,entry=[])))
+        self.assertFalse(check(dict(ok,entry=[entries[0]]*2),dict(ok,**{'group-name':'other'})))
+        self.assertFalse(check({k:v for k,v in ok.items() if k!='ipv4-addresses-count'}))
+
+    def test_1000_is_independent_of_source_type(self):
+        for n in (301,1000,1001,1286,2001):
+            rows=['11.3.%d.%d'%divmod(i,256) for i in range(n)]
+            for pins in (None,[],[0,len(rows)-1]):
+                source=dict(domains=rows)
+                if pins is not None:source['manual']=pins
+                job=dict(sources=[source],capacity=dict(slots=50,limit=1000))
+                wanted,info,confirm=I.ks_projection(job,{}, {})
+                self.assertEqual(info,dict(source=n,rows=n,extra=0,limit=1000))
+                self.assertEqual(wanted['i'],set(rows))
+                self.assertFalse(confirm)
+            old={str(i):rows[i:i+300] for i in range(0,n,300)}
+            keep,new=I.ks_split(set(rows),old,1000)
+            groups=list(keep.values())+new
+            self.assertCountEqual([v for g in groups for v in g],rows)
+            self.assertCountEqual(list(map(len,groups)),[1000]*(n//1000)+([n%1000] if n%1000 else []))
 
 class Sync(unittest.TestCase):
     state=base.Access.state
@@ -466,6 +551,21 @@ class Sync(unittest.TestCase):
         I.ks_validate(manifest(128,'b'*64))
         for count,pending in ((65,''),(129,'b'*64),(65,'bad')):
             with self.assertRaises(I.Stop):I.ks_validate(manifest(count,pending))
+    def test_no_space_for_replacement_preserves_original(self):
+        self.router.version=dict(model='Giga',hw_id='KN-1012',title='5.2.2')
+        self.apply(auto=True)
+        self.router.writes.clear()
+        self.router.extra_groups={'ip':{'other%d'%i:{} for i in range(60)}}
+        old=clone(self.router.rc)
+        self.assertIsNone(self.preview()['alternate'])
+        self.large_policy(['new%d.example'%i for i in range(601)])
+        with self.assertRaises(I.StagingFull):self.preview()
+        self.assertEqual(old,self.router.rc)
+        self.assertEqual(old,self.router.sc)
+        self.assertFalse(self.router.writes)
+        self.apply(clear=True)
+        self.assertEqual(self.router.rc,self.router.original)
+
     def test_no_writes_on_drift(self):
         plan=self.preview()
         self.router.rc[0]['test']['description']='edited'
@@ -719,6 +819,137 @@ class Sync(unittest.TestCase):
         self.assertTrue(all(p['index'] for p in self.sync()['parts'].values()))
         self.assertNotIn('applying',C.ks_status(N.settings(),self.ref))
         self.check_large(wanted)
+    def test_repack_manual_ips_both_models_and_restore(self):
+        domains=['n%d.example'%i for i in range(301)]
+        ips=['11.7.%d.%d'%divmod(i,256) for i in range(1200)]+['12.2.0.0/16']
+        self.large_policy(domains+ips)
+        self.apply(auto=True)
+        self.assertEqual(len(self.router.managed()),7)
+        original=N.settings()['domainRouting']
+        self.router.ip_limit=1000
+        for model in ('KN-1012','KN-1910'):
+            self.router.version=dict(model=model,title='5.2.2')
+            self.assertEqual(self.preview()['ipLimit'],1000)
+            self.router.writes.clear()
+            C.ks_tick({})
+            values=self.router.managed()
+            self.assertCountEqual([len(v) for k,v in values.items() if I.ks_kind(k)=='i'],[1000,201])
+            self.assertCountEqual([len(v) for k,v in values.items() if I.ks_kind(k)=='d'],[300,1])
+            self.assertCountEqual([a for group in values.values() for a in group],domains+ips)
+            self.assertEqual(N.settings()['domainRouting'],original)
+            self.assertEqual(C.ks_status(N.settings(),self.ref)['synced'],dict(domains=301,ips=1201))
+            self.check_foreign()
+            if model=='KN-1910':self.assertFalse(self.router.writes)
+            self.assertFalse(self.preview()['changed'])
+        for params in (dict(format='json'),dict(phrase=secrets.token_urlsafe(24))):
+            params['archive']=lab.request('export',**params)['archive']
+            binding=T.read_archive(params)['keenetic'][self.ref]
+            self.assertEqual(binding['sync'],self.sync())
+            self.assertEqual(binding['sync']['coverage'],dict(source=1201,rows=1201,extra=0,limit=1000))
+            self.forget()
+            with patch.object(C,'ks_worker',side_effect=AssertionError('router accessed during restore')):
+                choice=dict(servers=[],rules=[],default=False,keenetic=[self.ref])
+                plan=lab.request('settings_plan',**params,selection=choice)
+                lab.request('settings_restore',**params,selection=choice,token=plan['token'],confirm=True)
+                self.assertTrue(self.sync()['hold'])
+                self.assertIsNone(C.ks_due(N.settings(),{},0))
+            self.apply(auto=True)
+            self.assertFalse(self.router.writes)
+        self.router.version={}
+        C.ks_tick({})
+        self.assertFalse(self.router.writes)
+        self.assertIn('версию KeeneticOS',C.ks_status(N.settings(),self.ref)['error'])
+        self.router.version=dict(model='KN-1910',title='5.2.1')
+        self.router.ip_limit=300
+        self.assertEqual(self.preview()['ipLimit'],300)
+        self.apply(auto=True)
+        self.check_large(domains+ips)
+
+    def test_viva_active_count_lags_and_can_drop_between_samples(self):
+        self.router.version=dict(model='KN-1910',title='5.2.2')
+        self.router.ip_limit=1000
+        self.large_policy(['11.7.%d.%d'%divmod(i,256) for i in range(1000)])
+        call=self.router.call
+        reads=[]
+        def lag(commands):
+            reply=call(commands)
+            if 'object-group' in commands[0].get('show',{}):
+                row=reply[0]['show']['object-group']['fqdn']['policy'][0]['group'][0]
+                i=len(reads)
+                if i==0:row['entry']=[]
+                row['ipv4-addresses-count']=[0,0,1000,0,1000,1000][i]
+                reads.append(i)
+            return reply
+        with patch.object(self.router,'call',side_effect=lag):
+            result=self.apply(auto=True)
+        self.assertEqual(len(reads),6)
+        self.assertFalse(result['status'].get('ipError'))
+        self.assertEqual(result['status']['synced'],dict(domains=0,ips=1000))
+        self.assertEqual([next(iter(row)) for row in self.router.writes],['object-group','dns-proxy','system'])
+        self.check_foreign()
+
+    def test_unconfirmed_ip_count_after_save_is_rechecked_without_writes(self):
+        self.router.version=dict(model='KN-1012',title='5.2.2')
+        self.router.ip_limit=1000
+        self.large_policy(['11.8.%d.%d'%divmod(i,256) for i in range(1001)])
+        call=self.router.call
+        reads={}
+        def lag(commands):
+            reply=call(commands)
+            if 'object-group' in commands[0].get('show',{}):
+                row=reply[0]['show']['object-group']['fqdn']['policy'][0]['group'][0]
+                size=len(row['entry'])
+                reads[size]=reads.get(size,0)+1
+                if size==1000:row['ipv4-addresses-count']=0
+            return reply
+        with patch.object(self.router,'call',side_effect=lag):
+            status=self.apply(auto=True)['status']
+            self.assertIn('активные IP',status['ipError'])
+            self.assertEqual(reads[1],2)
+            self.assertGreater(reads[1000],3)
+            self.assertFalse(self.sync()['pending'])
+            self.router.writes.clear()
+            schedule={}
+            C.ks_tick(schedule)
+            self.assertLessEqual(schedule[self.ref][1]-I.time.monotonic(),30)
+            self.assertIn('активные IP',C.ks_status(N.settings(),self.ref)['ipError'])
+        C.ks_tick({})
+        self.assertFalse(C.ks_status(N.settings(),self.ref).get('ipError'))
+        self.assertFalse(self.router.writes)
+        self.check_foreign()
+
+    def test_deadline_protects_old_routes_during_300_to_1000_migration(self):
+        values=['11.7.%d.%d'%divmod(i,256) for i in range(1001)]
+        self.large_policy(values)
+        self.apply(auto=True)
+        before=clone(self.router.rc)
+        self.router.version=dict(model='KN-1012',title='5.2.2')
+        self.router.ip_limit=1000
+        self.router.writes.clear()
+        call=self.router.call
+        def lag(commands):
+            reply=call(commands)
+            if 'object-group' in commands[0].get('show',{}):
+                row=reply[0]['show']['object-group']['fqdn']['policy'][0]['group'][0]
+                row['ipv4-addresses-count']=0
+            return reply
+        with patch.object(self.router,'call',side_effect=lag):C.ks_tick({})
+        self.assertTrue(self.sync()['pending'])
+        self.assertIn('Прежние IP не удалены',C.ks_status(N.settings(),self.ref)['error'])
+        self.assertEqual(self.router.rc[1],before[1])
+        self.assertEqual(self.router.sc,before)
+        for k,group in before[0].items():
+            self.assertTrue(set(I.ks_addresses(group))<=set(I.ks_addresses(self.router.rc[0][k])))
+        self.assertEqual([next(iter(row)) for row in self.router.writes],['object-group'])
+        self.router.writes.clear()
+        self.apply(auto=True)
+        self.assertFalse(self.sync()['pending'])
+        self.assertCountEqual(list(map(len,self.router.managed().values())),[1000,1])
+        self.assertCountEqual([a for g in self.router.managed().values() for a in g],values)
+        self.assertFalse(any('include' in part and any(not it.get('no') for it in part['include'])
+            for row in self.router.writes if 'object-group' in row and isinstance(row['object-group']['fqdn'],dict)
+            for part in row['object-group']['fqdn'].values()))
+        self.check_foreign()
     def test_explicit_save_even_when_views_match_and_retry_runtime_without_writing(self):
         self.ip_expansion()
         call=self.router.call

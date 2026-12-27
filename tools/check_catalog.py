@@ -11,7 +11,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from build_catalog import LABELS, N, build, review
+from build_catalog import LABELS, N, SHARED_PAIR, build, review, shared_ipv4
 
 
 def routes(root):
@@ -31,14 +31,19 @@ def routes(root):
     config = N.domain_settings(dict(enabled=True, default='client', confirmed='client',
                                     unknown='client', lists=groups, rules=rules))
     lookup = N.domain_lookup(config, '')
+    shared = shared_ipv4(root)
+    first = next((k for k in samples if k in SHARED_PAIR), None)
     for key, (names, nets) in samples.items():
         for name in names:
             if lookup(name)[1] != key or lookup('test.' + name)[1] != key:
                 raise ValueError('Домен выбрал другой список ' + name)
         for net in nets:
-            for ip in (str(net.network_address), str(net.broadcast_address)):
-                if lookup(ip)[1] != key:
-                    raise ValueError('Адрес выбрал другой список ' + ip)
+            expected = key
+            if net.prefixlen == 32 and key in SHARED_PAIR and net.network_address in shared:
+                expected = first
+            for ip in {net.network_address, net.broadcast_address}:
+                if lookup(str(ip))[1] != expected:
+                    raise ValueError('Адрес выбрал другой список ' + str(ip))
         for other, (_, addresses) in samples.items():
             if key != other and addresses and names:
                 if lookup(names[0], str(addresses[0].network_address))[1] != key:
@@ -113,7 +118,7 @@ def control_routes(rows):
     return routes
 
 
-def analyze(rows, lookup, dest):
+def analyze(rows, lookup, dest, shared=()):
     totals = defaultdict(Counter)
     conflict = 0
     with (dest / 'dns.csv').open('w', encoding='utf-8-sig', newline='') as f:
@@ -129,6 +134,9 @@ def analyze(rows, lookup, dest):
                 expected = row.get('expectedRoutes', {}).get(ip) if service == 'control' else None
                 if expected and not name and address == combined == expected:
                     outcome = 'Ожидаемый маршрут по общему IP'
+                elif (ip in shared and service in SHARED_PAIR and name == combined == service
+                      and address in SHARED_PAIR):
+                    outcome = 'Общий IP Claude и ChatGPT'
                 elif expected or any(k and k != service for k in (name, address, combined)):
                     outcome = 'Конфликт'
                     conflict += 1
@@ -185,7 +193,7 @@ def main():
     with (args.out / 'observations.jsonl').open('w', encoding='utf-8') as f:
         for row in rows:
             print(json.dumps(row, ensure_ascii=False), file=f)
-    totals, conflict = analyze(rows, lookup, args.out)
+    totals, conflict = analyze(rows, lookup, args.out, {str(ip) for ip in shared_ipv4(args.catalog)})
     missing = set(LABELS) - {r['service'] for r in rows if r['ip']}
     summary = {'conflicts': conflict, 'shared_dns_ips': shared_ips(rows, lookup, args.out),
                'no_answers_for': sorted(missing), 'observations': totals}

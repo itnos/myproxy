@@ -162,6 +162,10 @@ def plain_copy(data):
     doc['sha256']=snapshot_hash(doc)
     text=json.dumps(doc,ensure_ascii=False,indent=2,allow_nan=False)+'\n'
     # Leave room for escaping the file in /api/transfer and for the selection.
+    if len(text.encode())>=MAX_SNAPSHOT or len(json.dumps(text,ensure_ascii=False).encode())>=11*1024*1024:
+        # Large catalog membership arrays have one indent per index. Drop
+        # whitespace only. The digest covers the same canonical object.
+        text=json.dumps(doc,ensure_ascii=False,separators=(',',':'),allow_nan=False)+'\n'
     check(len(text.encode())<MAX_SNAPSHOT and len(json.dumps(text,ensure_ascii=False).encode())<11*1024*1024,
           'Копия слишком велика для панели.')
     return text

@@ -610,7 +610,8 @@ def ks_synced(info,sync):
     if set(totals)!={'domains','ips'}:return {}
     for key,kind in (('domains','d'),('ips','i')):
         parts=sum(I.ks_kind(k)==kind for k in sync['parts'])
-        if type(totals[key]) is not int or not parts<=totals[key]<=parts*I.KS_LIMIT:return {}
+        limit=sync.get('coverage',{}).get('limit',I.KS_LIMIT) if kind=='i' else I.KS_LIMIT
+        if type(totals[key]) is not int or not parts<=totals[key]<=parts*limit:return {}
     return dict(synced=totals)
 
 def ks_status(st,ref):
@@ -628,6 +629,8 @@ def ks_status(st,ref):
     if any(status.get(k) for k in ('hold','pending','applying','error','applyError')):
         status.pop('synced',None)
     elif 'synced' not in status:status.update(ks_synced(record,sync))
+    if 'synced' in status and sync.get('coverage',{}).get('rows')==status['synced']['ips']:
+        status['coverage']=sync['coverage']
     data=ks_dns_read(record,ref)
     if data and data['batch']:
         status['dns']=dict(ks_dns_status(data),paused=not N.domain_enabled(st) or ref in st.get('paused',[]))
@@ -647,8 +650,12 @@ def ks_sources(st,ref):
         key=rule['list']
         if rule['client'] not in ('',ref) or key in chosen:continue
         group=groups[key]
-        chosen[key]=dict(name=group['name'],domains=group['domains'],personal=bool(rule['client']),
+        chosen[key]=dict(id=key,name=group['name'],domains=group['domains'],personal=bool(rule['client']),
                          subdomains=group['subdomains'])
+        if 'catalog' in group:
+            # Presence of this key is meaningful, even with no pins. Its
+            # indices were checked against signed data in domain_settings.
+            chosen[key]['manual']=group['catalog']['manual']
     return list(chosen.values())
 
 def ks_job(st,ref,address,clear):
@@ -665,15 +672,30 @@ def ks_job(st,ref,address,clear):
     if endpoint:
         try:ips.add(str(ip.IPv4Address(endpoint)))
         except ValueError:hosts.add(I.domain_name(endpoint))
+    sources=[] if clear else ks_sources(st,ref)
+    protect=set()
+    if any('manual' in s for s in sources):
+        active={s['id'] for s in sources}
+        for group in st['domainRouting']['lists']:
+            if group['id'] not in active:
+                protect.update(v for v in group['domains'] if N.is_ipv4_item(v))
+        protect.update(str(n) for n in N.NON_PUBLIC_V4)
+        protect.add('192.0.0.0/24')
+        for value in [*(n.get('ip') for n in st['nodes'].values()),*st.get('clientEntries',{}).values()]:
+            if not value:continue
+            try:protect.add(str(ip.IPv4Address(value.partition(':')[0])))
+            except ValueError:pass
     return dict(**T.open_keenetic(st,ref),ref=ref,address=address,gateway=gateway,peer=pair[1],server=server,rev=st['rev'],
                 sync=record.get('sync'),scope=I.ks_hash([ref,record['box']])[:16],clear=clear,
-                rulesEnabled=N.domain_enabled(st),sources=[] if clear else ks_sources(st,ref),
+                rulesEnabled=N.domain_enabled(st),sources=sources,protect=sorted(protect),
                 hosts=sorted(h for h in hosts if h),ips=sorted(ips))
 
 def ks_worker(job):
     user=pwd.getpwnam('myproxy')
     # Allow one bounded FQDN read per distinct group in a DNS batch.
     timeout=95+job.get('batchTime',0)
+    if job.get('verifyIps') and not job.get('ticket'):
+        timeout+=4*sum(I.ks_kind(k)=='i' for k in (job.get('sync') or {}).get('parts',{}))
     if job.get('deviceOnly'):timeout=16
     elif job.get('warm') and not job.get('inventory'):
         timeout+=(len(job['warm'])-1)*I.KS_FQDN_TIMEOUT
@@ -739,7 +761,9 @@ def ks_execute(q,current,background=False,queued=False):
     job=ks_job(st,ref,q['address'],clear)
     if background and previous['pending']:job['relink']=True
     last=_ks_status.get(ref)
-    if last and last[0]==before['box'] and last[1].get('ipError'):job['verifyIps']=True
+    if (last and last[0]==before['box'] and last[1].get('ipError') or
+        previous and previous['hold'] and q['op']=='keenetic_apply' and not clear):
+        job['verifyIps']=True
     if q['op']=='keenetic_compare':
         result=ks_worker(dict(job,compare=True))
         with lock:
@@ -782,6 +806,8 @@ def ks_commit(q,current,job,before,preview,background):
                 _ks_status[ref]=(record['box'],dict(info,**counts))
             return dict(ok=True,plan=report,status=ks_status(st,ref),rev=st['rev'])
         require(background or q['ticket']==report['ticket'],I.KS_CHANGED)
+        require(not report.get('confirmExpansion') or not background and q.get('allowExpansion') is True,
+                'Нужны дополнительные IP. В карточке Keenetic откройте «Синхронизация» и подтвердите расширение. На роутере всё без изменений.')
         require(report['canApply'],'Маршрутизация в MyProxy выключена. Списки на роутере сохранены.')
         if background and not report['changed']:
             info=dict(checked=int(time.time()),**ks_synced(preview,previous))
@@ -799,6 +825,13 @@ def ks_commit(q,current,job,before,preview,background):
     try:
         changes=sum(p['added']+p['removed'] for p in report['parts'])
         extra=min(40,changes//I.KS_WRITE_BATCH)*20
+        ip_parts=[p for p in report['parts'] if p['kind']=='i']
+        groups=sum(p['action']!='remove' for p in ip_parts)
+        if groups and (report['changed'] or job.get('verifyIps')):
+            # Activation may need checking before retiring old lists and
+            # again after saving. A slow read must not kill the writer.
+            checks=2 if any(p['removed'] for p in ip_parts) else 1
+            extra+=checks*(I.ks_ip_wait(groups)+I.KS_FQDN_TIMEOUT)
         result=ks_worker(dict(job,ticket=report['ticket'],auto=q['auto'],batchTime=extra))
     finally:
         _ks_writing.pop(ref,None)
@@ -860,6 +893,7 @@ def ks_background(st,ref):
         q=dict(op='keenetic_apply',address=addr,ref=ref,auto=True,
                exclusive=record['sync'].get('exclusive',True),clear=False)
         if ks_execute(q,current,True) is False:retry=1
+        elif _ks_status.get(ref,(None,{}))[1].get('ipError'):retry=30
     except Exception as exc:
         with lock:
             if N.settings()['rev']!=st['rev']:return time.monotonic()
@@ -2645,7 +2679,7 @@ def catalog_dns(q):
     from concurrent.futures import ThreadPoolExecutor
     ref=q.get('ref')
     offset=q.get('offset')
-    require(set(q)=={'op','rev','ref','offset'} and type(offset) is int and 0<=offset<N.DOMAIN_ENTRIES
+    require(set(q)=={'op','rev','ref','offset'} and type(offset) is int and 0<=offset<N.LIST_ENTRIES
             and type(ref) is str and T.valid_ref(ref),'Выберите клиента и сохранённые правила.')
     with lock:
         st=N.snapshot(N.runtime_routes(N.settings()))
@@ -2740,9 +2774,8 @@ def catalog_index(refresh=False,*,fallback=False):
 def catalog_read(doc,ids):
     index={m['id']:m for m in doc['services']}
     require(all(k in index for k in ids),'Сервис отсутствует в каталоге. Сохранённые адреса останутся на месте.')
-    require(sum(index[k]['size'] for k in ids)<=2*N.CATALOG_LIMIT and
-            sum(index[k]['domains']+index[k]['ips'] for k in ids)<=4*N.DOMAIN_ENTRIES,
-            'Слишком большой набор готовых списков.')
+    require(sum(index[k]['domains']+index[k]['ips'] for k in ids)<=N.CATALOG_ENTRIES,N.CATALOG_LIMIT_ERROR)
+    require(sum(index[k]['size'] for k in ids)<=2*N.CATALOG_LIMIT,'Слишком большой набор готовых списков.')
     result={}
     for slug in ids:
         meta=index[slug]

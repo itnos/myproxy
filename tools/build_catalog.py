@@ -15,6 +15,25 @@ import network as N
 LABELS = dict(youtube='YouTube', claude='Claude', telegram='Telegram',
               whatsapp='WhatsApp', spotify='Spotify', tiktok='TikTok',
               chatgpt='ChatGPT')
+SHARED_PAIR = frozenset(('chatgpt', 'claude'))
+
+
+def shared_ipv4(root):
+    """Explicit individual addresses for the two AI lists. Used only by offline checks."""
+    path = root / 'shared-ipv4.txt'
+    if path.is_symlink():
+        raise ValueError('Ожидается обычный файл shared-ipv4.txt.')
+    if not path.exists():
+        return set()
+    rows = path.read_text(encoding='utf-8').splitlines()
+    if not rows or len(set(rows)) != len(rows):
+        raise ValueError('Проверьте повторы и пустые строки в shared-ipv4.txt.')
+    return {ipaddress.IPv4Address(N.public_v4(row)) for row in rows}
+
+
+def approved_pair(net, other, first, second, shared):
+    return (net.prefixlen == 32 and net == other and {first, second} == SHARED_PAIR
+            and net.network_address in shared)
 
 
 def signed(key, kind, data):
@@ -58,14 +77,24 @@ def review(root, previous=None, answers=None):
                 print('Домены', host, parent, *sorted(owners | current[parent]))
                 count += 1
             parent = parent.partition('.')[2]
+    shared = shared_ipv4(root)
+    confirmed = set()
     active = []
     for net, slug in sorted(networks):
         active = [(other, key) for other, key in active if other.overlaps(net)]
         for other, key in active:
+            if approved_pair(net, other, slug, key, shared):
+                confirmed.add(net.network_address)
+                continue
             if key != slug:
                 print('IPv4', slug, net, key, other)
                 count += 1
         active.append((net, slug))
+    for address in sorted(shared - confirmed):
+        print('Нет отдельного IP в обоих списках Claude и ChatGPT', address)
+        count += 1
+    if confirmed:
+        print('Общие IPv4 Claude и ChatGPT', len(confirmed))
     if answers:
         for line in answers.read_text(encoding='utf-8').splitlines():
             if not line.strip():
@@ -78,6 +107,8 @@ def review(root, previous=None, answers=None):
                 owners.update(current.get(name, ()))
                 name = name.partition('.')[2]
             for net, slug in networks:
+                if ip in confirmed and slug in SHARED_PAIR and owners <= SHARED_PAIR and net.prefixlen == 32:
+                    continue
                 if owners - {slug} and ip in net:
                     print('DNS', host, ip, *sorted(owners), slug, net)
                     count += 1
