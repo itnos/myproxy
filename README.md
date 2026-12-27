@@ -54,6 +54,7 @@ bash <(wget -nv -O- https://github.com/itnos/myproxy/releases/latest/download/se
 
 ### Маршрутизация
 
+- [Выбрать готовые списки и настроить автообновление](docs/rules.md#готовые-списки) · [Каталог сервисов](https://github.com/itnos/myproxy-lists)
 - [Списки доменов, IP и подсетей](docs/rules.md) · [Персональные и общие правила](docs/rules.md#персональные-и-общие-правила)
 - [Устранить совпадения в списках](docs/rules.md#совпадения-в-списках) · [Проверить маршрут сайта](docs/check-route.md)
 - [Если правило не подошло](docs/routing.md) · [Скрытые домены и ECH](docs/routing.md#проверка-ech)

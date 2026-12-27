@@ -1559,6 +1559,116 @@ def external_ip(n,want=None,*,netns=None):
     raise DomainError('Сервер не подтвердил выход в интернет.')
 
 
+# Public data only. Keep the catalog trust root separate from panel updates.
+CATALOG_KEY='d1f0464fca74a8969387e802aeb526fb3e93e614ada39e699a29bce4501813f1'
+CATALOG_ERROR='Не удалось проверить данные каталога. Сохранённые списки остались без изменений.'
+CATALOG_LIMIT=3*1024*1024
+CATALOG_IDS=64
+
+def catalog_bytes(kind,fields):
+    return ('MyProxy catalog 1 '+kind+'\n'+json.dumps(fields,sort_keys=True,separators=(',',':'),
+                                                     ensure_ascii=True,allow_nan=False)).encode()
+
+@lru_cache(maxsize=256)
+def _signed_catalog(key,body,signature):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    from cryptography.exceptions import InvalidSignature
+    try:Ed25519PublicKey.from_public_bytes(bytes.fromhex(key)).verify(bytes.fromhex(signature),body)
+    except (InvalidSignature,ValueError):raise DomainError(CATALOG_ERROR) from None
+
+def catalog_verify(kind,record):
+    fields=dict(record)
+    signature=fields.pop('signature',None)
+    domain_check(type(signature) is str and re.fullmatch('[0-9a-f]{128}',signature),CATALOG_ERROR)
+    _signed_catalog(CATALOG_KEY,catalog_bytes(kind,fields),signature)
+
+def catalog_meta(meta):
+    domain_check(type(meta) is dict and set(meta)=={'id','name','revision','updated','size','domains','ips','sha256','signature'}
+        and type(meta['id']) is str and re.fullmatch('[a-z][a-z0-9-]{0,39}',meta['id'])
+        and type(meta['name']) is str and 0<len(meta['name'])<=50 and meta['name'].strip()==meta['name']
+        and meta['name'].isprintable() and type(meta['sha256']) is str and re.fullmatch('[a-f0-9]{64}',meta['sha256'])
+        and all(type(meta[k]) is int and 0<=meta[k]<2**53 for k in ('revision','updated','domains','ips','size'))
+        and meta['revision'] and meta['updated'] and 0<meta['size']<=CATALOG_LIMIT
+        and 0<meta['domains']+meta['ips']<=DOMAIN_ENTRIES,CATALOG_ERROR)
+    catalog_verify('service',meta)
+    return meta
+
+def catalog_text(items):
+    """Canonical TXT. All domains first, blank separator only for mixed files."""
+    domains=[];ips=[]
+    for v in items:(ips if is_ipv4_item(v) else domains).append(v)
+    return ('\n\n'.join('\n'.join(rows) for rows in (domains,ips) if rows)+'\n').encode()
+
+def catalog_manifest(raw):
+    def unique(pairs):
+        result=dict(pairs)
+        domain_check(len(result)==len(pairs),CATALOG_ERROR)
+        return result
+    domain_check(type(raw) is bytes and 0<len(raw)<=128*1024,CATALOG_ERROR)
+    try:doc=json.loads(raw.decode('utf-8'),object_pairs_hook=unique)
+    except (ValueError,RecursionError):raise DomainError(CATALOG_ERROR) from None
+    domain_check(type(doc) is dict and set(doc)=={'format','version','services','signature'}
+        and type(doc['format']) is int and doc['format']==1
+        and type(doc['version']) is int and 0<doc['version']<2**53
+        and type(doc['services']) is list and 0<len(doc['services'])<=CATALOG_IDS,CATALOG_ERROR)
+    ids=set()
+    for item in doc['services']:
+        meta=catalog_meta(item)
+        domain_check(meta['revision']<=doc['version'] and meta['id'] not in ids,CATALOG_ERROR)
+        ids.add(meta['id'])
+    catalog_verify('index',doc)
+    return doc
+
+def catalog_parse(raw):
+    domain_check(0<len(raw)<=CATALOG_LIMIT,CATALOG_ERROR)
+    try:lines=raw.decode('utf-8').splitlines()
+    except UnicodeError:raise DomainError(CATALOG_ERROR) from None
+    domain_check(len(lines)<=DOMAIN_ENTRIES+1 and all(len(s)<=253 for s in lines),CATALOG_ERROR)
+    items=[_short_item(s,False) for s in lines if s]
+    domain_check(0<len(items)<=DOMAIN_ENTRIES and len(set(items))==len(items) and
+                 raw==catalog_text(items),'Проверьте TXT. Сначала домены, затем через пустую строку IPv4 и подсети. Уберите повторы.')
+    return items
+
+def catalog_items(meta,values):
+    # Authenticated descriptors are portable. Restoration needs neither the
+    # network nor the catalog cache. Never widen a subnet during import.
+    catalog_meta(meta)
+    domain_check(len(values)==meta['domains']+meta['ips'] and len(set(values))==len(values)
+        and all(is_ipv4_item(v)==(i>=meta['domains']) for i,v in enumerate(values)),CATALOG_ERROR)
+    raw=catalog_text(values)
+    domain_check(len(raw)==meta['size'] and hashlib.sha256(raw).hexdigest()==meta['sha256'],CATALOG_ERROR)
+
+def catalog_group(group,manual,sources,auto):
+    # One effective copy of each entry. A manual pin and multiple services
+    # can own the same row. The routing engine always sees a regular list.
+    positions={}
+    def indices(values):
+        return [positions.setdefault(v,len(positions)) for v in values]
+    links=[dict(meta=meta,rows=indices(values)) for meta,values in sources]
+    pins=indices(manual)
+    return dict(group,domains=list(positions),catalog=dict(auto=auto,sources=links,manual=pins))
+
+def catalog_parts(group):
+    items=group['domains']
+    binding=group['catalog']
+    domain_check(type(binding) is dict and set(binding)=={'auto','sources','manual'} and
+        type(binding['auto']) is bool and type(binding['sources']) is list
+        and 0<len(binding['sources'])<=CATALOG_IDS,CATALOG_ERROR)
+    def collect(rows):
+        domain_check(type(rows) is list and len(rows)<=len(items)
+            and all(type(n) is int and 0<=n<len(items) for n in rows)
+            and len(set(rows))==len(rows),CATALOG_ERROR)
+        return [items[n] for n in rows]
+    sources=[]
+    for source in binding['sources']:
+        domain_check(type(source) is dict and set(source)=={'meta','rows'},CATALOG_ERROR)
+        values=collect(source['rows'])
+        catalog_items(source['meta'],values)
+        sources.append((source['meta'],values))
+    pins=collect(binding['manual'])
+    domain_check(group==catalog_group(group,pins,sources,binding['auto']),CATALOG_ERROR)
+    return pins,sources
+
 def domain_settings(d):
     domain_check(isinstance(d,dict) and set(d)-{'ipPolicy','confirmed','dns','ech'}=={'enabled','default','unknown','lists','rules'} and
                  not ('ipPolicy' in d and 'confirmed' in d) and
@@ -1584,8 +1694,9 @@ def domain_settings(d):
                      'Для неподтверждённых запросов выберите шлюз, страну или блокировку.')
     domain_check(len(d['lists'])<=64 and len(d['rules'])<=256,'Доступно до 64 списков и 256 правил.')
     lists={};names=set();used=set();count=0
+    catalog_ids=set();members=0
     for group in d['lists']:
-        domain_check(isinstance(group,dict) and set(group)=={'id','name','subdomains','domains'} and
+        domain_check(isinstance(group,dict) and set(group)-{'catalog'}=={'id','name','subdomains','domains'} and
                      isinstance(group['name'],str) and isinstance(group['id'],str) and
                      re.fullmatch('[0-9a-z]{1,32}',group['id']) and group['id'] not in lists and
                      type(group['subdomains']) is bool)
@@ -1608,6 +1719,15 @@ def domain_settings(d):
             items[item]=None
         domain_check(items,'В списке «'+name+'» нет доменов или IP.')
         lists[group['id']]=dict(group,name=name,domains=list(items))
+        if 'catalog' in group:
+            domain_check(group['domains']==list(items),CATALOG_ERROR)
+            _,sources=catalog_parts(group)
+            for meta,rows in sources:
+                domain_check(meta['id'] not in catalog_ids,'Этот сервис уже привязан к списку.')
+                catalog_ids.add(meta['id'])
+                members+=len(rows)
+            domain_check(len(catalog_ids)<=CATALOG_IDS and members<=DOMAIN_ENTRIES*4,
+                         'Слишком много источников или повторов в готовых списках.')
     for rule in d['rules']:
         domain_check(isinstance(rule,dict) and set(rule)-{'enabled'}=={'list','client','target'} and
                      type(rule.get('enabled',True)) is bool and

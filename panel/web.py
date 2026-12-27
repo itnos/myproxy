@@ -467,6 +467,11 @@ def manage():
         if set(q)!={'op','rev',field}:return err('Проверьте параметры уведомлений Telegram.',400)
         return send_control(q)
     if isinstance(q,dict) and q.get('op')=='domain_normalize':return normalize_draft(q)
+    if isinstance(q,dict) and q.get('op') in ('catalog_index','catalog_read','catalog_previous','catalog_dns'):
+        fields={'catalog_index':{'refresh'},'catalog_read':{'ids','version'},'catalog_previous':{'id'},
+                'catalog_dns':{'ref','offset'}}[q['op']]
+        if set(q)!={'op','rev'}|fields:return err('Проверьте параметры каталога.',400)
+        return send_control(q)
     if isinstance(q,dict) and q.get('op')=='installer_check':
         if set(q)!={'op','rev','kind'} or q['kind'] not in ('exit','ipv6') or type(q['rev']) is not int:
             return err('Проверьте параметры команды.',400)
@@ -876,7 +881,7 @@ def send_control(q):
             for field in ('password','credential','keyPass','source'):q.pop(field,None)
             # Full lists and background snapshots with per-client traffic
             # can both exceed the small reply limit on a large installation.
-            bulk=q['op'] in ('state','domains','domain_normalize','export','restore','preview','clients_preview')
+            bulk=q['op'] in ('state','domains','domain_normalize','catalog_read','catalog_previous','catalog_dns','export','restore','preview','clients_preview')
             if q['op']=='server_status' and q.get('includeClients') is True:bulk=True
             with s.makefile('rb') as stream: answer=json.loads(stream.readline(13*1024*1024 if bulk else 500000))
         # Router-wide counts are for the local diagnostic tool only.

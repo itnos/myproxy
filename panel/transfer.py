@@ -131,6 +131,10 @@ def overview(data):
     if 'domainRouting' not in st:return result
     d=N.separate_routes(st['domainRouting'])
     names={g['id']:g['name'] for g in d['lists']}
+    linked=[{'Список':g['name'],'Сервисы':[s['meta']['name'] for s in g['catalog']['sources']],
+             'Автообновление':g['catalog']['auto'],'Вручную':len(g['catalog']['manual'])}
+            for g in d['lists'] if 'catalog' in g]
+    if linked:result['Готовые списки']=linked
     def exit_name(t):
         if t.startswith(('node:','chain:')):
             route=' → '.join(st['nodes'][str(n)]['name'] for n in N.target_nodes(t))
@@ -591,6 +595,8 @@ def unneeded_paths(st,removed):
 def serial(st):
     routes=copy.deepcopy(N.server_routes(st))
     N.check_exits(routes)
+    if any('catalog' in g for g in routes.get('domainRouting',{}).get('lists',[])):
+        routes['domainRouting']=N.domain_settings(routes['domainRouting'])
     # Retain the old archive shape without exporting deleted-number history.
     if 'next' in routes:routes['next']=max(N.server_numbers(routes).values(),default=0)+1
     if 'dnsOrder' in routes:routes['dnsOrder']=N.dns_order(st)

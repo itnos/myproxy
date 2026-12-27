@@ -4057,7 +4057,7 @@
 		const group=id=>d.lists.find(g=>g.id===id)
 		const listLimit=10_000, entryCount=n=>n.toLocaleString('ru-RU')
 		const plurals=new Intl.PluralRules('ru')
-		const countLabel=(n,one,few,many)=>n+' '+({one,few,many}[plurals.select(n)]||many)
+		const countLabel=(n,one,few,many)=>entryCount(n)+' '+({one,few,many}[plurals.select(n)]||many)
 		const isIP=v=>/^(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:\/(?:[0-9]|[12][0-9]|3[0-2]))?$/.test(v)
 		const ipCandidate=v=>/^[0-9.]+(?:[/:].*)?$/.test(v)||v.includes(':')&&!v.includes('://')
 		// Reports belong only to this editor. Never put rejected input in a
@@ -4120,12 +4120,210 @@
 			say('back','← К спискам и правилам')
 			el('back').onclick=()=>home()
 		}
+		// Only locally drawn marks can become markup. All catalog text is plain text.
+		const marks={
+			chatgpt:'<rect x=".5" y=".5" width="23" height="23" rx="6" fill="#149982"/>'+Array.from({length:6},(_,i)=>'<path transform="rotate('+i*60+' 12 12)" d="M12 8.45l5.35 3.1v4.5a4.55 4.55 0 0 1-7.95 3" fill="none" stroke="#fff" stroke-width="1.22"/>').join(''),
+			youtube:'<rect x="0" y="4.1" width="24" height="15.8" rx="5" fill="#f52933"/><path d="M9.6 8v8l7-4z" fill="#fff"/>',
+			claude:'<g stroke="#e1835d" stroke-width="2.5" stroke-linecap="round"><path d="M12 2v20M2 12h20M7 3.34l10 17.32M3.34 7l17.32 10M3.34 17 20.66 7M7 20.66 17 3.34"/></g>',
+			telegram:'<circle fill="#299fd9" cx="12" cy="12" r="11.6"/><path fill="#fff" d="M5.3 11.6 18 6.7q1-.4.8.8L16.6 18q-.2 1.1-1.4.4l-4-3.1q-.9-.6-.1-1.4l4.7-4.4q.5-.6-.3-.2l-6.7 4.5-3.5-1.1q-1.2-.5 0-1.1Z"/>',
+			whatsapp:'<circle cx="12" cy="12" r="11.5" fill="#23bd68"/><path d="M5.7 18.8 6.8 15a6.5 6.5 0 1 1 2.7 2.6Z" stroke="white" stroke-width="1.45" fill="none"/><path d="M9.2 8.6q-.8.6-.5 1.8 1 3.6 4.7 4.8 1.6.5 2.2-1l-2-1-1 .8a7 7 0 0 1-2.3-2.3l.7-1-1-2.2Z" fill="white"/>',
+			spotify:'<circle cx="12" cy="12" r="11.4" fill="#26d96b"/><path d="M5.2 9q7.3-2.1 13.7 1.1M6 12q6-1.9 12 1M6.8 14.9q5.4-1.4 10 .9" stroke="#10221b" stroke-width="1.8" stroke-linecap="round" fill="none"/>',
+			tiktok:'<rect x=".7" y=".7" width="22.6" height="22.6" rx="6" fill="#0e1015"/><path d="M13 4v11.3a2.5 2.5 0 1 1-2.3-2.4V10a5.2 5.2 0 1 0 5.1 5.4V9q2 1.3 4 1.1V7.4Q16.3 7.1 15.8 4Z" fill="#fff"/>',
+		}
+		function serviceMark(meta){
+			const badge=make('span','mp-cat-mark')
+			badge.setAttribute('aria-hidden','true')
+			if(Object.hasOwn(marks,meta.id))badge.innerHTML='<svg viewBox="0 0 24 24">'+marks[meta.id]+'</svg>'
+			else badge.textContent=meta.name[0]
+			return badge
+		}
+		const savedSources=g=>(g?.catalog?.sources||[]).map(s=>({meta:s.meta,values:s.rows.map(i=>g.domains[i])}))
+		const pinned=g=>g?.catalog?g.catalog.manual.map(i=>g.domains[i]):g?.domains||[]
+		// Keep one entry per address. Multiple sources can own the same index.
+		function composeList(group,manual,sources,auto){
+			const {catalog,...base}=group
+			if(!sources.length)return {...base,domains:manual}
+			const positions=new Map()
+			const indices=items=>items.map(v=>{
+				if(!positions.has(v))positions.set(v,positions.size)
+				return positions.get(v)
+			})
+			const links=sources.map(s=>({meta:s.meta,rows:indices(s.values)}))
+			const pins=indices(manual)
+			return {...base,domains:[...positions.keys()],catalog:{auto,sources:links,manual:pins}}
+		}
+		const catTotals=(domains,ips)=>countLabel(domains,'домен','домена','доменов')+' · '+entryCount(ips)+' IP'
+		const serviceCount=n=>countLabel(n,'сервис','сервиса','сервисов')
+		function addressViewer(titleText,rows,query=''){
+			const {dialog,title}=detailDialog('Закрыть состав списка','mp-cat-view')
+			dialog.classList.add('mp-cat-dialog')
+			title.textContent=titleText
+			const filter=make('input'),body=make('div','mp-cat-scroll'),footer=make('div','mp-status')
+			filter.type='search';filter.placeholder='Адрес или источник';filter.value=query
+			filter.setAttribute('aria-label',filter.placeholder)
+			let page=0,filtered=rows
+			const prev=bt('‹',()=>{page--;show()}),next=bt('›',()=>{page++;show()})
+			prev.setAttribute('aria-label','Предыдущие записи');next.setAttribute('aria-label','Следующие записи')
+			function show(){
+				const start=page*50
+				body.replaceChildren()
+				for(const [v,labels] of filtered.slice(start,start+50)){
+					const line=make('div','mp-cat-address')
+					line.append(make('b','',v),make('small','',labels.join(' · ')))
+					body.append(line)
+				}
+				if(!filtered.length)body.append(txt('Ничего не найдено'))
+				body.scrollTop=0
+				prev.disabled=!page;next.disabled=start+50>=filtered.length
+				footer.textContent=filtered.length?(start+1)+'–'+Math.min(start+50,filtered.length)+' из '+filtered.length:''
+			}
+			filter.oninput=()=>{
+				const value=filter.value.toLowerCase().trim()
+				filtered=rows.filter(([v,labels])=>[v,...labels].some(s=>s.toLowerCase().includes(value)))
+				page=0;show()
+			}
+			filter.oninput()
+			dialog.append(filter,body,row(prev,footer,next))
+			dialog.showModal()
+		}
+		async function chooseServices(g,selected,accept){
+			const {dialog,title}=detailDialog('Закрыть каталог','mp-cat-title')
+			dialog.classList.add('mp-cat-dialog')
+			title.textContent='Готовые списки'
+			const current=new Map(selected.map(s=>[s.meta.id,s]))
+			const checked=new Set(current.keys()),bound=new Map()
+			for(const group of d.lists)if(group!==g)for(const s of group.catalog?.sources||[])bound.set(s.meta.id,group.name)
+			const filter=make('input'),body=make('div','mp-cat-scroll'),message=txt('Загружаю каталог…')
+			filter.type='search';filter.placeholder='Найти сервис';filter.setAttribute('aria-label',filter.placeholder)
+			let index,items=[]
+			const ok=bt('Готово',async()=>{
+				ok.disabled=true;body.inert=true
+				try{
+					const ids=[...checked].filter(id=>!current.has(id))
+					const resolved=new Map(current)
+					if(ids.length){
+						message.hidden=false;message.textContent='Проверяю списки…'
+						const response=await api({op:'catalog_read',ids,version:index.version})
+						for(const s of response.sources)resolved.set(s.meta.id,s)
+						if(ids.some(id=>!resolved.has(id)))throw Error('Получены не все списки.')
+					}
+					if(!dialog.open||!filter.isConnected)return
+					accept([...checked].map(id=>resolved.get(id)),keep.checked)
+					dialog.close()
+				}catch(e){message.className='mp-error';message.hidden=false;message.textContent=e.message}
+				finally{ok.disabled=false;body.inert=false}
+			},'mp-mainbtn')
+			const keep=toggle('Сохранить адреса снятых сервисов вручную','',true,dialog)
+			function summary(){
+				ok.textContent=checked.size?'Выбрать · '+checked.size:'Только вручную'
+				keep.parentElement.hidden=![...current.keys()].some(id=>!checked.has(id))
+			}
+			keep.parentElement.classList.add('mp-cat-keep')
+			function render(){
+				const query=filter.value.trim().toLowerCase()
+				body.replaceChildren()
+				for(const m of items){
+					if(!m.name.toLowerCase().includes(query)&&!m.id.includes(query))continue
+					const line=make('label','mp-cat-tile'),text=make('span'),box=make('input')
+					box.type='checkbox';box.checked=checked.has(m.id);box.disabled=bound.has(m.id)
+					box.setAttribute('aria-label',m.name)
+					box.onchange=()=>{if(box.checked)checked.add(m.id);else checked.delete(m.id);summary()}
+					text.append(make('b','',m.name),make('small','',box.disabled?'Уже в «'+bound.get(m.id)+'»':catTotals(m.domains,m.ips)))
+					line.append(serviceMark(m),text,box)
+					body.append(line)
+				}
+				if(!body.childElementCount&&items.length)body.append(txt('Ничего не найдено'))
+				summary()
+			}
+			filter.oninput=render
+			ok.disabled=true;summary()
+			dialog.append(filter,message,body,keep.parentElement,row(bt('Отмена',()=>dialog.close()),ok))
+			dialog.showModal()
+			try{
+				index=await api({op:'catalog_index',refresh:false})
+				items=index.services.map(m=>current.get(m.id)?.meta||m)
+				message.textContent=index.warning
+				message.hidden=!index.warning
+			}catch(e){message.textContent=e.message;message.className='mp-error'}
+			for(const s of selected)if(!items.some(m=>m.id===s.meta.id))items.push(s.meta)
+			render()
+			ok.disabled=!items.length
+		}
 		function editList(g,highlight){
 			back(g?'Изменить список':'Новый список','list',{id:g?.id})
+			let sources=savedSources(g),suggested='',owners=new Map()
+			const initialSources=JSON.stringify(sources.map(s=>s.meta.signature))
+			const header=make('div','mp-cat-field'),caption=make('div','mp-cat-caption')
+			caption.append(make('b','','Готовые списки'),optionHelp('Готовые списки',
+				'Выберите один или несколько сервисов. Для них будет действовать одно правило маршрутизации. Если нужны разные выходы, создайте отдельные списки.',
+				'Совпадающие записи учитываются один раз. Чтобы сохранить адрес независимо от каталога, добавьте его вручную.'))
+			const picker=bt('',()=>chooseServices(g,sources,(next,keep)=>{
+				if(keep){
+					const retained=new Set(next.map(s=>s.meta.id))
+					const removed=sources.filter(s=>!retained.has(s.meta.id)).flatMap(s=>s.values)
+					raw.value=[...new Set([...tokens(),...removed])].join('\n')
+				}
+				sources=next
+				if(!g&&(!name.value||name.value===suggested)){
+					suggested=sources.length>2?'Избранное':sources.map(s=>s.meta.name).join(' и ').slice(0,50)
+					name.value=suggested
+				}
+				feedback.hidden=true
+				renderSelection()
+			}),'mp-cat-pick')
+			picker.setAttribute('aria-haspopup','dialog')
+			const totals=bt('',()=>addressViewer('Состав списка',[...owners]),'mp-cat-totals')
+			totals.setAttribute('aria-haspopup','dialog')
+			header.append(caption,picker,totals)
+			fields.append(header)
+			const options=make('div','mp-sync-options mp-cat-options')
+			const lastApplied=db.catalogStatus?.previous?.[g?.id]
+			const showDate=s=>new Date(s*1000).toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})
+			const lastCheck=db.catalogStatus?.checked
+			const auto=optionWithHelp(options,'Автообновление списка',g?.catalog?.auto??true,
+				'Раз в час MyProxy проверяет каталог. Новые адреса добавляются, устаревшие удаляются. Ручные записи остаются.',
+				'При ошибке проверки сохранится последняя рабочая версия. Снимите галочку, чтобы оставить текущий состав. Автосинхронизация с Keenetic настраивается отдельно.',
+				...[lastCheck?'Последняя проверка каталога на сервере · '+showDate(lastCheck):'',
+					lastApplied?'Список обновлён на сервере · '+showDate(lastApplied):''].filter(Boolean))
+			const schedule=make('small','mp-status')
+			options.firstElementChild.append(schedule)
+			const date=make('span','mp-status'),feedback=make('div','mp-status')
+			feedback.hidden=true;feedback.setAttribute('role','status')
+			const refreshButton=bt('Проверить сейчас',()=>task(async()=>{
+				const index=await api({op:'catalog_index',refresh:true})
+				const active=new Map(sources.map(s=>[s.meta.id,s]))
+				const ids=[]
+				for(const [id,s] of active){
+					const m=index.services.find(m=>m.id===id)
+					if(!m||m.revision<s.meta.revision||m.revision===s.meta.revision&&m.signature!==s.meta.signature)
+						throw Error('Не удалось подтвердить версию «'+s.meta.name+'». Состав сохранён.')
+					if(m.revision>s.meta.revision)ids.push(id)
+				}
+				if(ids.length){
+					const {sources:updates}=await api({op:'catalog_read',version:index.version,ids})
+					if(!raw.isConnected)return
+					for(const update of updates)active.set(update.meta.id,update)
+					sources=[...active.values()]
+					renderSelection()
+				}
+				feedback.hidden=false
+				feedback.textContent=ids.length?'Новая версия в форме. Проверьте изменения перед сохранением.':'Обновлений нет.'
+			},'Проверяю каталог…'))
+			const previous=bt('Вернуть предыдущую редакцию',()=>task(async()=>{
+				const saved=await api({op:'catalog_previous',id:g.id})
+				if(!raw.isConnected)return
+				sources=saved.sources
+				auto.checked=false
+				renderSelection()
+				feedback.hidden=false
+				feedback.textContent='В форме предыдущая редакция. Автообновление выключено. Сохраните изменения, чтобы применить её.'
+			},'Читаю предыдущую редакцию…'))
+			options.append(row(date,refreshButton),previous,feedback)
+			fields.append(options)
 			const name=input('Название списка',g?.name||'','text',50)
 			name.placeholder='Microsoft'
 			const raw=control('Домены, IPv4 или подсети',make('textarea','mp-domains'))
-			const original=g?.domains.join('\n')||''
+			const original=pinned(g).join('\n')
 			raw.value=original
 			raw.placeholder='microsoft.com\n1.1.1.1\n1.0.0.0/24'
 			// maxlength silently truncates a pasted list, sometimes in the middle of a name.
@@ -4144,15 +4342,81 @@
 			help.setAttribute('aria-haspopup','dialog')
 			const report=make('div')
 			report.setAttribute('aria-live','polite')
-			fields.append(row(count,help),report)
+			const info=make('div','mp-cat-summary')
+			fields.append(row(count,help),report,info)
 			const other=d.lists.reduce((sum,v)=>sum+(v===g?0:v.domains.length),0)
-			const sub=toggle('Включать поддомены','Для microsoft.com подойдут и login.microsoft.com, и a.b.microsoft.com.',g?.subdomains??true)
+			const subOptions=make('div','mp-sync-options mp-cat-options')
+			const sub=optionWithHelp(subOptions,'Включать поддомены',g?.subdomains??true,'Для microsoft.com подойдут и login.microsoft.com, и a.b.microsoft.com.')
+			fields.append(subOptions)
 			const tokens=()=>[...new Set(raw.value.trim().toLowerCase().split(/[\s,;]+/).filter(Boolean).map(v=>ipCandidate(v)?v:v.replace(/\.$/,'')))]
 			const changed=()=>name.value!==(g?.name||'')||raw.value!==original||sub.checked!==(g?.subdomains??true)
+				||JSON.stringify(sources.map(s=>s.meta.signature))!==initialSources||!!sources.length&&auto.checked!==(g?.catalog?.auto??true)
 			unsaved=()=>dirty()||changed()
 			el('back').onclick=()=>{if(!changed()||confirm('Выйти без сохранения изменений списка?'))home()}
 			const ipHint=txt('Правило охватит все сайты на этом IP или в подсети. Для одного адреса укажите, например, 1.1.1.1 без маски.','mp-readout')
 			fields.append(ipHint)
+			auto.onchange=()=>{schedule.textContent=auto.checked?'Раз в час':'Выключено'}
+			function renderSelection(){
+				const names=sources.map(s=>s.meta.name)
+				const label=!names.length?'Только вручную':names.length<=2?names.join(' и '):serviceCount(names.length)
+				const logos=make('span','mp-cat-logos'+(names.length>2?' mp-cat-tiny':''))
+				for(const {meta} of sources.slice(0,20))logos.append(serviceMark(meta))
+				picker.setAttribute('aria-label','Готовые списки · '+label)
+				picker.title=names.join(', ')
+				picker.replaceChildren(make('strong','',label),logos,make('span','mp-cat-chevron'))
+				options.hidden=totals.hidden=!sources.length
+				previous.hidden=!lastApplied||JSON.stringify(sources.map(s=>s.meta.signature))!==initialSources
+				raw.parentElement.firstChild.nodeValue=sources.length?'Дополнительные домены и IP':'Домены, IPv4 или подсети'
+				raw.placeholder=sources.length?'Необязательно':'microsoft.com\n1.1.1.1\n1.0.0.0/24'
+				raw.rows=sources.length?3:7
+				if(sources.length){
+					const latest=Math.max(...sources.map(s=>s.meta.updated))
+					date.textContent='Редакция от '+new Date(latest*1000).toLocaleDateString('ru-RU')
+				}
+				auto.onchange()
+				raw.oninput()
+			}
+			function recount(manual){
+				info.replaceChildren()
+				info.hidden=!sources.length&&!g?.catalog
+				if(info.hidden)return showCount(manual.length)
+				owners=new Map()
+				function add(v,source){
+					if(!owners.has(v))owners.set(v,[])
+					owners.get(v).push(source)
+				}
+				for(const s of sources)for(const v of s.values)add(v,s.meta.name)
+				const overlap=manual.filter(v=>owners.has(v))
+				for(const v of manual)add(v,'Вручную')
+				const values=[...owners.keys()],ips=values.filter(isIP).length
+				totals.replaceChildren(make('span','',catTotals(values.length-ips,ips)),make('span','','Состав списка ›'))
+				const duplicates=[...owners].filter(([,labels])=>labels.length>1)
+				if(duplicates.length)info.append(bt('Повторы · '+duplicates.length,()=>addressViewer('Учтены один раз',duplicates)))
+				if(overlap.length)info.append(bt('Оставить только в каталоге · '+overlap.length,()=>{
+					if(!confirm('Убрать совпадающие записи из ручного поля? Если они исчезнут из каталога, они исчезнут и из этого списка.'))return
+					const remove=new Set(overlap)
+					raw.value=tokens().filter(v=>!remove.has(draft.names.get(v)??v)).join('\n')
+					raw.oninput()
+				}))
+				if(g&&!info.hidden){
+					const before=new Set(g.domains)
+					const added=values.filter(v=>!before.has(v)),removed=g.domains.filter(v=>!owners.has(v))
+					if(added.length||removed.length)info.append(bt('Изменения · +'+added.length+' / −'+removed.length,()=>addressViewer('Изменения списка',
+						[...added.map(v=>[v,['Добавится',...owners.get(v)]]),...removed.map(v=>[v,['Удалится']])])))
+				}
+				if(!info.hidden&&values.length&&other+values.length<=listLimit){
+					const candidate={domains:values,subdomains:sub.checked,name:name.value}
+					const matches=listOverlaps([...d.lists.filter(x=>x!==g),candidate])
+					const rows=[]
+					for(const {entry,parents} of [...matches.domains,...matches.ips]){
+						const groups=new Set([...entry.groups,...parents.flatMap(p=>p.groups)])
+						if(groups.delete(candidate))rows.push([entry.value,[...groups].map(x=>x.name)])
+					}
+					if(rows.length)info.append(bt('Совпадения с другими списками · '+rows.length,()=>addressViewer('Совпадения с другими списками',rows),'mp-action mp-cat-risk'))
+				}
+				if(!info.childElementCount)info.hidden=true
+				showCount(owners.size)
+			}
 			function showCount(here){
 				count.textContent='В списке — '+entryCount(here)+' · Всего — '+entryCount(other+here)+' из '+entryCount(listLimit)
 				count.className=other+here>listLimit?'mp-error':'mp-info'
@@ -4163,7 +4427,7 @@
 			function finishCount(item){
 				item.domains=[...new Set(item.entries.filter(v=>!item.skipped.has(v)).map(v=>item.names.get(v)??v))]
 				if(item===draft){
-					showCount(item.domains.length)
+					recount(item.domains)
 					if(item.skipped.size){
 						report.replaceChildren(skippedInfo(item.skipped))
 						report.hidden=false
@@ -4220,7 +4484,7 @@
 					if(draft?.skipped.has(v))skipped.set(v,draft.skipped.get(v))
 				}
 				const item=draft={entries,special,names,skipped,subdomains:sub.checked,request:new AbortController()}
-				sub.parentElement.hidden=!!addresses&&addresses===entries.length
+				subOptions.hidden=!!(addresses||sources.length)&&addresses===entries.length&&!sources.some(s=>s.meta.domains)
 				ipHint.hidden=!addresses
 				if(!item.subdomains&&special.some(v=>v.startsWith('*.'))){
 					count.textContent='Для *. включите поддомены или укажите точное имя.'
@@ -4234,31 +4498,37 @@
 					if(raw.isConnected&&item===draft)normalize(item).catch(()=>{}) // reported in the counter
 				},500)
 			}
-			raw.oninput()
+			renderSelection()
 			const used=d.rules.filter(r=>r.list===g?.id).length
 			if(used)detail('Изменения затронут все правила с этим списком. Их сейчас '+used+'.')
 			main(g?'Готово':'Добавить список',()=>task(async()=>{
 				const label=name.value.trim(),item=draft
-				if(!label||!item.entries.length)return notice('error','Укажите название и хотя бы один домен, IPv4 или подсеть.')
+				if(!label||!item.entries.length&&!sources.length)return notice('error','Укажите название и хотя бы один домен, IPv4 или подсеть.')
 				if(d.lists.some(v=>v!==g&&v.name.toLowerCase()===label.toLowerCase()))return notice('error','Такой список уже есть.')
 				const bad=item.entries.find(v=>!ipCandidate(v)&&(!v.includes('.')||/[:\/?#@\\]/.test(v)||(!item.subdomains&&v.startsWith('*.'))))
 				if(bad)return notice('error','Проверьте «'+bad.slice(0,60)+'». Нужен домен, публичный IPv4 или подсеть IPv4 без https://, порта и пути.')
 				clearTimeout(timer)
-				const domains=await normalize(item)
+				const manual=await normalize(item)
 				if(item!==draft||!raw.isConnected)return
+				const id=g?.id||crypto.randomUUID().replaceAll('-','')
+				const entry=composeList({id,name:label,subdomains:item.subdomains},manual,sources,auto.checked)
+				const domains=entry.domains
 				if(!domains.length)return notice('error','Нет подходящих записей. Добавьте домен, публичный IPv4 или подсеть IPv4.')
 				if(other+domains.length>listLimit)return notice('error','Во всех списках вместе доступно до '+entryCount(listLimit)+' записей.')
-				const id=g?.id||crypto.randomUUID().replaceAll('-','')
 				if(item.skipped.size)skippedByList.set(id,item.skipped)
 				else skippedByList.delete(id)
-				const entry={id,name:label,domains,subdomains:item.subdomains}
-				if(g)Object.assign(g,entry)
+				if(g){delete g.catalog;Object.assign(g,entry)}
 				else d.lists.push(entry)
 				home()
 			}))
 			if(g&&!used)fields.append(bt('Удалить список',()=>{d.lists=d.lists.filter(x=>x!==g);home()},'mp-danger'))
 			if(used)detail('Для удаления списка сначала удалите или переназначьте связанные правила.')
 			if(highlight){
+				if(sources.some(s=>s.values.includes(highlight))){
+					if(!owners.size)recount(pinned(g))
+					addressViewer('Состав списка',[...owners],highlight)
+					return
+				}
 				// Select the entire line, never a prefix of another IP or CIDR.
 				const start=('\n'+original+'\n').indexOf('\n'+highlight+'\n')
 				if(start>=0){
@@ -5231,6 +5501,11 @@
 			const changed=()=>choices.filter(c=>!c.box.checked)
 			function update(){
 				const edits=changed(),empty=new Set(),parents=[],splits=[]
+				const protectedLists=edits.filter(({g,domains})=>{
+					if(!g.catalog)return false
+					const next=new Set(domains)
+					return savedSources(g).some(s=>s.values.some(v=>!next.has(v)))
+				})
 				let count=total
 				for(const {g,domains,wider,pieces} of edits){
 					count+=domains.length-g.domains.length
@@ -5242,11 +5517,12 @@
 				after.textContent='После изменения · '+route()
 				warnings.replaceChildren()
 				function validate(){
-					apply.disabled=!edits.length||count>listLimit||!!warnings.querySelector('input:not(:checked)')
+					apply.disabled=!edits.length||!!protectedLists.length||count>listLimit||!!warnings.querySelector('input:not(:checked)')
 				}
 				function confirmChange(label,details){
 					toggle(label,details,false,warnings).onchange=validate
 				}
+				if(protectedLists.length)warnings.append(txt('Адрес из каталога. Чтобы изменить его вручную, откройте список и снимите выбор сервиса с сохранением адресов.\n'+protectedLists.map(c=>c.g.name).join(', '),'mp-error'))
 				if(splits.length)warnings.append(txt('Разделим подсети, сохранив остальные IP\n'+splits.join('\n')))
 				if(parents.length)confirmChange('Удалить родительские домены со всеми поддоменами',parents.join('\n'))
 				if(!ip&&edits.some(c=>c.g.subdomains&&!c.wider.length))warnings.append(txt('В списках с поддоменами удаление затронет и поддомены этой записи.'))
@@ -5262,7 +5538,13 @@
 				if(apply.disabled||original!==JSON.stringify(d))return
 				const replacements=new Map(changed().map(c=>[c.g.id,c.domains]))
 				const previous={value:entry.value,lists:d.lists,rules:d.rules}
-				d.lists=d.lists.filter(g=>replacements.get(g.id)?.length!==0).map(g=>replacements.has(g.id)?{...g,domains:replacements.get(g.id)}:g)
+				d.lists=d.lists.filter(g=>replacements.get(g.id)?.length!==0).map(g=>{
+					const values=replacements.get(g.id)
+					if(!values)return g
+					if(!g.catalog)return {...g,domains:values}
+					const pins=new Set(pinned(g)),old=new Set(g.domains)
+					return composeList(g,values.filter(v=>pins.has(v)||!old.has(v)),savedSources(g),g.catalog.auto)
+				})
 				d.rules=d.rules.filter(r=>replacements.get(r.list)?.length!==0)
 				undoOverlap={...previous,after:listState()}
 				dialog.close()
@@ -5270,6 +5552,62 @@
 				refresh()
 			}
 			update()
+			dialog.showModal()
+		}
+		function dnsComparison(){
+			const {dialog,title}=detailDialog('Закрыть проверку DNS','mp-cat-dns')
+			dialog.classList.add('mp-cat-dialog','mp-form')
+			title.textContent='Совпадения по DNS'
+			title.after(optionHelp('Совпадения по DNS',
+				'MyProxy запрашивает IPv4 для сохранённых доменов через DNS выбранного клиента. Сравниваются два маршрута HTTPS, когда имя видно и когда известен только IP.',
+				'Проверяются только записанные имена. Поддомены, которых нет в списках, и ответы DNS на других устройствах могут отличаться.'))
+			const who=select('Клиент',clients,undefined,dialog)
+			const progress=txt('Проверка сохранённых правил. DNS-запросы пойдут через выход клиента.')
+			progress.setAttribute('role','status')
+			const body=make('div','mp-cat-summary')
+			let job
+			function reset(){
+				body.replaceChildren()
+				progress.textContent='Проверка сохранённых правил. DNS-запросы пойдут через выход клиента.'
+			}
+			who.onchange=reset
+			const start=bt('Проверить по DNS',async()=>{
+				if(job){job.abort();return}
+				job=new AbortController()
+				who.disabled=true
+				start.textContent='Остановить'
+				reset()
+				let offset=0
+				const risks=[],same=[],missing=[]
+				const display=r=>(r.name||'Без правила')+' → '+routeLabel(r.unavailable||r.chain||r.target)+(r.unavailable?' (недоступен)':'')
+				function button(label,rows){
+					if(rows.length)body.append(bt(label+' · '+rows.length,()=>addressViewer(label,rows)))
+				}
+				try{
+					progress.textContent='Запрашиваю адреса…'
+					while(dialog.open){
+						const data=await api({op:'catalog_dns',ref:who.value,offset},'/api/manage',job.signal)
+						if(!dialog.open||job.signal.aborted)return
+						const source='DNS 1.1.1.1 через '+namedServer(data.dns)+' · '+new Date(data.checked*1000).toLocaleTimeString('ru-RU')
+						for(const m of data.matches)(m.risk?risks:same).push([m.host+' → '+m.ip,[
+							'С именем · '+display(m.visible),'Только IP · '+display(m.hidden),'Запись · '+m.network,source]])
+						for(const host of data.missing)missing.push([host,[source]])
+						offset=data.done
+						progress.textContent='Проверено '+offset+' из '+data.total+' · совпадений '+(risks.length+same.length)
+						if(offset>=data.total)break
+					}
+				}catch(e){progress.textContent=job.signal.aborted?'Остановлено · проверено '+offset:e.message}
+				finally{
+					button('Разные маршруты',risks)
+					button('Одинаковый маршрут',same)
+					button('Без ответа IPv4',missing)
+					start.textContent='Проверить по DNS'
+					who.disabled=false
+					job=null
+				}
+			},'mp-mainbtn')
+			dialog.addEventListener('close',()=>job?.abort())
+			dialog.append(progress,body,start)
 			dialog.showModal()
 		}
 		function showOverlaps(ips,domains){
@@ -5367,11 +5705,25 @@
 			dialog.showModal()
 		}
 		function displayLists(section){
-			const addresses=n=>countLabel(n,'адрес','адреса','адресов')
-			const count=d.lists.reduce((sum,g)=>sum+g.domains.length,0)
+			const records=n=>countLabel(n,'запись','записи','записей')
+			const counts=d.lists.map(g=>{
+				const ips=g.domains.reduce((n,value)=>n+Number(isIP(value)),0)
+				return {ips,domains:g.domains.length-ips}
+			})
+			const totalIPs=counts.reduce((n,c)=>n+c.ips,0)
+			const totalDomains=counts.reduce((n,c)=>n+c.domains,0)
+			const count=totalIPs+totalDomains
 			const bar=make('div','mp-route-tools')
-			bar.append(make('b','',count?'Всего '+addresses(count):'Пока нет списков'),bt('+ Список',()=>editList()))
+			const total=make('b','mp-list-total',count?'Всего '+records(count):'Пока нет списков')
+			if(count)total.append(make('small','',catTotals(totalDomains,totalIPs)))
+			const actions=make('span','mp-list-actions')
+			if(!dirty()&&clients.length&&d.enabled&&d.lists.length>1&&totalIPs&&totalDomains)
+				actions.append(bt('Сверить DNS',dnsComparison))
+			actions.append(bt('+ Список',()=>editList()))
+			bar.append(total,actions)
 			section.body.append(bar)
+			if(db.catalogStatus?.warning&&d.lists.some(g=>g.catalog?.auto))
+				section.body.append(txt('Автообновление списка · '+db.catalogStatus.warning,'mp-error'))
 			const undo=overlapUndo()
 			if(undo)section.body.append(undo)
 			if(d.lists.length>1){
@@ -5394,16 +5746,34 @@
 			const grid=make('div','mp-list-grid')
 			const uses=new Map()
 			for(const r of d.rules)uses.set(r.list,(uses.get(r.list)||0)+1)
-			for(const g of d.lists){
+			for(const [index,g] of d.lists.entries()){
 				const item=bt('',()=>editList(g),'mp-list-card')
-				const stats=make('small')
+				const {domains,ips}=counts[index]
+				const stats=make('small','mp-list-stats')
 				stats.id='mp-list-stats-'+g.id
-				stats.append(make('span','',addresses(g.domains.length)),
+				stats.append(make('span','',catTotals(domains,ips)),
 					make('span','',countLabel(uses.get(g.id)||0,'правило','правила','правил')))
-				item.title=g.name
+				const heading=make('span','mp-list-title')
+				heading.append(make('b','',g.name))
+				const size=make('small','mp-list-size',records(g.domains.length))
+				size.id='mp-list-size-'+g.id
+				item.title=g.name+' · '+size.textContent
 				item.setAttribute('aria-label',g.name)
-				item.setAttribute('aria-describedby',stats.id)
-				item.append(make('b','',g.name),stats)
+				const description=[size.id,stats.id]
+				if(g.catalog){
+					const services=serviceCount(g.catalog.sources.length)
+					const detail=services+(g.catalog.auto?' · Автообновление':' · Без обновлений')
+					item.title+=' · '+detail
+					const source=make('small','mp-cat-card',services)
+					source.id='mp-list-source-'+g.id
+					source.setAttribute('aria-label',detail)
+					if(g.catalog.auto)source.prepend(icon('sync-icon'))
+					heading.append(source)
+					description.push(source.id)
+				}
+				item.setAttribute('aria-describedby',description.join(' '))
+				heading.append(size)
+				item.append(heading,stats)
 				grid.append(item)
 			}
 			section.body.append(grid)

@@ -1746,7 +1746,10 @@ def public(st):
     out.pop('clientEntries',None)
     out['exitProfiles']=N.exit_profiles(st)
     out['dnsOrder']=N.dns_order(st)
-    if 'domainRouting' in out:out['domainRouting']=client_policy(out['domainRouting'],{x['ref'] for x in out['xray']})
+    if 'domainRouting' in out:
+        out['domainRouting']=client_policy(out['domainRouting'],{x['ref'] for x in out['xray']})
+        if any('catalog' in g for g in out['domainRouting']['lists']):
+            out['catalogStatus']=catalog_status(out['domainRouting'])
     try:out['endpoint']=I.endpoint(st)
     except (I.Stop,OSError,ValueError):out['endpoint']=None
     out['pending']=P.view()
@@ -2626,6 +2629,356 @@ def route_probe(q):
     if not literal:result.update(byName=expected(''),addresses=rows)
     return result
 
+# Catalog network traffic never owns the routing lock. Only a complete,
+# verified set of sources may reach the ordinary transactional apply path.
+CATALOG_URL='https://raw.githubusercontent.com/itnos/myproxy-lists/'
+# Only test fixtures set this override. Installed and source builds use the same signed catalog.
+CATALOG_LOCAL=None
+_catalog_lock=threading.Lock()
+_catalog_status={}
+_catalog_expiry=0
+_catalog_message='Не удалось получить каталог. Продолжает работать сохранённая версия.'
+_catalog_dns_slot=threading.Lock()
+
+def catalog_dns(q):
+    """An explicit read-only audit of saved lists. No HTTP or catalog calls."""
+    from concurrent.futures import ThreadPoolExecutor
+    ref=q.get('ref')
+    offset=q.get('offset')
+    require(set(q)=={'op','rev','ref','offset'} and type(offset) is int and 0<=offset<N.DOMAIN_ENTRIES
+            and type(ref) is str and T.valid_ref(ref),'Выберите клиента и сохранённые правила.')
+    with lock:
+        st=N.snapshot(N.runtime_routes(N.settings()))
+        require(st['rev']==q['rev'] and N.domain_enabled(st),'Сохраните маршрутизацию и обновите страницу.')
+        peers=N.read_peers()
+        address=next((a for a,item in peers.items() if item[1]==ref),None)
+        require(address and ref not in st.get('paused',()),'Выберите активного клиента.')
+        name=peers[address][0]
+        key=N.classify(name,st,ref)
+        require(N.configured(st,key),'У клиента нет маршрута.')
+        primary=N.assignments(st,peers).get(address)
+        exit_id=N.client_exit(name,st,ref)
+        dns=N.applied_dns(st,N.dns_primary(st,name,primary,ref),exit_id)
+        require(dns is not None,'Нет доступного DNS для этого клиента.')
+        binding=N.xray_binding(dns)
+    skip=N.skip_common(st,exit_id)
+    d=N.separate_routes(st['domainRouting'])
+    lookup=N.domain_lookup(d,ref,skip_shared=skip)
+    ids={r['list'] for r in N.domain_order(d) if r['client']==ref or not skip and not r['client']}
+    hosts={}
+    nets={}
+    for group in d['lists']:
+        if group['id'] not in ids:continue
+        for v in group['domains']:
+            if N.is_ipv4_item(v):
+                nets.setdefault(group['name'],[]).append((ip.IPv4Network(v),v))
+            else:hosts[v]=None
+    require(hosts and nets,'У этого клиента нет одновременно активных правил для доменов и IP.')
+    batch=list(hosts)[offset:offset+8]
+    require(batch,'Запустите проверку заново.')
+    def resolve(host):
+        if host.endswith(('.onion','.home.arpa','.lan')):return []
+        try:E._host(host)
+        except ValueError:return []
+        return N.probe_run([],'dns',host=host,binding=binding).get('addresses',[])
+    def expected(host,addr):
+        return probe_expected(st,ref,primary,host,addr,'https',key,skip_shared=skip,lookup=lookup)
+    result=[]
+    missing=[]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for host,answers in zip(batch,pool.map(resolve,batch)):
+            if not answers:missing.append(host)
+            for value in dict.fromkeys(answers):
+                addr=ip.IPv4Address(N.public_v4(value))
+                hidden=expected(value,'')
+                if not hidden['name']:continue
+                visible=expected(host,value)
+                if visible['name']==hidden['name']:continue
+                net=next(v for n,v in nets[hidden['name']] if addr in n)
+                risk=any(visible.get(k)!=hidden.get(k) for k in ('target','chain','unavailable'))
+                result.append(dict(host=host,ip=value,network=net,visible=visible,hidden=hidden,risk=risk))
+    with lock:
+        fresh=N.snapshot(N.runtime_routes(N.settings()))
+        require(fresh['rev']==st['rev'] and not U.running() and not T.journal().exists()
+                and N.applied_dns(fresh,N.dns_primary(fresh,name,primary,ref),exit_id)==dns
+                and N.assignments(fresh,peers).get(address)==primary,
+                'Маршрут изменился. Запустите проверку заново.')
+    return dict(done=offset+len(batch),total=len(hosts),matches=result,missing=missing,
+                dns=dns,checked=int(time.time()))
+
+def catalog_fetch(ref,path,limit):
+    # Neither the browser nor a backup can supply a host, tag or path.
+    if CATALOG_LOCAL is not None:
+        with (CATALOG_LOCAL/path).open('rb') as f:return f.read(limit+1)
+    try:return U._fetch(CATALOG_URL+ref+'/'+path,limit,12)
+    except U.UpdateError:raise Reject(_catalog_message) from None
+
+def catalog_index(refresh=False,*,fallback=False):
+    global _catalog_expiry
+    with _catalog_lock:
+        cache=N.ROOT/'catalog-index.json'
+        try:old=N.catalog_manifest(cache.read_bytes())
+        except (OSError,N.DomainError):old=None
+        if old and not refresh and time.monotonic()<_catalog_expiry:return old,''
+        try:
+            raw=catalog_fetch('main','manifest.json',128*1024)
+            doc=N.catalog_manifest(raw)
+            if old:
+                require(doc==old or doc['version']>old['version'],N.CATALOG_ERROR)
+                before={m['id']:m for m in old['services']}
+                for m in doc['services']:
+                    prior=before.get(m['id'])
+                    require(not prior or prior==m or prior['revision']<m['revision'],N.CATALOG_ERROR)
+            if old!=doc:put(cache,raw)
+            _catalog_expiry=time.monotonic()+3600
+            return doc,''
+        except (OSError,Reject,N.DomainError) as exc:
+            message=str(exc) if isinstance(exc,(Reject,N.DomainError)) else _catalog_message
+            if old and fallback:return old,message
+            raise Reject(message) from None
+
+def catalog_read(doc,ids):
+    index={m['id']:m for m in doc['services']}
+    require(all(k in index for k in ids),'Сервис отсутствует в каталоге. Сохранённые адреса останутся на месте.')
+    require(sum(index[k]['size'] for k in ids)<=2*N.CATALOG_LIMIT and
+            sum(index[k]['domains']+index[k]['ips'] for k in ids)<=4*N.DOMAIN_ENTRIES,
+            'Слишком большой набор готовых списков.')
+    result={}
+    for slug in ids:
+        meta=index[slug]
+        # One replaceable cache entry per service. Active and frozen revisions
+        # live in routes.json and never depend on this disposable cache.
+        cache=N.ROOT/('catalog-'+slug+'.txt')
+        try:
+            raw=cache.read_bytes()
+            cached=hashlib.sha256(raw).hexdigest()==meta['sha256']
+        except OSError:cached=False
+        if not cached:
+            try:raw=catalog_fetch('catalog-'+str(doc['version']),'lists/'+slug+'.txt',meta['size'])
+            except OSError:raise Reject(_catalog_message) from None
+        require(len(raw)==meta['size'] and hashlib.sha256(raw).hexdigest()==meta['sha256'],N.CATALOG_ERROR)
+        values=N.catalog_parse(raw)
+        N.catalog_items(meta,values)
+        if not cached:put(cache,raw)
+        result[slug]=(meta,values)
+    return result
+
+def catalog_request(q):
+    require(type(q.get('rev')) is int,'Проверьте параметры каталога.')
+    if q['op']=='catalog_dns':
+        require(_catalog_dns_slot.acquire(False),'Проверка DNS уже идёт. Повторите чуть позже.')
+        try:return catalog_dns(q)
+        finally:_catalog_dns_slot.release()
+    if q['op']=='catalog_previous':
+        require(set(q)=={'op','rev','id'} and type(q['id']) is str,'Укажите список.')
+        st=N.settings()
+        require(q['rev']==st['rev'],'Настройки изменились. Обновите страницу.')
+        group=next((g for g in st.get('domainRouting',{}).get('lists',[]) if g['id']==q['id']),None)
+        source=catalog_history().get(q['id'],{})
+        require(group and 'catalog' in group and source.get('current')==catalog_stamp(group),
+                'Для этого списка нет предыдущей редакции.')
+        prior=N.catalog_parts(source['previous'])[1]
+        require([m['id'] for m,v in prior]==[s['meta']['id'] for s in group['catalog']['sources']],N.CATALOG_ERROR)
+        return dict(sources=[dict(meta=m,values=rows) for m,rows in prior])
+    if q['op']=='catalog_index':
+        require(set(q)=={'op','rev','refresh'} and type(q['refresh']) is bool,'Проверьте параметры каталога.')
+        doc,message=catalog_index(q['refresh'],fallback=not q['refresh'])
+        return dict(version=doc['version'],services=doc['services'],warning=message)
+    ids=q.get('ids')
+    require(set(q)=={'op','rev','ids','version'} and type(q['version']) is int and
+            type(ids) is list and 0<len(ids)<=N.CATALOG_IDS and all(type(k) is str for k in ids)
+            and len(set(ids))==len(ids),'Проверьте выбранные сервисы.')
+    doc,_=catalog_index(fallback=True)
+    require(q['version']==doc['version'],'Каталог обновился. Повторите выбор сервисов.')
+    sources=catalog_read(doc,ids)
+    return dict(sources=[dict(meta=m,values=rows) for m,rows in sources.values()])
+
+def catalog_stamp(group):
+    return I.ks_hash([s['meta']['signature'] for s in group['catalog']['sources']])
+
+def catalog_history():
+    try:
+        data=json.loads((N.ROOT/'catalog-previous.json').read_bytes())
+        if isinstance(data,dict) and all(isinstance(row,dict) for row in data.values()):return data
+    except (OSError,ValueError,RecursionError):pass
+    return {}
+
+def catalog_status(d):
+    history=catalog_history()
+    previous={g['id']:history[g['id']]['applied'] for g in d['lists']
+              if 'catalog' in g and g['id'] in history and 'applied' in history[g['id']]
+              and history[g['id']].get('current')==catalog_stamp(g)}
+    return dict(_catalog_status,previous=previous)
+
+def catalog_checkpoint(before,after):
+    # One previous public snapshot per updated list, with no manual pins,
+    # account names, rules or secrets. Ignore it if the update didn't commit.
+    prior=catalog_history()
+    entries={}
+    for a,b in zip(before['lists'],after['lists']):
+        if 'catalog' not in b:continue
+        key=b['id']
+        if a['catalog']==b['catalog']:
+            if key in prior:entries[key]=prior[key]
+        else:
+            sources=N.catalog_parts(a)[1]
+            entries[key]=dict(current=catalog_stamp(b),applied=int(time.time()),
+                              previous=N.catalog_group({},[],sources,False))
+    put(N.ROOT/'catalog-previous.json',json.dumps(entries,ensure_ascii=False))
+
+def catalog_metadata_only(old,new):
+    if not old or old==new:return False
+    # Catalog ownership and ordering within a list are not routing inputs.
+    # Do not skip an explicit re-apply or any change to rules or list IDs.
+    def route_values(d):
+        groups=[]
+        for g in d['lists']:
+            item=dict(g,domains=set(g['domains']))
+            item.pop('catalog',None)
+            groups.append(item)
+        return dict(d,lists=groups)
+    return (any('catalog' in g for d in (old,new) for g in d['lists']) and
+            route_values(old)==route_values(new))
+
+def catalog_guard(st,before,after):
+    """Compare changed rows with all relevant ancestors in both directions."""
+    from urllib.parse import urlsplit
+    protected={P.gateway(),I.site_name(),st.get('endpoint',{}).get('domain')}
+    protected.update(n.get('ip') for n in st['nodes'].values())
+    protected.update(urlsplit(r['url']).hostname for r in st.get('keenetic',{}).values())
+    protected.update(v.partition(':')[0] for v in st.get('clientEntries',{}).values())
+    protected.discard(None)
+    protected.discard('')
+    policies={}
+    for r in N.domain_order(after):
+        policies.setdefault(r['list'],{})[r['client']]=r['target']
+    changes={}
+    for a,b in zip(before['lists'],after['lists']):
+        delta=set(a['domains'])^set(b['domains'])
+        if not delta:continue
+        changes[a['id']]=delta
+        require(len(delta)<=max(10,min(100,len(a['domains'])//2)),
+                'В списке «'+a['name']+'» много изменений. Проверьте их вручную.')
+        coverage=0
+        for v in delta:
+            if N.is_ipv4_item(v):
+                net=ip.IPv4Network(v)
+                coverage+=net.num_addresses
+                risk=any(N.is_ipv4_item(h) and ip.IPv4Address(h) in net for h in protected)
+            else:risk=any(h==v or a['subdomains'] and h.endswith('.'+v) for h in protected)
+            require(not risk,'Изменение «'+v+'» затрагивает доступ к панели, серверу или роутеру.')
+        require(coverage<=65536,'В списке «'+a['name']+'» изменился крупный диапазон IP. Проверьте его вручную.')
+    if not changes:return False
+    def check_overlaps(groups):
+        owners={}
+        for g in groups:
+            if g['id'] not in policies:continue
+            for v in g['domains']:owners.setdefault(v,[]).append(g)
+        # Index only existing prefixes. There is no need to enumerate hosts
+        # or materialise 31 new network objects for every individual address.
+        networks={}
+        for v in owners:
+            if N.is_ipv4_item(v):
+                net=ip.IPv4Network(v)
+                networks.setdefault(net.prefixlen,{})[int(net.network_address)]=v
+        for v,exact in owners.items():
+            number=N.is_ipv4_item(v)
+            if number:
+                net=ip.IPv4Network(v)
+                addr=int(net.network_address)
+                parents=[rows.get(addr>>(32-n)<<(32-n)) for n,rows in networks.items() if n<=net.prefixlen]
+            else:
+                labels=v.split('.')
+                parents=['.'.join(labels[i:]) for i in range(len(labels)-1)]
+            for p in parents:
+                for other in owners.get(p,()):
+                    if not number and p!=v and not other['subdomains']:continue
+                    for group in exact:
+                        a,b=group['id'],other['id']
+                        if a==b or v not in changes.get(a,()) and p not in changes.get(b,()):continue
+                        require(policies[a]==policies[b],'Проверьте пересечение «'+v+'» в списках «'+
+                                group['name']+'» и «'+other['name']+'». Маршруты различаются.')
+    check_overlaps(after['lists'])
+    check_overlaps(before['lists'])
+    return not policies.keys().isdisjoint(changes)
+
+def catalog_auto(st):
+    return [g for g in st.get('domainRouting',{}).get('lists',[]) if g.get('catalog',{}).get('auto')]
+
+def refresh_catalog():
+    before=N.settings()
+    if not catalog_auto(before):return False
+    old=N.domain_settings(before['domainRouting'])
+    doc,_=catalog_index(True)
+    index={m['id']:m for m in doc['services']}
+    fetch=[]
+    for g in catalog_auto(before):
+        for source in g['catalog']['sources']:
+            meta=source['meta']
+            latest=index.get(meta['id'])
+            require(latest,'В каталоге отсутствует «'+meta['name']+'». Прежние записи сохранены.')
+            if latest==meta:continue
+            require(latest['revision']>meta['revision'],N.CATALOG_ERROR)
+            fetch.append(meta['id'])
+    if not fetch:return False
+    changed=catalog_read(doc,fetch)
+    groups=[]
+    for g in old['lists']:
+        if g.get('catalog',{}).get('auto'):
+            pins,sources=N.catalog_parts(g)
+            for m,values in sources:
+                if m['id'] in changed:
+                    kept=set(values).intersection(changed[m['id']][1])
+                    require(len(kept)*2>=len(values),'В «'+m['name']+'» исчезло больше половины записей. Проверьте изменения вручную.')
+            g=N.catalog_group(g,pins,[changed.get(m['id'],(m,v)) for m,v in sources],True)
+        groups.append(g)
+    d=N.domain_settings(dict(old,lists=groups))
+    effective=catalog_guard(before,old,d)
+    if _domain_waiter.locked() or not busy.acquire(False):raise BlockingIOError()
+    applied=False
+    try:
+        with lock:
+            st=N.settings()
+            if (st['rev']!=before['rev'] or st['domainRouting']!=before['domainRouting'] or
+                    T.journal().exists() or U.running()):raise BlockingIOError()
+            st['domainRouting']=d
+            N.check_targets(st)
+            if effective and d['enabled']:N.domain_config(st,N.read_peers())
+            history=catalog_history()
+            catalog_checkpoint(old,d)
+            try:
+                if effective and d['enabled']:
+                    update(st)
+                    applied=True
+                else:
+                    st['rev']+=1
+                    N.save(st)
+            except Exception:
+                put(N.ROOT/'catalog-previous.json',json.dumps(history,ensure_ascii=False))
+                raise
+            return True
+    finally:
+        busy.release()
+        if applied:_ks_changed.set()
+
+def watch_catalog():
+    global _catalog_status
+    # Never replace the restored snapshot immediately on service startup.
+    delay=3600
+    while True:
+        time.sleep(delay)
+        delay=3600
+        try:
+            if not catalog_auto(N.settings()):
+                _catalog_status={}
+                continue
+            changed=refresh_catalog()
+            _catalog_status=dict(checked=int(time.time()),changed=changed)
+        except BlockingIOError:delay=60
+        except Exception as exc:
+            msg=str(exc) if isinstance(exc,(N.DomainError,Reject)) else _catalog_message
+            _catalog_status=dict(checked=int(time.time()),warning=msg)
+
 def domains(q):
     with lock:
         st=N.settings()
@@ -2696,6 +3049,11 @@ def domains(q):
             dormant=[r for r in old if r['client'] in links and r['list'] in ids and
                      'client' not in links[r['client']]]
             if dormant:d=N.domain_settings(dict(d,rules=d['rules']+dormant))
+        if catalog_metadata_only(st.get('domainRouting'),d):
+            require(not T.journal().exists() and not U.running(),'Дождитесь завершения текущей операции.')
+            st.update(domainRouting=d,rev=st['rev']+1)
+            N.save(st)
+            return dict(saved=True,rev=st['rev'],config=client_policy(d,links),metadataOnly=True)
         st['domainRouting']=d
         if d['enabled']:N.domain_config(st,N.read_peers())
     # Keep the monitoring loop running during the optional download.
@@ -3226,6 +3584,7 @@ resources=None
 
 def run(q):
     op=q['op']
+    if op in ('catalog_index','catalog_read','catalog_previous','catalog_dns'):return catalog_request(q)
     if op=='amnezia_admin':return amnezia_admin(q)
     if op=='update_status':return dict(version=U.current(),update=U.status())
     if op=='update_check':
@@ -3341,7 +3700,7 @@ def run(q):
             if op=='route_probe':return route_probe(q)
             if op in ('domains','domain_preview'):
                 result=domains(q)
-                notify_routers=op=='domains' and result.get('saved') is True
+                notify_routers=op=='domains' and result.get('saved') is True and not result.get('metadataOnly')
                 return result
             if op=='addresses':return I.save_endpoint(q,sys.modules[__name__])
             if op=='update_install':
@@ -3689,6 +4048,7 @@ if __name__=='__main__':
         threading.Thread(target=telegram.watch,daemon=True,name='telegram-notifications').start()
         threading.Thread(target=N.watch_dns,daemon=True,name='dns-health').start()
         threading.Thread(target=watch_keenetic,daemon=True,name='keenetic-sync').start()
+        threading.Thread(target=watch_catalog,daemon=True,name='service-catalog').start()
         threading.Thread(target=refresh_subscriptions,daemon=True,name='subscriptions').start()
         threading.Thread(target=WebWatchdog().watch,daemon=True,name='web-watchdog').start()
         try:server.serve_forever()
