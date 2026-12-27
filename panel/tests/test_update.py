@@ -56,7 +56,31 @@ def check_limits(key):
     refused(U.verify,large)
     print('PASS лимиты загрузки, 1 МиБ на файл и 4 МиБ на пакет, превышение на один байт')
     return good
+def check_running_versions():
+    with patch.object(U.http.client,'HTTPConnection') as connect,patch.object(U,'control_ready',return_value=True) as control,\
+            patch.object(U.time,'sleep'):
+        site=connect.return_value
+        reply=site.getresponse.return_value
+        reply.status=401
+        for value in (None,'v1.2.9'):
+            reply.getheader.return_value=value
+            assert not U.health('v1.2.10')
+        reply.getheader.return_value='v1.2.10'
+        reply.status=503
+        assert not U.health('v1.2.10')
+        reply.status=401
+        control.return_value=False
+        assert not U.health('v1.2.10')
+        control.return_value=True
+        site.getresponse.side_effect=[ConnectionRefusedError(),U.http.client.BadStatusLine(''),reply]
+        assert U.health('v1.2.10')
+        connect.assert_called_with('127.0.0.1',18787,timeout=2)
+        site.request.assert_called_with('GET','/private/admin.html')
+        reply.getheader.assert_called_with('X-MyProxy-Version')
+        assert site.close.call_count==connect.call_count
+    print('PASS обе службы должны отвечать из установленной версии')
 def main():
+    check_running_versions()
     key=Ed25519PrivateKey.generate()
     U.KEY=key.public_key().public_bytes(Encoding.Raw,PublicFormat.Raw).hex()
     old=package(key,'v1.2.9')
@@ -90,6 +114,18 @@ def main():
             assert [c.args[0] for c in ready.call_args_list]==['v1.2.10','v1.2.10','v1.2.9']
             assert U.current()=='v1.2.9'
         print('PASS сайт остаётся запущенным при сбое контроллера, очерёдность и откат обеих служб')
+        # A release can change a shared validator or only static assets while web.py is unchanged.
+        units=['myproxy-control.service','myproxy-web.service']
+        for name in ('ingress.py','static/admin.js'):
+            candidate=dict(U.verify(old)['files'])
+            candidate[name]+='\n'
+            candidate['repository.json']=release['repository.json']
+            with patch.object(U.sp,'run') as system,patch.object(U,'control_ready',return_value=True),\
+                    patch.object(U,'web_ready',side_effect=lambda ref:ref=='v1.2.9'),patch.object(U.time,'sleep'):
+                refused(U.install,candidate,'v1.2.10')
+                assert [c.args[0] for c in system.call_args_list]==[['systemctl','restart',s] for s in units*2]
+                assert all((U.BASE/n).read_text()==v for n,v in U.verify(old)['files'].items())
+        print('PASS изменение общего модуля или интерфейса, откат при старой версии сайта')
         manifest=description(key,good)
         assert json.loads(manifest)['versionCode']==10 and json.loads(manifest)['version']=='v1.2.10'
         assert U.installed_release()==('v1.2.9',9)
@@ -110,7 +146,7 @@ def main():
         refused(U.verify,manifest)
         with patch.object(U,'download_manifest',return_value=manifest) as meta, \
                 patch.object(U,'download',return_value=good) as fetch,patch.object(U.sp,'run') as system, \
-                patch.object(U,'health',return_value=True) as health:
+                patch.object(U,'control_ready',return_value=True),patch.object(U,'health',return_value=True) as health:
             initial=set(U.BASE.iterdir())
             with ThreadPoolExecutor(10) as pool:
                 offers=list(pool.map(lambda _:U.check(),range(10)))
@@ -177,7 +213,7 @@ def main():
             fetch.assert_called_once_with('v1.2.10')
             assert [call.args[0] for call in status.call_args_list]==['queued','running','running','running','done']
             assert not U.STAGED.exists()
-            assert system.call_args.args[0]==['systemctl','restart','myproxy-control.service']
+            assert [c.args[0] for c in system.call_args_list[-2:]]==[['systemctl','restart',s] for s in units]
             assert U.status()['phase']=='done' and U.current()=='v1.2.10' and not U.running()
             assert (U.BASE/'static/admin.js').stat().st_size==U.FILE_LIMIT
             assert (U.BASE/'routes.json').read_bytes()==b'keep'

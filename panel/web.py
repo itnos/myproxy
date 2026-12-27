@@ -311,15 +311,17 @@ def private_asset(asset):
     if not authorized():
         # Этим запросом установщик, в том числе старый, проверяет запуск сайта.
         # От nginx запросы приходят с публичным Host и X-Real-IP.
-        if (asset=='admin.html' and request.remote_addr=='127.0.0.1' and
-                request.host=='127.0.0.1:18787' and 'X-Real-IP' not in request.headers
-                and login_account() is None):
+        probe=(asset=='admin.html' and request.remote_addr=='127.0.0.1' and
+               request.host=='127.0.0.1:18787' and 'X-Real-IP' not in request.headers)
+        if probe and (not ingress.RUNNING_VERSION or login_account() is None):
             return err('Служба входа не готова.',503)
         # Only a browser navigation should receive an HTML login page.
         # Keep HTTP 401 for script requests, old installers and health checks.
         if request.headers.get('Sec-Fetch-Mode')=='navigate' or 'text/html' in request.headers.get('Accept','').lower():
             return redirect('/#login',code=302)
-        return err(code=401)
+        response,code=err(code=401)
+        if probe:response.headers['X-MyProxy-Version']=ingress.RUNNING_VERSION
+        return response,code
     if asset=='admin.html':
         # Выбираем тему до загрузки стилей, чтобы при входе не мигал фон.
         return render_template_string((STATIC/asset).read_text(),theme=panel_theme())

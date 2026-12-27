@@ -3,6 +3,10 @@ import hashlib,ipaddress as ip,json,re,secrets,subprocess,sys,time,socket
 from pathlib import Path
 
 from relay import cmd,put
+# Both services import this module. During an update the files on disk can
+# already belong to the next release while this process still runs the old one.
+try:RUNNING_VERSION=json.loads(Path(__file__).with_name('repository.json').read_text())['ref']
+except (OSError,ValueError,KeyError,TypeError):RUNNING_VERSION=None
 ROOT=Path('/etc/myproxy-panel')
 NGINX=Path('/etc/nginx')
 WEBROOT=Path('/var/www/myproxy-acme')

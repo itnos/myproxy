@@ -1,5 +1,5 @@
 """Signed panel updates. No caller-provided URLs, paths, archives or commands."""
-import fcntl,hashlib,json,os,re,socket,subprocess as sp,sys,tempfile,threading,time
+import fcntl,hashlib,http.client,json,os,re,socket,subprocess as sp,sys,tempfile,threading,time
 from pathlib import Path
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -211,16 +211,20 @@ def restart(services,expected,attempted):
         require(ready,'Служба управления не отвечает. Перезапуск сайта отменён.')
         attempted.add('web')
         sp.run(['systemctl','restart','myproxy-web.service'],check=True,timeout=25)
+def web_ready(expected):
+    site=http.client.HTTPConnection('127.0.0.1',18787,timeout=2)
+    try:
+        site.request('GET','/private/admin.html')
+        reply=site.getresponse()
+        return reply.status==401 and reply.getheader('X-MyProxy-Version')==expected
+    finally:site.close()
 def health(expected):
     deadline=time.monotonic()+12
     for attempt in range(12):
         if time.monotonic()>=deadline:break
         try:
-            if control_ready(expected):
-                code=sp.check_output(['/usr/bin/curl','-q','--noproxy','*','-s','-o','/dev/null','-w','%{http_code}',
-                                      '--max-time','2','http://127.0.0.1:18787/private/admin.html'],timeout=3)
-                if code==b'401':return True
-        except (OSError,ValueError,sp.SubprocessError):pass
+            if control_ready(expected) and web_ready(expected):return True
+        except (OSError,ValueError,http.client.HTTPException):pass
         time.sleep(0.5)
     return False
 def install(files,target):
@@ -231,14 +235,14 @@ def install(files,target):
         require(path.is_file() and not path.is_symlink(),'Установка панели неполная. Используйте полный установщик.')
     original={name:(BASE/name).read_bytes() for name in FILES}
     changes=[name for name in FILES if original[name]!=files[name].encode()]
-    services={'web' if n=='web.py' else 'control' for n in changes if n.endswith('.py')}
     attempted=set()
     written=[]
     try:
         for name in changes:
             replace(BASE/name,files[name].encode(),0o644)
             written.append(name)
-        restart(services,target,attempted)
+        # Both services cache shared Python modules and the release at startup.
+        restart({'control','web'},target,attempted)
         require(health(target),'Проверка панели не прошла.')
     except Exception:
         try:

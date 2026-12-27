@@ -316,6 +316,16 @@ class Access(unittest.TestCase):
                 send.reset_mock()
                 self.assertEqual(post('keenetic_device').status_code,200)
                 send.assert_called_once_with(dict(self.first,op='keenetic_device',rev=1))
+                send.reset_mock()
+                for bad in (1,99,1001,'1000',True,None):
+                    self.assertEqual(post('keenetic_preview',clear=False,ipLimit=bad).status_code,400)
+                self.assertEqual(post('keenetic_preview',clear=True,ipLimit=1000).status_code,400)
+                self.assertEqual(post('keenetic_dns',ipLimit=1000).status_code,400)
+                send.assert_not_called()
+                for limit in (100,300,1000):
+                    self.assertEqual(post('keenetic_preview',clear=False,ipLimit=limit).status_code,200)
+                    send.assert_called_once_with(dict(self.first,op='keenetic_preview',rev=1,clear=False,ipLimit=limit))
+                    send.reset_mock()
 
 class Transport(unittest.TestCase):
     def test_device_fields(self):

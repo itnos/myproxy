@@ -1989,8 +1989,7 @@ def public(st):
     except (I.Stop,OSError,ValueError):out['endpoint']=None
     out['pending']=P.view()
     out['update']=U.status()
-    try:out['version']=json.loads((N.BASE/'repository.json').read_text())['ref']
-    except (OSError,ValueError,KeyError,TypeError):out['version']=None
+    out['version']=I.RUNNING_VERSION
     out['ingress6']=ingress6()
     try:out['ipv6Command']=P.ipv6_command(out['ingress6']) if out['ingress6'] else None
     except (P.PairError,OSError,ValueError,TypeError,KeyError):out['ipv6Command']=None
@@ -3820,7 +3819,7 @@ def run(q):
     op=q['op']
     if op in ('catalog_index','catalog_read','catalog_previous','catalog_dns'):return catalog_request(q)
     if op=='amnezia_admin':return amnezia_admin(q)
-    if op=='update_status':return dict(version=U.current(),update=U.status())
+    if op=='update_status':return dict(version=I.RUNNING_VERSION,update=U.status())
     if op=='update_check':
         require(set(q)<={'op','rev','refresh'} and type(q.get('refresh',False)) is bool,'Проверьте запрос обновления.')
         return U.check(refresh=q.get('refresh',False))

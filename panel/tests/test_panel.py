@@ -347,11 +347,21 @@ def main():
         def change(password=pw,who=client):
             return api('login',who,action='change',password=password,confirm=password)
         # При обновлении curl обращается к веб-службе напрямую, без nginx и сеанса.
-        def ready():
+        def probe(**headers):
             return second.get('/private/admin.html',base_url='http://127.0.0.1:18787',
-                              environ_base={'REMOTE_ADDR':'127.0.0.1'}).status_code
+                              environ_base={'REMOTE_ADDR':'127.0.0.1'},headers=headers)
+        def ready():return probe().status_code
         stored=W.read()
         assert ready()==401
+        active=W.ingress.RUNNING_VERSION
+        assert active and active==C.run(dict(op='update_status'))['version']==probe().headers['X-MyProxy-Version']
+        with patch.object(C.U,'current',return_value='v99.99.99'):
+            assert C.run(dict(op='update_status'))['version']==active
+            assert probe().headers['X-MyProxy-Version']==active
+        assert 'X-MyProxy-Version' not in probe(**{'X-Real-IP':'192.0.2.13'}).headers
+        assert 'X-MyProxy-Version' not in second.get('/private/admin.html',base_url=W.ORIGIN).headers
+        with patch.object(W.ingress,'RUNNING_VERSION',None):
+            assert ready()==503
         for bad in (None,{},dict(stored,hash='bad'),dict(stored,until=None)):
             with patch.object(W,'read',return_value=bad):
                 assert ready()==503 and sign().status_code==503
