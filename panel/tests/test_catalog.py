@@ -501,7 +501,7 @@ class Catalog(unittest.TestCase):
         ref=owner['ref']
         router=ks.Router(owner['address'],N._named_peers()[owner['address']][1],server)
         router.version=dict(model='Viva',hw_id='KN-1910',title='5.2.2')
-        router.ip_limit=1000
+        router.ip_limit=300
         router.extra_groups={'ip':{'g%d'%i:{} for i in range(58)}}
         self.replace(C,'ks_worker',side_effect=router.worker)
         lab.request('keenetic_store',**owner,url='https://router.example.org:8443',credential=secrets.token_urlsafe(25))
@@ -515,22 +515,46 @@ class Catalog(unittest.TestCase):
         doc=self.publish(2,video=values)
         group=N.catalog_group(self.d['lists'][0],['11.23.0.1'],[C.catalog_read(doc,['video'])['video']],True)
         d=dict(self.d,lists=[group],rules=self.d['rules'][:2])
+        before=N.CONF.read_bytes()
+        def estimate():return lab.request('domain_keenetic',ref=ref,config=d)
+        draft=estimate()
+        self.assertNotIn('ticket',draft)
+        self.assertLess(draft['rows'],1201)
+        router.extra_groups['ip'].clear()
+        self.assertEqual(estimate(),dict(source=1201,rows=1201))
+        router.extra_groups={'ip':{'g%d'%i:{} for i in range(58)}}
+        self.assertEqual(N.CONF.read_bytes(),before)
+        self.assertFalse(router.writes)
         lab.request('domains',config=d)
         plan=preview()
+        self.assertEqual(draft,dict(source=1201,rows=plan['ips']))
+        self.assertEqual(lab.request('domain_keenetic',ref=ref,config=None),draft)
+        pins=['11.23.0.1','11.23.0.2']
+        small=dict(d,lists=[dict(reuse=group['id'],manual=pins)])
+        full=dict(d,lists=[N.catalog_group(group,pins,N.catalog_parts(group)[1],True)])
+        with patch.object(C,'catalog_fetch',side_effect=AssertionError('unexpected fetch')):
+            edited=lab.request('domain_keenetic',ref=ref,config=small)
+            self.assertEqual(edited['source'],1202)
+            self.assertEqual(edited,lab.request('domain_keenetic',ref=ref,config=full))
+        with self.assertRaises(C.Reject):
+            lab.request('domain_keenetic',ref=ref,config=dict(d,lists=[dict(reuse='missing',manual=[])]))
+        self.assertEqual(N.settings()['domainRouting'],d)
+        self.assertFalse(router.writes)
         self.assertTrue(plan['confirmExpansion'])
         info=plan['coverage']
         self.assertEqual(info['source'],1201)
-        self.assertLessEqual(info['rows'],1000)
+        self.assertEqual(info['limit'],300)
+        self.assertTrue(all(p['count']<=300 for p in plan['parts']))
         self.assertGreater(info['extra'],0)
         C.ks_background(N.settings(),ref)
         self.assertIn('подтвердите',C._ks_status[ref][1]['error'])
         with self.assertRaises(C.Reject):apply(plan)
         self.assertEqual(router.rc,prior)
         self.assertFalse(router.writes)
-        router.version['title']='5.2.3'
+        router.extra_groups['ip']['new']={}
         with self.assertRaises((C.Reject,I.Stop)):apply(plan,allowExpansion=True)
         self.assertFalse(router.writes)
-        router.version['title']='5.2.2'
+        del router.extra_groups['ip']['new']
         result=apply(plan,allowExpansion=True)
         self.assertEqual(result['status']['coverage'],info)
         self.assertEqual(result['status']['synced'],dict(domains=1,ips=info['rows']))

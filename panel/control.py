@@ -380,6 +380,7 @@ def probe_keenetic(access):
 _ks_status={}
 _ks_device_requests={}
 _ks_device_slots=threading.BoundedSemaphore(2)
+_ks_estimate_slots=threading.BoundedSemaphore(2)
 _ks_changed=threading.Event()
 _ks_writer=threading.Lock()
 # DNS progress is operational state, deliberately separate from routes.json.
@@ -388,6 +389,7 @@ _ks_requests={}
 _ks_results={}
 _ks_retry={}
 _ks_writing={}
+_ks_live={}
 
 # Last known model and firmware are local to a particular router binding.
 # Never change the routing revision or include this cache in a transfer.
@@ -579,11 +581,17 @@ def ks_dns_current(st,ref,data,*,finished=False):
 def ks_start(q,st):
     ref=q['ref']
     record=st['keenetic'][ref]
-    require(type(q['auto']) is type(q['exclusive']) is bool and
-            isinstance(q['ticket'],str) and re.fullmatch('[0-9a-f]{64}',q['ticket']),I.KS_BAD)
-    require(ref not in _ks_requests,'Запрос уже принят. Дождитесь завершения синхронизации.')
+    require(ref not in _ks_requests and ref not in _ks_writing,'Запрос уже принят. Дождитесь завершения синхронизации.')
+    if q['op']=='keenetic_rollback':
+        require(record.get('sync',{}).get('rollback') and q['ticket']==ks_rollback_ticket(ref,record),I.KS_CHANGED)
+        request=dict(q)
+    else:
+        require(type(q['auto']) is type(q['exclusive']) is bool and
+                isinstance(q['ticket'],str) and re.fullmatch('[0-9a-f]{64}',q['ticket']) and
+                not (q.get('clear') and q['auto']),I.KS_BAD)
+        request=dict(q,op='keenetic_apply',clear=q.get('clear',False))
     _ks_results.pop(ref,None)
-    _ks_requests[ref]=(record['box'],dict(q,op='keenetic_apply',clear=False))
+    _ks_requests[ref]=(record['box'],request)
     _ks_changed.set()
     return dict(ok=True,status=ks_status(st,ref))
 
@@ -595,6 +603,7 @@ def ks_submit(ref):
         result=manage_keenetic(q,queued=True)
         if result is False:return
         completion=dict(appliedRev=result['rev'])
+        if q['op']=='keenetic_rollback':completion['recovered']=True
     except Exception as e:
         completion=dict(applyError=str(e)[:200] if isinstance(e,(I.Stop,Reject)) else
                         'Проверьте списки Keenetic. Применение не подтверждено.')
@@ -625,6 +634,14 @@ def ks_status(st,ref):
     if not status['hold'] and last and last[0]==record['box']:
         if status['auto'] or last[1].get('ipError') or 'synced' in last[1]:status.update(last[1])
     if _ks_requests.get(ref,(None,))[0]==record['box'] or _ks_writing.get(ref)==record['box']:status['applying']=True
+    live=_ks_live.get(ref)
+    if live and _ks_writing.get(ref)==record['box']:
+        status['progress']=live['progress']
+        if live['stop']:status['stopping']=True
+        elif not live['undo'] and live['progress'].get('stage') not in ('save','undo'):
+            status['run']=live['id']
+    if not status.get('applying') and sync.get('rollback'):
+        status['rollback']=ks_rollback_ticket(ref,record)
     if _ks_results.get(ref,(None,))[0]==record['box']:status.update(_ks_results[ref][1])
     if any(status.get(k) for k in ('hold','pending','applying','error','applyError')):
         status.pop('synced',None)
@@ -639,11 +656,11 @@ def ks_status(st,ref):
     if ref in _ks_retry:status['dnsError']=_ks_retry[ref]
     return status
 
-def ks_sources(st,ref):
+def ks_sources(st,ref,*,validated=None):
     # Keenetic выбирает трафик для входа в VPN. Режим выхода применяется
     # только после входа на сервер и не удаляет общие списки с роутера.
     if not N.domain_enabled(st):return []
-    d=N.domain_settings(st['domainRouting'])
+    d=validated if validated is not None else N.domain_settings(st['domainRouting'])
     groups={x['id']:x for x in d['lists']}
     chosen={}
     for rule in N.domain_order(d):
@@ -658,7 +675,7 @@ def ks_sources(st,ref):
             chosen[key]['manual']=group['catalog']['manual']
     return list(chosen.values())
 
-def ks_job(st,ref,address,clear):
+def ks_job(st,ref,address,clear,*,sources=None):
     record=st['keenetic'][ref]
     pair=N._named_peers().get(address)
     require(pair and N._ref(pair[1])==ref,'Не найден исходный клиент Amnezia.')
@@ -672,7 +689,7 @@ def ks_job(st,ref,address,clear):
     if endpoint:
         try:ips.add(str(ip.IPv4Address(endpoint)))
         except ValueError:hosts.add(I.domain_name(endpoint))
-    sources=[] if clear else ks_sources(st,ref)
+    if sources is None:sources=[] if clear else ks_sources(st,ref)
     protect=set()
     if any('manual' in s for s in sources):
         active={s['id'] for s in sources}
@@ -690,6 +707,160 @@ def ks_job(st,ref,address,clear):
                 rulesEnabled=N.domain_enabled(st),sources=sources,protect=sorted(protect),
                 hosts=sorted(h for h in hosts if h),ips=sorted(ips))
 
+def ks_estimate(q):
+    """A passive counter for the active rules, never a writer or a ticket."""
+    require(set(q)=={'op','rev','config','ref'} and T.valid_ref(q['ref']),I.KS_BAD)
+    ref=q['ref']
+    def current():
+        st=N.settings()
+        require(not U.running() and not T.journal().exists() and q['rev']==st['rev'],I.KS_CHANGED)
+        record=st.get('keenetic',{}).get(ref)
+        require(record,'Выберите подключённый Keenetic.')
+        return st,record
+    require(_ks_estimate_slots.acquire(False),'Проверка Keenetic занята.')
+    try:
+        with lock:
+            st,record=current()
+            sync=record.get('sync',{})
+            if ref in st.get('paused',[]) or sync.get('hold'):return dict(status='paused')
+            if ref in _ks_writing or ref in _ks_requests:return dict(status='applying')
+            if sync.get('pending'):return dict(status='pending')
+        saved=st.get('domainRouting',{})
+        config=saved if q['config'] is None else q['config']
+        # A list ID in a preview refers strictly to the same panel revision.
+        # Never accept this short form on the save path.
+        if isinstance(config,dict) and isinstance(config.get('lists'),list):
+            known={g['id']:g for g in saved.get('lists',[])}
+            require(len(config['lists'])<=64,I.KS_CHANGED)
+            def expand(g):
+                if isinstance(g,str):
+                    require(g in known,I.KS_CHANGED)
+                    return known[g]
+                if not isinstance(g,dict) or set(g)!={'reuse','manual'}:return g
+                # Only the manual pins changed. Reuse the authenticated
+                # catalog in settings, including frozen/offline revisions.
+                key,pins=g['reuse'],g['manual']
+                require(isinstance(key,str) and key in known and 'catalog' in known[key] and
+                        isinstance(pins,list) and len(pins)<=N.DOMAIN_ENTRIES and
+                        all(isinstance(v,str) for v in pins),I.KS_CHANGED)
+                old=known.pop(key)
+                return N.catalog_group(old,pins,N.catalog_parts(old)[1],old['catalog']['auto'])
+            config=dict(config,lists=[expand(g) for g in config['lists']])
+        draft=N.domain_settings(config)
+        if not draft['enabled']:return dict(status='paused')
+        st=dict(st,domainRouting=draft)
+        sources=ks_sources(st,ref,validated=draft)
+        # Manual rows never change size. No router traffic for these lists.
+        ips={v for s in sources for v in s['domains'] if I.ks_is_ip(v)}
+        if not ips or not any('manual' in s for s in sources):
+            return dict(source=len(ips),rows=len(ips))
+        peers=[a for a,(_,client) in N.read_peers().items() if client==ref]
+        require(len(peers)==1,'Не найден однозначный клиент Amnezia.')
+        job=ks_job(st,ref,peers[0],False,sources=sources)
+        report=ks_worker(job)['report']
+        with lock:
+            require(current()[1]==record and N.read_peers().get(peers[0],(None,None))[1]==ref,I.KS_CHANGED)
+        return dict(source=len(ips),rows=report['ips'])
+    finally:_ks_estimate_slots.release()
+
+def ks_pipe(sock,notify):
+    # The unprivileged worker can only report counters. Never reflect arbitrary
+    # worker text, router responses or tokens into client status.
+    try:
+        with sock.makefile('rb') as events:
+            while line:=events.readline(512):
+                row=json.loads(line)
+                if (set(row)!={'stage','done','total','cpu','mem','free','ms'} or row['stage'] not in I.KS_STAGES or
+                        not all(type(row[k]) is int and 0<=row[k]<=2**40 for k in ('done','total','cpu','free','ms')) or
+                        not 0<=row['done']<=row['total']<=4*I.KS_JOURNAL_PARTS or row['cpu']>100 or
+                        type(row['mem']) not in (int,float) or not 0<=row['mem']<=100):break
+                sock.sendall(b'1' if notify(row) else b'0')
+    except (TypeError,ValueError,KeyError,OSError):pass
+    finally:sock.close()
+
+def ks_launch(job,run):
+    if 'notify' not in job:return run(job,())
+    inputs=dict(job)
+    notify=inputs.pop('notify')
+    parent,child=socket.socketpair()
+    with parent,child:
+        listener=threading.Thread(target=ks_pipe,args=(parent,notify),daemon=True)
+        listener.start()
+        try:return run(dict(inputs,meter=child.fileno()),(child.fileno(),))
+        finally:
+            child.close()
+            listener.join(timeout=1)
+
+def ks_guarded(job,box,steps):
+    ref=job['ref']
+    live=dict(id=secrets.token_hex(12),stop=False,progress={},undo=bool(job.get('rollback')))
+    def notify(row):
+        with lock:
+            if _ks_live.get(ref) is not live:return False
+            live['progress']=row
+            return not live['stop']
+    with lock:
+        _ks_live[ref]=live
+        _ks_writing[ref]=box
+    try:
+        # Allow a slow write, two complete reads and settling per step.
+        # Keep time for a reversal even on small one-group updates.
+        extra=180+steps*120+2*I.ks_ip_wait(len((job.get('sync') or {}).get('parts',{})))
+        return ks_worker(dict(job,notify=notify,batchTime=extra))
+    finally:
+        with lock:
+            _ks_live.pop(ref,None)
+            _ks_writing.pop(ref,None)
+
+def ks_rollback_ticket(ref,record):
+    return I.ks_hash([ref,record['box'],record['sync']])
+
+def ks_recovered(current,ref,journal,result,*,explicit=False):
+    restored=I.ks_validate(result['state'])
+    require(result.get('rolledBack') is True and not restored['auto'] and not restored['hold'] and
+            not restored['pending'] and restored['scope']==journal['scope'] and
+            restored['interface']==journal['interface'] and restored['parts'].keys()<=journal['parts'].keys(),I.KS_BAD)
+    for k,p in restored['parts'].items():
+        require(p['hashes'][0] in journal['parts'][k]['hashes'] and
+                p['exclusive']==journal['parts'][k]['exclusive'],I.KS_BAD)
+    with lock:
+        st=current()
+        record=st['keenetic'][ref]
+        require(record.get('sync')==journal,I.KS_CHANGED)
+        record.pop('synced',None)
+        if restored['parts']:
+            record['sync']=restored
+            record.update(ks_synced(result,restored))
+        else:record.pop('sync',None)
+        if explicit:st['rev']+=1
+        N.save(st)
+        _ks_retry.pop(ref,None)
+        _ks_status.pop(ref,None)
+        _ks_results.pop(ref,None)
+        data=ks_dns_read(record,ref)
+        if ks_dns_ready(data):
+            data['stopped']=True
+            try:ks_dns_write(ref,data)
+            except OSError:_ks_retry[ref]='Не удалось приостановить очередь DNS.'
+        _ks_changed.set()
+        return dict(ok=True,rev=st['rev'],status=ks_status(st,ref))
+
+def ks_rollback(q,current):
+    ref=q['ref']
+    with _ks_writer:
+        if _domain_waiter.locked() or not busy.acquire(False):return False
+        try:
+            with lock:
+                st=current()
+                record=st['keenetic'][ref]
+                journal=I.ks_validate(record['sync'])
+                require(journal.get('rollback') and q['ticket']==ks_rollback_ticket(ref,record),I.KS_CHANGED)
+            # Recovery does not depend on today's rules fitting on the device.
+            job=ks_job(st,ref,q['address'],True)
+            result=ks_guarded(dict(job,rollback=True),record['box'],3*len(journal['parts']))
+            return ks_recovered(current,ref,journal,result,explicit=True)
+        finally:busy.release()
+
 def ks_worker(job):
     user=pwd.getpwnam('myproxy')
     # Allow one bounded FQDN read per distinct group in a DNS batch.
@@ -699,11 +870,12 @@ def ks_worker(job):
     if job.get('deviceOnly'):timeout=16
     elif job.get('warm') and not job.get('inventory'):
         timeout+=(len(job['warm'])-1)*I.KS_FQDN_TIMEOUT
-    try:
-        p=sp.run(['/usr/bin/python3','-B',str(BASE/'ingress.py'),'--keenetic-sync'],
-                 cwd=str(BASE),user=user.pw_uid,group=user.pw_gid,extra_groups=(),
-                 input=json.dumps(job),stdout=sp.PIPE,stderr=sp.DEVNULL,text=True,timeout=timeout,
+    def run(inputs,descriptors):
+        return sp.run(['/usr/bin/python3','-B',str(BASE/'ingress.py'),'--keenetic-sync'],
+                 cwd=str(BASE),user=user.pw_uid,group=user.pw_gid,extra_groups=(),pass_fds=descriptors,
+                 input=json.dumps(inputs),stdout=sp.PIPE,stderr=sp.DEVNULL,text=True,timeout=timeout,
                  env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8'})
+    try:p=ks_launch(job,run)
     except sp.TimeoutExpired:
         raise Reject('Истекло время ожидания Keenetic. Снова проверьте состояние в карточке.') from None
     require(p.returncode==0 and len(p.stdout)<=400000,'Не удалось получить план Keenetic.')
@@ -808,6 +980,8 @@ def ks_commit(q,current,job,before,preview,background):
         require(background or q['ticket']==report['ticket'],I.KS_CHANGED)
         require(not report.get('confirmExpansion') or not background and q.get('allowExpansion') is True,
                 'Нужны дополнительные IP. В карточке Keenetic откройте «Синхронизация» и подтвердите расширение. На роутере всё без изменений.')
+        require(not background or not report['load']['review'],
+                'Большое изменение списков. Проверьте объём в разделе «Синхронизация» и подтвердите вручную.')
         require(report['canApply'],'Маршрутизация в MyProxy выключена. Списки на роутере сохранены.')
         if background and not report['changed']:
             info=dict(checked=int(time.time()),**ks_synced(preview,previous))
@@ -821,20 +995,37 @@ def ks_commit(q,current,job,before,preview,background):
             if not q['auto']:journal['auto']=False
             record['sync']=journal
             N.save(st)
-            _ks_writing[ref]=record['box']
-    try:
-        changes=sum(p['added']+p['removed'] for p in report['parts'])
-        extra=min(40,changes//I.KS_WRITE_BATCH)*20
-        ip_parts=[p for p in report['parts'] if p['kind']=='i']
-        groups=sum(p['action']!='remove' for p in ip_parts)
-        if groups and (report['changed'] or job.get('verifyIps')):
-            # Activation may need checking before retiring old lists and
-            # again after saving. A slow read must not kill the writer.
-            checks=2 if any(p['removed'] for p in ip_parts) else 1
-            extra+=checks*(I.ks_ip_wait(groups)+I.KS_FQDN_TIMEOUT)
-        result=ks_worker(dict(job,ticket=report['ticket'],auto=q['auto'],batchTime=extra))
-    finally:
-        _ks_writing.pop(ref,None)
+    work=dict(job,ticket=report['ticket'],auto=q['auto'])
+    if report['changed']:
+        result=ks_guarded(work,before['box'],report['load']['steps'])
+        if result.get('recoveryNeeded'):
+            # A blocked rollback must not restart as an automatic relink.
+            with lock:
+                st=current()
+                record=st['keenetic'][ref]
+                require(record.get('sync')==journal,I.KS_CHANGED)
+                record['sync']['auto']=False
+                if result.get('baselineLost'):record['sync'].pop('rollback',None)
+                N.save(st)
+                _ks_results[ref]=(record['box'],dict(applyError=result['reason'][:200]))
+            raise Reject(result['reason'][:200])
+        if result.get('untouched'):
+            with lock:
+                st=current()
+                require(st['keenetic'][ref].get('sync')==journal,I.KS_CHANGED)
+                st['keenetic'][ref]=before
+                msg=result['reason'][:146]+' Изменения не записаны.'
+                if result.get('cancelled'):
+                    if previous:previous['auto']=False
+                    _ks_results[ref]=(before['box'],dict(applyError=msg))
+                N.save(st)
+            raise Reject(msg)
+        if result.get('rolledBack'):
+            ks_recovered(current,ref,journal,result)
+            msg=result['reason'][:112]+' Откат выполнен. Автосинхронизация на паузе.'
+            _ks_results[ref]=(before['box'],dict(applyError=msg))
+            raise Reject(msg)
+    else:result=ks_worker(work)
     finished=I.ks_validate(result['state'])
     require(not finished['pending'] and finished['scope']==journal['scope'] and
             finished['interface']==journal['interface'] and finished['auto']==q['auto'] and
@@ -998,6 +1189,7 @@ def manage_keenetic(q,queued=False):
                 'Клиент или настройки изменились. Откройте карточку заново.')
         return st
     if op=='keenetic_device':return ks_device(ref,current)
+    if op=='keenetic_rollback' and queued:return ks_rollback(q,current)
     if op in ('keenetic_preview','keenetic_apply','keenetic_compare'):return ks_execute(q,current,queued=queued)
     with lock:
         st=current()
@@ -1008,7 +1200,7 @@ def manage_keenetic(q,queued=False):
                     'Для смены адреса сначала отключите привязку старого роутера.')
         else:
             require(ref in st.get('keenetic',{}),'Для этого клиента токен Keenetic не сохранён.')
-            if op=='keenetic_start':return ks_start(q,st)
+            if op in ('keenetic_start','keenetic_rollback'):return ks_start(q,st)
             if op=='keenetic_dns':return ks_dns_force(st,ref)
             if op=='keenetic_pause':
                 record=st['keenetic'][ref]
@@ -3691,13 +3883,20 @@ def run(q):
         job=_tg_test
         require(set(q)=={'op','id','rev'} and job and q['id']==job['id'],'Запустите проверку ещё раз.')
         return dict(result=job.get('result'))
+    if op=='domain_keenetic':return ks_estimate(q)
     if op=='keenetic_device':return manage_keenetic(q)
-    if op=='keenetic_progress':
+    if op in ('keenetic_progress','keenetic_cancel'):
         require(I.keenetic_fields(q) and T.valid_ref(q['ref']),I.KS_BAD)
         with lock:
             st=N.settings()
             record=st.get('keenetic',{}).get(q['ref'])
             require(record,'Клиент больше не подключён к Keenetic.')
+            if op=='keenetic_cancel':
+                live=_ks_live.get(q['ref'])
+                require(live and not live['undo'] and q['rev']==st['rev'] and q['run']==live['id'] and
+                        _ks_writing.get(q['ref'])==record['box'] and live['progress'].get('stage') not in ('save','undo'),
+                        'Эта операция уже завершается. Обновите карточку Keenetic.')
+                live['stop']=True
             return dict(ok=True,status=ks_status(st,q['ref']))
     if op=='xray_sub':
         require(set(q)=={'op','token'},'Нет доступа.')

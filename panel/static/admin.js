@@ -3433,7 +3433,13 @@
 		function drawDns(stale=false){
 			const state=c.keeneticSync||{},d=state.dns
 			let label=''
-			if(state.applying)label='Применяем списки и маршруты…'
+			const progress=state.progress
+			if(state.applying){
+				const steps={write:'Запись списка',link:'Подключение к VPN',check:'Проверка',remove:'Удаление старых записей',
+					cool:'Ждём снижения нагрузки',save:'Сохранение',undo:'Откат'}
+				label=state.stopping&&progress?.stage!=='undo'?'Останавливаем…':steps[progress?.stage]||'Проверяем Keenetic…'
+				if(progress?.total)label+=' · '+progress.done+' из '+progress.total
+			}else if(state.recovered)label='Прежние списки и маршруты восстановлены'
 			else if(state.pending||state.applyError||state.error)label='Синхронизация не завершена'
 			else if(state.ipError)label='Keenetic не подтвердил IP'
 			else if(state.dnsError)label=state.dnsError
@@ -3451,6 +3457,15 @@
 				area.replaceChildren()
 				if(!label)continue
 				area.append(make('span','mp-dns-label',label))
+				if(state.applying&&area===detailMeter&&progress?.stage){
+					area.append(make('span','','ЦП '+progress.cpu+'% · Память '+progress.mem.toLocaleString('ru-RU')+'% · '+progress.ms+' мс'))
+					if(progress.total){
+						const bar=make('progress')
+						bar.max=progress.total;bar.value=progress.done
+						bar.setAttribute('aria-label','Выполнено операций')
+						area.append(bar)
+					}
+				}
 				if(!state.applying&&!state.pending&&!state.applyError&&!state.error&&!state.ipError&&d&&d.processed<d.total){
 					const bar=make('progress')
 					bar.max=d.total;bar.value=d.processed
@@ -3499,9 +3514,7 @@
 		const removeToken='Удалить токен из MyProxy'
 		const deviceLabel=device=>[device?.model,device?.version&&'KeeneticOS\u00a0'+device.version].filter(Boolean).join(' · ')
 		function coverageLabel(c){
-			const n=value=>value.toLocaleString('ru-RU')
-			return 'IP-записи · '+n(c.source)+' в MyProxy → '+n(c.rows)+' на Keenetic'+
-				(c.extra?' · дополнительно '+n(c.extra)+' IPv4':' · без дополнительных адресов')
+			return 'IP-записи · '+c.source.toLocaleString('ru-RU')+' в MyProxy → '+c.rows.toLocaleString('ru-RU')+' на Keenetic'
 		}
 		let deviceRequest
 		async function loadDevice(line){
@@ -3557,6 +3570,29 @@
 			const sync=action('Синхронизация','settings-icon',()=>preview(false),
 				'Покажет, какие списки нужны этому клиенту, какой VPN они будут использовать и что изменится на Keenetic.',
 				'Здесь можно настроить автосинхронизацию и эксклюзивный маршрут. Запись на роутер начнётся после подтверждения.')
+			const cancel=action('Остановить и откатить','pause-icon',()=>task(async()=>{
+				const run=c.keeneticSync?.run
+				if(!run)return
+				const result=await api({op:'keenetic_cancel',...identity(c),run})
+				c.keeneticSync=result.status
+				followDns()
+			},'Останавливаю синхронизацию…'),
+				'MyProxy дождётся ответа на текущую команду и попытается вернуть прежние списки и маршруты. Автосинхронизация этого роутера остановится.',
+				'При обрыве связи откройте эту карточку после восстановления доступа.')
+			const rollback=action('Вернуть прежние списки','refresh-icon',()=>{
+				const ticket=c.keeneticSync?.rollback
+				if(!ticket)return
+				const field=openEditor('Вернуть прежние списки?',c.name+' · Keenetic')
+				field.append(txt('MyProxy проверит сохранённую конфигурацию, вернёт свои списки и маршруты до прерванной записи и остановит автосинхронизацию. Правила на сервере сохранятся.','mp-info mp-block'))
+				field.append(txt('Keenetic может сохранить и другие несохранённые настройки роутера.','mp-info'))
+				editorButtons(bt('Вернуть списки',()=>task(async()=>{
+					const result=await api({op:'keenetic_rollback',...identity(c),ticket})
+					c.keeneticSync=result.status
+					show()
+				},'Запускаю откат…'),'mp-mainbtn'),()=>show())
+			},'После обрыва MyProxy сверит состояние роутера с сохранённым до начала записи. При сторонних изменениях откат остановится.')
+			rollback.setAttribute('aria-haspopup','dialog')
+			cancel.parentElement.hidden=rollback.parentElement.hidden=true
 			const dns=action('Обновить DNS','refresh-icon',()=>task(async()=>{
 				const result=await api({op:'keenetic_dns',...identity(c)})
 				c.keeneticSync=result.status
@@ -3617,6 +3653,10 @@
 				error.textContent=state.applying?'':state.applyError||state.error||state.ipError||''
 				error.hidden=!error.textContent
 				for(const button of [sync,dns,check,replace,pause,clear,unlink])button.disabled=!!state.applying
+				cancel.parentElement.hidden=!state.applying||!state.run
+				cancel.disabled=stale||!state.run
+				rollback.parentElement.hidden=!!state.applying||!state.rollback
+				rollback.disabled=stale||!state.rollback
 				pause.parentElement.hidden=!state.auto
 				clear.disabled=!!state.applying||!state.count&&!state.pending
 				dns.disabled=stale||!state.canRefreshDns||!!(d&&d.processed<d.total&&!d.stopped&&!state.dnsError)
@@ -3723,17 +3763,21 @@
 			}
 			if(!clear)card('Списки в MyProxy',()=>details(true))(base.sources.length,'Из активных правил для '+c.name)
 			const targetCard=card('Списки на Keenetic',()=>details(false))
+			const load=txt('','mp-info mp-block')
+			body.append(load)
 			const summary=()=>{
 				const parts=plan.parts
+				load.hidden=!plan.load?.review
+				if(!load.hidden)load.textContent='Большое изменение. MyProxy будет проверять нагрузку после каждой группы.'
 				const count=action=>parts.filter(x=>x.action===action).length
 				const changes=['create','update','link','remove'].filter(count).map(key=>
 					key==='link'?'Без маршрута — '+count(key):actions[key]+' '+count(key))
 				const total=clear?parts.length:parts.length-count('remove')
 				const note=changes.length?changes.join(' · '):total?'Без изменений':'Пока нет записей'
-				targetCard(total,note+(total&&!clear?' · '+entries(plan.domains+plan.ips):''))
+				targetCard(total,note+(total&&!clear?' · Доменов '+plan.domains.toLocaleString('ru-RU')+' · IP '+plan.ips.toLocaleString('ru-RU'):''))
 			}
 			summary()
-			if(base.coverage)body.append(txt(coverageLabel(base.coverage),'mp-info mp-block'))
+			if(base.confirmExpansion)body.append(txt('После сжатия в VPN также попадут соседние IPv4 · '+base.coverage.extra.toLocaleString('ru-RU'),'mp-info mp-block'))
 			if(state.ipError)body.append(txt(state.ipError,'mp-info mp-block'))
 			if(!base.canApply){
 				body.append(txt('Маршрутизация выключена. Списки на Keenetic сохранены.','mp-editor-note'))
@@ -3763,7 +3807,7 @@
 				'Для Keenetic часть адресов готовых списков объединится в подсети до /24. Соседние IP тоже пойдут через VPN. Это может увеличить трафик.',
 				'На сервере останутся точные списки и порядок правил. Для дополнительных IP сервер выберет маршрут по вашим настройкам. При расширении охвата потребуется новое подтверждение.')
 			const auto=!clear&&setting('Автосинхронизация',state.auto,
-				'Как только вы сохраните списки или правила, MyProxy обновит свои списки и маршруты на Keenetic.',
+				'MyProxy меняет по одной группе и проверяет нагрузку. Крупные изменения потребуют подтверждения. При перегрузке MyProxy попробует вернуть прежние списки.',
 				'При первой синхронизации MyProxy попросит Keenetic определить IP всех доменов. Дальше проверяются только новые имена. Карточку можно закрыть. Если после повторной проверки IP в списке Keenetic не появился, домен попадёт в счётчик «без адреса».',
 				'Добавили домен или IP в список клиента — адрес появится на роутере. Убрали из всех списков клиента — он исчезнет и из списков MyProxy на Keenetic. Ручные записи сохранятся.',
 				'Без галочки отправляйте изменения вручную кнопкой «Применить на Keenetic».')
@@ -3772,7 +3816,7 @@
 			const submit=bt('',()=>task(async()=>{
 				let saved
 				try{
-					saved=await api({...(clear?{op:'keenetic_apply',clear:true}:{op:'keenetic_start'}),...identity(c),
+					saved=await api({op:'keenetic_start',...(clear?{clear:true}:{}),...identity(c),
 						ticket:plan.ticket,auto:!!auto.checked,exclusive:plan.exclusive,...(expansion?.checked?{allowExpansion:true}:{})})
 				}catch(error){
 					show()
@@ -3780,7 +3824,7 @@
 				}
 				if(saved.rev!==undefined)db.rev=saved.rev
 				c.keeneticSync=saved.status
-				show(null,clear?'Списки и маршруты удалены с Keenetic.':'')
+				show()
 			},clear?'Удаляю списки и маршруты…':'Запускаю синхронизацию…'),'mp-mainbtn'+(clear?' mp-danger-fill':''))
 			function refresh(){
 				if(!clear){
@@ -4271,6 +4315,75 @@
 			items.sort((a,b)=>a.name.localeCompare(b.name,'ru',{sensitivity:'base',numeric:true}))
 			render()
 			ok.disabled=!items.length
+		}
+		const routers=routeClients.filter(c=>c.keenetic)
+		// One read per router and draft. The inputs are shared by all lists.
+		const countsCache=new Map()
+		function keeneticTotals(parent,section){
+			if(!routers.length)return ()=>{}
+			const bar=make('div','mp-ks-counts')
+			bar.setAttribute('role','status')
+			parent.append(bar)
+			let version=0,timer
+			function refresh(config){
+				const request=++version
+				clearTimeout(timer)
+				bar.hidden=!config?.enabled||!config.lists.length
+				if(bar.hidden||section&&!section.open)return
+				const live=()=>request===version&&bar.isConnected&&(!section||section.open)
+				bar.replaceChildren()
+				const items=routers.map(c=>{
+					const line=make('div'),count=make('b','','…')
+					const model=c.keeneticSync?.device?.model||'Keenetic'
+					line.append(make('span','',c.name+' · '+model),count)
+					bar.append(line)
+					return {c,count}
+				})
+				timer=setTimeout(async()=>{
+					if(!live())return
+					const rev=db.rev
+					// Rule edits and saved lists use the status API. Only a large
+					// changed list requires the bulk transfer request budget.
+					const known=new Map(db.domainRouting?.lists.map(g=>[g.id,g]))
+					const compact=g=>{
+						const saved=known.get(g.id)
+						if(!saved)return g
+						if(JSON.stringify(saved)===JSON.stringify(g))return g.id
+						const signatures=group=>group.catalog?.sources.map(s=>s.meta.signature).join(',')
+						if(g.catalog&&saved.name===g.name&&saved.subdomains===g.subdomains&&signatures(saved)===signatures(g))
+							return {reuse:g.id,manual:pinned(g)}
+						return g
+					}
+					const policy=initial===JSON.stringify(config)?null:{...config,lists:config.lists.map(compact)}
+					const raw=JSON.stringify(policy)
+					const path=raw.length<12000&&new Blob([raw]).size<12000?'/api/manage':'/api/transfer'
+					const next=async()=>{
+						while(live()&&items.length){
+							const {c,count}=items.shift()
+							let cached=countsCache.get(c.ref)
+							try{
+								if(!cached||cached.rev!==rev||cached.raw!==raw||Date.now()-cached.at>30000){
+									const promise=api({op:'domain_keenetic',config:policy,ref:c.ref},path)
+									cached={rev,raw,at:Date.now(),promise}
+									countsCache.set(c.ref,cached)
+								}
+								const {status,source,rows}=await cached.promise
+								if(!live()||db.rev!==rev)return
+								if(status){
+									countsCache.delete(c.ref)
+									count.textContent={paused:'На паузе',applying:'Синхронизация…',pending:'Проверьте связь'}[status]
+								}else count.textContent=(source===rows?'':entryCount(source)+' → ')+entryCount(rows)+' IP'
+							}catch(e){
+								if(countsCache.get(c.ref)===cached)countsCache.delete(c.ref)
+								if(live())count.textContent=e.message.includes('не хватает места')?'Не хватает места':'Нет данных'
+							}
+						}
+					}
+					await Promise.all([next(),next()])
+				},400)
+			}
+			if(section)section.addEventListener('toggle',()=>refresh(d))
+			return refresh
 		}
 		function editList(g,highlight){
 			back(g?'Изменить список':'Новый список','list',{id:g?.id})
@@ -4953,6 +5066,8 @@
 					refs.length>room?'Лимит — 256 правил. Можно добавить ещё '+room+'.':
 					notices.join(' ')
 				scope.hidden=!scope.textContent
+				if(routers.length)updateCounts(refs.length&&refs.length<=room&&destination()?
+					{...d,rules:proposedRules(refs,destination())}:null)
 				if(baseline!==undefined){
 					status.textContent=signature()!==baseline?'Изменения не сохранены.':''
 					status.className='mp-route-draft'
@@ -4982,9 +5097,8 @@
 				}
 				refreshAudience()
 			}
-			const submit=bt(d.enabled?'Сохранить и применить':'Сохранить правило',async()=>{
-				const refs=chosen(),busy=used(),target=destination()
-				if(!target||!refs.length||refs.length>remaining()||refs.some(ref=>busy.has(ref)))return
+			const updateCounts=keeneticTotals(fields)
+			function proposedRules(refs,target){
 				const entries=refs.map(client=>setRuleOn({list:list.value,client,target},enabled.checked||target==='paused'))
 				let rules=d.rules.slice()
 				if(!overlap.hidden&&orderSelect.selectedIndex!==peers.indexOf(editing[0])){
@@ -4996,6 +5110,12 @@
 				const byClient=new Map(entries.map(v=>[v.client,v]))
 				rules=rules.flatMap(v=>editing.includes(v)?(byClient.get(v.client)||[]):v)
 				rules.push(...entries.filter(v=>!editing.some(old=>old.client===v.client)))
+				return rules
+			}
+			const submit=bt(d.enabled?'Сохранить и применить':'Сохранить правило',async()=>{
+				const refs=chosen(),busy=used(),target=destination()
+				if(!target||!refs.length||refs.length>remaining()||refs.some(ref=>busy.has(ref)))return
+				const rules=proposedRules(refs,target)
 				const removed=editing.filter(v=>!refs.includes(v.client))
 				const message=removed.length?'Снять прежнее назначение для «'+removed.map(v=>clientLabel(v.client)).join('», «')+'»?':''
 				if(!await saveRules(rules,{status,consent:warning.checked,remove:message}))return
@@ -5751,6 +5871,7 @@
 			actions.append(bt('+ Список',()=>editList()))
 			bar.append(total,actions)
 			section.body.append(bar)
+			const updateCounts=keeneticTotals(section.body,section.wrap)
 			if(db.catalogStatus?.warning&&d.lists.some(g=>g.catalog?.auto))
 				section.body.append(txt('Автообновление списка · '+db.catalogStatus.warning,'mp-error'))
 			const undo=overlapUndo()
@@ -5771,7 +5892,7 @@
 				}
 			}
 			for(const g of d.lists)if(skippedByList.has(g.id))section.body.append(skippedInfo(skippedByList.get(g.id),g.name))
-			if(!d.lists.length)return
+			if(!d.lists.length)return updateCounts
 			const grid=make('div','mp-list-grid')
 			const uses=new Map()
 			for(const r of d.rules)uses.set(r.list,(uses.get(r.list)||0)+1)
@@ -5806,6 +5927,7 @@
 				grid.append(item)
 			}
 			section.body.append(grid)
+			return updateCounts
 		}
 		function ruleCard(r){
 			const name=group(r.list).name,who=clientLabel(r.client),target=routeLabel(r.target)
@@ -5939,7 +6061,7 @@
 				sections.append(wrap)
 				return {wrap,head,body,caption}
 			}
-			displayLists(section('lists','Списки',d.lists.length))
+			const updateCounts=displayLists(section('lists','Списки',d.lists.length))
 			const ruleSection=section('rules','Правила маршрутизации',d.rules.length)
 			const priority=optionHelp('Приоритет правил',priorityHelp,
 				'Например, персональное правило по IP важнее общего по домену. Если оба правила общие, видимый домен важнее IP.')
@@ -6099,8 +6221,9 @@
 				state.textContent=saved||(d.enabled?'Изменения не сохранены. При применении возможен короткий перерыв.':'Изменения не сохранены.')
 				save.textContent=d.enabled?'Сохранить и применить':'Сохранить'
 			}
-			enable.onchange=refresh
+			enable.onchange=()=>{refresh();updateCounts(d)}
 			refresh()
+			updateCounts(d)
 			window.scrollTo(0,position)
 			if(showDns){dns.wrap.scrollIntoView({block:'nearest'});showDns=false}
 			else selected?.scrollIntoView({block:'nearest'})

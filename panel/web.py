@@ -466,6 +466,7 @@ def manage():
         field={'telegram_result':'id','telegram_delete':'confirm'}.get(q['op'],'config')
         if set(q)!={'op','rev',field}:return err('Проверьте параметры уведомлений Telegram.',400)
         return send_control(q)
+    if isinstance(q,dict) and q.get('op')=='domain_keenetic':return router_count(q)
     if isinstance(q,dict) and q.get('op')=='domain_normalize':return normalize_draft(q)
     if isinstance(q,dict) and q.get('op') in ('catalog_index','catalog_read','catalog_previous','catalog_dns'):
         fields={'catalog_index':{'refresh'},'catalog_read':{'ids','version'},'catalog_previous':{'id'},
@@ -799,6 +800,10 @@ def amnezia_admin(q):
         q.pop('credential',None)
         _admin_access.release()
 
+def router_count(q):
+    if set(q)!={'op','rev','config','ref'}:return err('Проверьте параметры Keenetic.',400)
+    return send_control(q)
+
 @app.post('/api/transfer')
 def transfer():
     if not authorized():return err('Нужен вход в панель.',401)
@@ -814,6 +819,7 @@ def transfer():
         if set(q)!={'op','rev'}|fields[q['op']]:return err('Проверьте параметры импорта.',400)
         if q['op']!='outbound_preview' and (request.content_length or 0)>65536:return err('Слишком большой запрос.',400)
         return send_control(q)
+    if isinstance(q,dict) and q.get('op')=='domain_keenetic':return router_count(q)
     if isinstance(q,dict) and q.get('op') in ('domains','domain_preview'):
         # Bulk lists exceed the 12 KiB /api/manage limit. This path has the
         # same session, origin and CSRF checks. Never forward arbitrary ops.

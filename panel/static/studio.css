@@ -1350,6 +1350,10 @@ html:has(#mpl-editor[open]){overflow:hidden}
 #mp-route-lab .mp-cat-caption{display:flex;align-items:center;gap:1px;color:var(--soft);font-size:13px}
 #mp-route-lab .mp-cat-caption .mp-ip-question{width:32px;height:32px;min-height:0;margin:0}
 #mp-route-lab .mp-cat-caption .mp-ip-question span{width:18px;height:18px;font-size:13px}
+#mp-route-lab .mp-ks-counts:not([hidden]){display:grid;gap:3px;min-width:0;font-size:13px;color:var(--soft)}
+#mp-route-lab .mp-ks-counts>div{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:1px 8px}
+#mp-route-lab .mp-ks-counts span{overflow-wrap:anywhere}
+#mp-route-lab .mp-ks-counts b{color:var(--ink);font-weight:570;font-variant-numeric:tabular-nums;white-space:nowrap}
 #mp-route-lab .mp-cat-pick{width:100%;height:47px;min-height:47px;padding:0 14px;border-radius:11px;background:var(--mat);border:1px solid var(--edge);display:flex;align-items:center;justify-content:flex-start;text-align:left;gap:12px;color:var(--ink);font-size:15px}
 #mp-route-lab .mp-cat-pick:is(:hover,:focus-visible){border-color:var(--ac);background:var(--mat)}
 #mp-route-lab .mp-cat-pick strong{display:block;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;min-width:0;font-weight:550;line-height:19px}

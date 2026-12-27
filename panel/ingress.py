@@ -487,10 +487,12 @@ OUTBOUND_REPAIR={'outbound_locations':{'id'},'outbound_verify_ip':{'id'},
 KEENETIC_OPS={'keenetic_store':{'url','credential'},'keenetic_test':set(),'keenetic_forget':{'confirm'},
               'keenetic_preview':{'clear'},'keenetic_apply':{'clear','ticket','auto','exclusive'},
               'keenetic_start':{'ticket','auto','exclusive'},'keenetic_progress':set(),'keenetic_dns':set(),
+              'keenetic_cancel':{'run'},'keenetic_rollback':{'ticket'},
               'keenetic_pause':set(),'keenetic_compare':set(),'keenetic_device':set()}
 
 def keenetic_fields(q):
     fields={'op','rev','ref','previous','address'}|KEENETIC_OPS[q['op']]
+    if q['op']=='keenetic_start' and q.get('clear') is True:fields.add('clear')
     if q['op'] in ('keenetic_start','keenetic_apply') and q.get('allowExpansion') is True:
         fields.add('allowExpansion')
     return set(q)==fields
@@ -590,7 +592,10 @@ def keenetic_worker(job):
         job['hosts']=sorted(set(job['hosts']+[hostname]))
         job['ips']=sorted(set(job['ips']+[address]))
         return ks_sync(request,job)
-    return keenetic_session(job['url'],job['token'],run)
+    channel=ks_meter(job)
+    try:return keenetic_session(job['url'],job['token'],run)
+    finally:
+        if channel:channel.close()
 
 def keenetic_session(url,token,operation):
     """Runs under the unprivileged service user. Only server-generated RCI calls."""
@@ -674,14 +679,14 @@ def keenetic_session(url,token,operation):
 # Sync is deliberately separate from a connection check. Only the worker has
 # network access. The browser never supplies router commands, addresses or IDs.
 KS_LIMIT=300
-# Measured IPv4 group capacity on KN-1012 and KN-1910, OS 5.2.2.
-# Other firmware and domain groups keep the conservative write size.
-KS_IP_LIMIT=1000
+# Older bindings and backups may still contain larger IPv4 groups.
+# Accept them for ownership checks only. Every new group uses KS_LIMIT.
+KS_LEGACY_IP_LIMIT=1000
 KS_GROUPS=64
 KS_GROUPS_QUERY=[{'show':{'rc':{'object-group':{}}}}]
 KS_WRITE_TIMEOUT=45
 KS_FQDN_TIMEOUT=25
-KS_WRITE_BATCH=2*KS_LIMIT
+KS_AUTO_ROWS=4*KS_LIMIT
 # One wait budget shared by all IP groups, including the second observation.
 KS_IP_WAIT=45
 KS_SAVED_PARTS=64
@@ -706,11 +711,14 @@ def ks_hash(value):
 
 def ks_validate(state):
     """Validate the ownership manifest both on import and before each sync."""
-    expect(type(state) is dict and set(state)-{'exclusive','coverage'}=={'scope','interface','parts','auto','hold','updated','pending'},KS_BAD)
+    expect(type(state) is dict and set(state)-{'exclusive','coverage','rollback'}=={'scope','interface','parts','auto','hold','updated','pending'},KS_BAD)
+    if 'rollback' in state:
+        expect(state['pending'] and isinstance(state['rollback'],str) and
+               re.fullmatch('[a-f0-9]{64}',state['rollback']),KS_BAD)
     if 'coverage' in state:
         c=state['coverage']
         expect(type(c) is dict and set(c)=={'source','rows','extra','limit'} and
-               all(type(x) is int for x in c.values()) and c['limit'] in (KS_LIMIT,KS_IP_LIMIT) and
+               all(type(x) is int for x in c.values()) and c['limit'] in (KS_LIMIT,KS_LEGACY_IP_LIMIT) and
                0<c['rows']<=c['source']<=2**32 and 0<=c['extra']<=2**32,KS_BAD)
     legacy='exclusive' not in state
     def valid(pattern,value):return type(value) is str and re.fullmatch(pattern,value)
@@ -810,7 +818,7 @@ def ks_parts(snapshot,owned,interface):
         values=ks_addresses(group)
         # Also recognise an older complete group if firmware or capacity
         # changes. The ownership hashes below still have to match exactly.
-        limit=KS_IP_LIMIT if ks_kind(k)=='i' else KS_LIMIT
+        limit=KS_LEGACY_IP_LIMIT if ks_kind(k)=='i' else KS_LIMIT
         expect(0<len(values)<=limit and len(set(values))==len(values),KS_MANUAL)
         index=''
         if rows:
@@ -853,8 +861,9 @@ def ks_relink_candidate(sync):
     return (any(v['index'] for v in parts) and any(not v['index'] for v in parts) and
             all(v.get('exclusive',True)==sync.get('exclusive',True) for v in parts))
 
-def ks_split(wanted,old,limit=KS_LIMIT):
+def ks_split(wanted,old):
     # Keep stable slots and order. Never exceed a group's capacity during an edit.
+    limit=KS_LIMIT
     n=(len(wanted)+limit-1)//limit
     retained={k:[v for v in rows if v in wanted] for k,rows in old.items() if len(rows)<=limit}
     # After a lost reply, an old group and its replacement can both contain
@@ -867,17 +876,21 @@ def ks_split(wanted,old,limit=KS_LIMIT):
     # A fully duplicated slot must not displace an already staged group.
     # Only selected slots contribute to coverage. Reassign any other rows.
     keys=sorted(retained,key=lambda k:(-len(retained[k]),k))[:n]
-    # Repack existing 300-row IP groups too. Only the last group may be
-    # partial. Entries moved out of it are staged before the old copy is cut.
-    tail=len(wanted)-(n-1)*limit
-    last=keys[-1] if limit==KS_IP_LIMIT and keys and len(keys)==n else None
-    if last is not None:retained[last]=retained[last][:tail]
     occupied={v for k in keys for v in retained[k]}
-    rest=sorted(wanted-occupied)
+    remaining=wanted-occupied
+    # Keep each large group's replacements contiguous. A boundary can share
+    # one new group with the next source, even if the old IPs were interleaved.
+    rest=[]
+    for k in sorted(old):
+        if len(old[k])<=limit:continue
+        chunk=remaining.intersection(old[k])
+        rest.extend(sorted(chunk))
+        remaining.difference_update(chunk)
+    rest.extend(sorted(remaining))
     keep={}
     for k in keys:
         rows=retained[k]
-        take=min((tail if k==last else limit)-len(rows),len(rest))
+        take=min(limit-len(rows),len(rest))
         if len(old[k])+take>limit:
             # A full part requires a verified replacement before retiring it.
             rest.extend(rows)
@@ -1082,11 +1095,7 @@ def ks_cover(required,manual,protected,capacity):
         expect(count<=4*sum(end-lo for lo,end in needed),KS_SPACE_ERROR)
     return result,extra
 
-def ks_large_groups(device):
-    return (device.get('version')=='5.2.2' and
-            re.search(r'\bKN-(1012|1910)\b',device.get('model','')) is not None)
-
-def ks_capacity(call,device,groups):
+def ks_capacity(call,groups):
     # This query includes non-FQDN groups, which consume the same slots.
     reply=call(KS_GROUPS_QUERY)
     try:
@@ -1097,7 +1106,7 @@ def ks_capacity(call,device,groups):
                all(isinstance(v,(dict,list)) for v in all_groups.values()),KS_CHANGED)
     except (KeyError,IndexError,TypeError):raise Stop(KS_CHANGED) from None
     other=sum(len(val) for kind,val in all_groups.items() if kind!='fqdn')
-    return dict(slots=KS_GROUPS-other,limit=KS_IP_LIMIT if ks_large_groups(device) else KS_LIMIT)
+    return dict(slots=KS_GROUPS-other,limit=KS_LIMIT)
 
 def ks_projection(job,groups,owned):
     """The VPN endpoint is shared by all active rules of this one client."""
@@ -1112,28 +1121,22 @@ def ks_projection(job,groups,owned):
             else:wanted['d'].add(value)
     required=wanted['i']
     capacity=job.get('capacity',{})
-    limit=capacity.get('limit',KS_LIMIT)
+    limit=KS_LIMIT
     # Packing applies to all IPv4 sources. Only catalogue rows may be
     # aggregated, and only when they do not fit without it.
-    exact={}
-    if limit>KS_LIMIT and len(required)>KS_LIMIT:
-        exact=dict(source=len(required),rows=len(required),extra=0,limit=limit)
-    if required==manual:return wanted,exact,False
+    if required==manual:return wanted,{},False
     foreign=len(groups.keys()-owned.keys())
     available=min(KS_SAVED_PARTS,capacity.get('slots',KS_GROUPS)-foreign)
     domain_parts=(len(wanted['d'])+KS_LIMIT-1)//KS_LIMIT
-    # A full replacement needs space for the old and new set at once.
-    # On unmeasured firmware keep 300 per group. The actual staging peak
-    # (including retained groups) is checked again before any write.
-    budget=(available//2 if limit>KS_LIMIT else available)-domain_parts
-    if limit==KS_LIMIT and len(required)>budget*limit:
+    budget=available-domain_parts
+    if len(required)>budget*limit:
         # Leave room to stage a migration from existing full 300-entry
         # groups. Keep that budget on subsequent syncs to avoid oscillation.
         previous=(job.get('sync') or {}).get('coverage',{})
         if previous.get('limit')==limit and previous['extra']:
             budget=min(budget,max(available//2-domain_parts,(previous['rows']+limit-1)//limit))
         else:budget-=min(len(owned),available//2)
-    if len(required)<=max(1,budget)*KS_LIMIT:return wanted,exact,False
+    if len(required)<=max(1,budget)*limit:return wanted,{},False
     rows=budget*limit
     extra=[]
     if len(required)>rows:
@@ -1237,14 +1240,12 @@ def ks_plan(job,pair,interface,title):
     reserved.update(int(k[21:]) for k in sync['parts'])
     old={k:ks_addresses(groups[k]) for k in current}
     desired={}
-    ip_limit=job.get('capacity',{}).get('limit',KS_LIMIT)
     no=1
     for kind,tag in (('d','d'),('i','v')):
         # A change of route mode uses a fresh, verified group before the
         # previous route is retired. There is no delete-then-recreate window.
         reusable={k:v for k,v in old.items() if ks_kind(k)==kind and current[k]['exclusive']==exclusive}
-        limit=ip_limit if kind=='i' else KS_LIMIT
-        keep,new=ks_split(wanted[kind],reusable,limit)
+        keep,new=ks_split(wanted[kind],reusable)
         desired.update(keep)
         for values in new:
             while True:
@@ -1259,7 +1260,6 @@ def ks_plan(job,pair,interface,title):
     if ('capacity' in job and desired.keys()-groups.keys() and
             len(groups.keys()|desired.keys())>job['capacity']['slots']):
         raise StagingFull(KS_SPACE_ERROR)
-    adding,linking,trimming,unlinking,removing=[],[],[],[],[]
     pending={}
     parts=[]
     for k in sorted(set(old)|set(desired),key=lambda k:int(k[21:])):
@@ -1267,19 +1267,6 @@ def ks_plan(job,pair,interface,title):
         index=current.get(k,{}).get('index','')
         extra=sorted(after-before)
         drop=sorted(before-after)
-        if extra:
-            group={'include':[{'address':v} for v in extra]}
-            if not before:group['description']=ks_label(k)
-            adding.append({'object-group':{'fqdn':{k:group}}})
-        if after and not index:
-            route=dict(group=k,interface=interface,auto=True)
-            if exclusive:route['reject']=True
-            linking.append({'dns-proxy':{'route':route}})
-        if not after:
-            if index:unlinking.append({'dns-proxy':{'route':[{'index':index,'no':True}]}})
-            removing.append({'object-group':{'fqdn':[{'name':k,'no':True}]}})
-        elif drop:
-            trimming.append({'object-group':{'fqdn':{k:{'include':[{'address':v,'no':True} for v in drop]}}}})
         hashes=list(dict.fromkeys(ks_hash(sorted(x)) for x in (before,before|after,after) if x))
         pending[k]=dict(hashes=hashes,index=index,exclusive=current[k]['exclusive'] if before else exclusive)
         action='remove' if not after else 'create' if not before else 'update' if extra or drop else 'link' if not index else 'keep'
@@ -1293,7 +1280,14 @@ def ks_plan(job,pair,interface,title):
     if len(pending)>KS_JOURNAL_PARTS:
         raise JournalFull('Несколько замен прервались. Верните последние отправленные списки и завершите синхронизацию. '
                           'Крайний вариант — «Удалить с Keenetic списки и маршруты MyProxy» и повторная синхронизация.')
-    journal=ks_validate(dict(sync,pending=foreign,parts=pending,exclusive=exclusive))
+    journal=dict(sync,pending=foreign,parts=pending,exclusive=exclusive)
+    # Keep the reference to the original startup view across retries. Never
+    # promote a partial running view or an unrecognised saved edit to a baseline.
+    if not sync['pending']:journal['rollback']=ks_hash(pair[1])
+    elif journal.get('rollback')!=ks_hash(pair[1]):journal.pop('rollback',None)
+    journal=ks_validate(journal)
+    steps=ks_changes(old,desired,current)
+    adding,linking,trimming,unlinking,removing=steps
     if job.get('relink'):
         # A lost response can leave all entries saved but the new groups
         # unlinked. Never auto-retry an edit, removal or mode change. Check
@@ -1314,10 +1308,20 @@ def ks_plan(job,pair,interface,title):
     waiting=not desired and not job['clear']
     allowed=not waiting or not (sync['parts'] or sync['pending']) or job['rulesEnabled']
     report=dict(interface=interface,title=title,ip=job['address'],gateway=job['gateway'],sources=sources,parts=parts,
-                domains=len(wanted['d']),ips=len(wanted['i']),ipLimit=ip_limit,access=warnings,changed=changed,ticket=ticket,
+                domains=len(wanted['d']),ips=len(wanted['i']),ipLimit=KS_LIMIT,access=warnings,changed=changed,ticket=ticket,
                 exclusive=exclusive,waiting=waiting,canApply=allowed)
     if coverage:report.update(coverage=coverage,confirmExpansion=confirm)
-    return report,journal,old,desired,(adding,linking,trimming,unlinking,removing)
+    slots=job.get('capacity',{}).get('slots',KS_GROUPS)
+    peak=len(groups.keys()|desired.keys())+KS_GROUPS-slots
+    writes=sum(map(len,steps))
+    incoming=sum(p['added'] for p in parts)
+    outgoing=sum(p['removed'] for p in parts)
+    report['load']=dict(steps=writes,peakGroups=peak,slots=KS_GROUPS,
+        peakIps=sum(len(v) for k,v in old.items() if ks_kind(k)=='i')+
+                sum(p['added'] for p in parts if p['kind']=='i'),
+        review=bool(max(incoming,outgoing)>KS_AUTO_ROWS or max(len(linking),len(unlinking))>4 or
+                    (desired.keys()-groups.keys() and peak>=KS_GROUPS)))
+    return report,journal,old,desired,steps
 
 def ks_write(call,commands):
     def success(obj):
@@ -1328,30 +1332,12 @@ def ks_write(call,commands):
     expect(isinstance(reply,list) and len(reply)==len(commands) and all(isinstance(x,dict) for x in reply) and success(reply),
            'Keenetic не подтвердил изменение. Повторите проверку в карточке клиента.')
 
-def ks_batches(operations,before,after):
-    # Group hashes in the recovery journal cover complete groups. Never
-    # split a single group or send any route before all its members exist.
-    # A phase consists entirely of additions, trims, route changes, or
-    # removals. Only additions and trims contain sets of individual entries.
-    first=operations[0].get('object-group',{}).get('fqdn')
-    if not isinstance(first,dict):
-        yield operations,after
-        return
-    partial=dict(before)
-    batch=[]
-    size=0
-    for command in operations:
-        groups=command['object-group']['fqdn']
-        (key,change),=groups.items()
-        count=len(change['include'])
-        if batch and size+count>KS_WRITE_BATCH:
-            yield batch,dict(partial)
-            batch=[]
-            size=0
-        batch.append(command)
-        size+=count
-        partial[key]=after[key]
-    if batch:yield batch,after
+def ks_changes(old,desired,current):
+    linked={k for k,v in current.items() if v['index']}
+    adding={k for k,rows in desired.items() if set(rows)-set(old.get(k,()))}
+    trimming={k for k,rows in desired.items() if set(old.get(k,()))-set(rows)}
+    removed=old.keys()-desired.keys()
+    return adding,desired.keys()-linked,trimming,removed&linked,removed
 
 def ks_ips_ready(call,key,expected):
     # The group can show all configured rows before the IPv4 table is active.
@@ -1370,10 +1356,10 @@ def ks_ips_ready(call,key,expected):
     return False
 
 def ks_ip_wait(groups):
-    # Two sequential runtime reads per group, with one shared activation window.
-    return KS_IP_WAIT+4*groups
+    # Two sequential runtime reads and their health checks per group.
+    return KS_IP_WAIT+8*groups
 
-def ks_check_ips(call,desired,*,wait=True):
+def ks_check_ips(call,desired,*,wait=True,checkpoint=None):
     """Poll only unconfirmed groups. Never repeat an acknowledged write."""
     from http.client import HTTPException
     pending={k:{ip.IPv4Network(v) for v in rows} for k,rows in desired.items() if ks_kind(k)=='i'}
@@ -1385,6 +1371,7 @@ def ks_check_ips(call,desired,*,wait=True):
         if delay:time.sleep(delay)
         for key in list(pending):
             if time.monotonic()>deadline:break
+            if checkpoint:checkpoint()
             try:
                 ready=ks_ips_ready(call,key,pending[key])
             except (Stop,OSError,HTTPException,ValueError,TypeError,KeyError,AttributeError):
@@ -1404,18 +1391,243 @@ def ks_totals(snapshot,parts):
         totals['domains' if ks_kind(key)=='d' else 'ips']+=len(groups[key]['include'])
     return totals
 
+class SyncAbort(Stop):
+    """Stop advancing. Only a verified, scoped reversal may follow."""
+
+class SyncCancelled(SyncAbort):pass
+class Overloaded(SyncAbort):pass
+
+KS_LOAD_QUERY=[{'show':{'system':{}}}]
+KS_STAGES=('prepare','write','link','check','remove','cool','save','undo')
+
+def ks_meter(job):
+    # This channel is inherited only by the service worker. No router data
+    # except these bounded measurements ever crosses into the progress UI.
+    if 'meter' not in job:return
+    import socket
+    channel=socket.socket(fileno=job.pop('meter'))
+    channel.settimeout(5)
+    def notify(row):
+        try:
+            channel.sendall(json.dumps(row).encode()+b'\n')
+            return channel.recv(1)==b'1'
+        except OSError:return False
+    job['notify']=notify
+    return channel
+
+class KSGuard:
+    def __init__(self,call,job,total,undo=False):
+        self.call=call
+        self.notify=job.get('notify')
+        self.undo=undo
+        self.total=total
+        self.done=0
+        self.uptime=None
+        self.started=False
+
+    def sample(self):
+        start=time.monotonic()
+        try:
+            row,=self.call(KS_LOAD_QUERY)
+            info=row['show']['system']
+            def number(v):
+                if type(v) is int and v>=0:return v
+                if isinstance(v,str) and re.fullmatch('[0-9]{1,12}',v.strip()):return int(v)
+                raise ValueError
+            cpu,free,up=(number(info[k]) for k in ('cpuload','memfree','uptime'))
+            used,total=map(number,info['memory'].split('/'))
+            if not (0<=cpu<=100 and 0<total and 0<=used<=total and 0<=free<=total):raise ValueError
+        except (Stop,KeyError,AttributeError,TypeError,ValueError,OSError) as exc:
+            raise SyncAbort('Keenetic не передал данные о нагрузке.') from exc
+        if self.uptime is not None and up<self.uptime:
+            raise SyncAbort('Keenetic перезагрузился.')
+        self.uptime=up
+        return cpu,round(100*used/total,1),free,min(8192,total//16),round(1000*(time.monotonic()-start))
+
+    def gate(self,stage,*,release=False,settle=False):
+        # A short spike delays the next operation. Two bad samples or a
+        # critical one halt the transfer. Never flood an overloaded router.
+        good=bad=0
+        for attempt in range(5):
+            if attempt:time.sleep(5)
+            cpu,mem,free,reserve,ms=self.sample()
+            critical=cpu>=95 or mem>=88 or free<reserve*2//3
+            busy=cpu>=80 or mem>=80 or free<reserve or ms>=4000
+            # During recovery only removal of our staged data is allowed
+            # under elevated load, and only while RCI still responds promptly.
+            wait=critical or busy and not (self.undo and release and ms<4000)
+            phase='undo' if self.undo else 'cool' if wait and stage!='save' else stage
+            if self.notify:
+                ok=self.notify(dict(stage=phase,done=self.done,total=self.total,cpu=cpu,mem=mem,free=free,ms=ms))
+                if not ok and not self.undo:raise SyncCancelled('Синхронизация остановлена.')
+            bad=bad+1 if wait else 0
+            good=0 if wait else good+1
+            if good>=(2 if settle or attempt else 1):return attempt>0
+            if not self.undo and (critical or bad>=2):break
+        raise Overloaded(f'Высокая нагрузка на Keenetic. ЦП {cpu}%, память {mem:g}%, свободно {free//1024} МиБ, отклик {ms} мс.')
+
+def ks_sequence(old,desired,steps):
+    """Yield one complete operation at a time, with its expected membership."""
+    adding,linking,trimming,unlinking,removing=steps
+    prepared=set()
+    def prepare(k):
+        if k in prepared:return
+        prepared.add(k)
+        if k in adding:
+            yield 'add',k,sorted(set(old.get(k,()))|set(desired[k]))
+        if k in linking:
+            yield 'link',k,sorted(set(old.get(k,()))|set(desired[k]))
+    def retire(k):
+        if k in unlinking:yield 'unlink',k,old[k]
+        yield 'remove',k,None
+    # Bound overlap for an unchanged legacy table, even if two retired
+    # groups contribute to one new group. Other changes use make-before-break.
+    legacy=(removing and not trimming and all(ks_kind(k)=='i' and len(old[k])>KS_LIMIT for k in removing)
+            and all(k in linking for k in adding)
+            and {v for rows in old.values() for v in rows}=={v for rows in desired.values() for v in rows})
+    if legacy:
+        owner={v:k for k,rows in desired.items() for v in rows}
+        for k in sorted(removing):
+            for new in sorted({owner[v] for v in old[k]}):yield from prepare(new)
+            yield from retire(k)
+    for k in sorted(adding|linking):yield from prepare(k)
+    for k in sorted(trimming):yield 'trim',k,desired[k]
+    if not legacy:
+        for k in sorted(removing):yield from retire(k)
+
+def ks_transition(call,job,pair,interface,journal,desired,guard,*,undo=False):
+    """Apply changes only to witnessed group versions, never by label alone."""
+    owned=journal['parts']
+    foreign,current=ks_parts(pair[0],owned,interface)
+    expect(foreign==journal['pending'],KS_CHANGED)
+    old={k:ks_addresses(pair[0][0][k]) for k in current}
+    steps=ks_changes(old,desired,current)
+    active={k:p['index'] for k,p in current.items() if p['index']}
+    members={k:set(v) for k,v in old.items()}
+    checked=set()
+
+    def verify(rows):
+        if not rows:return
+        error=ks_check_ips(call,rows,checkpoint=lambda:guard.gate('check',release=undo))
+        if error:raise SyncAbort(error)
+        checked.update(rows)
+
+    def unchanged():
+        expect(ks_interface(call,job)[0]==interface and ks_read(call)==pair,KS_CHANGED)
+
+    def validate(snapshot):
+        outside,parts=ks_parts(snapshot,owned,interface)
+        expect(outside==journal['pending'] and parts.keys()==members.keys(),KS_CHANGED)
+        for k,part in parts.items():
+            expect(part['hashes']==[ks_hash(sorted(members[k]))] and
+                   bool(part['index'])==(k in active) and
+                   (not active.get(k) or active[k]==part['index']),KS_CHANGED)
+        return parts
+
+    retiring=False
+    for action,k,rows in ks_sequence(old,desired,steps):
+        drop=action in ('remove','unlink','trim')
+        if drop and not retiring and not (undo and action=='trim'):
+            # The first replacement may have been activated minutes ago.
+            # Recheck it at cutover. For a legacy migration only re-read
+            # groups carrying addresses of this particular old group.
+            legacy=k in old and len(old[k])>KS_LIMIT and not undo
+            verify({n:members[n] for n in desired if n in active and ks_kind(n)=='i' and
+                    (not legacy or not members[n].isdisjoint(old[k]))})
+        retiring=drop
+        if action in ('add','trim'):
+            values=(set(rows)-members.get(k,set()) if action=='add' else members[k]-set(rows))
+            limit=KS_LEGACY_IP_LIMIT if undo and ks_kind(k)=='i' else KS_LIMIT
+            expect(values and len(rows)<=limit,KS_BAD)
+            change={'include':[dict(address=v,no=True) if drop else dict(address=v) for v in sorted(values)]}
+            if k not in members:change['description']=ks_label(k)
+            command={'object-group':{'fqdn':{k:change}}}
+        elif action=='link':
+            route=dict(group=k,interface=interface,auto=True)
+            if owned[k]['exclusive']:route['reject']=True
+            command={'dns-proxy':{'route':route}}
+        elif action=='unlink':
+            command={'dns-proxy':{'route':[{'index':active[k],'no':True}]}}
+        else:
+            expect(action=='remove' and k not in active,KS_BAD)
+            command={'object-group':{'fqdn':[{'name':k,'no':True}]}}
+        phase='remove' if drop else 'link' if action=='link' else 'write'
+        if not guard.started:guard.gate('prepare',release=drop)
+        unchanged()
+        if guard.gate(phase,release=drop):unchanged()
+        guard.started=True
+        try:ks_write(call,[command])
+        except WriteUnconfirmed:
+            # Do not resend. A separate read must prove the whole operation.
+            expect(ks_interface(call,job)[0]==interface,KS_CHANGED)
+        guard.done+=1
+        guard.gate('check',release=drop,settle=not undo and (action=='link' or action=='add' and len(rows)>=KS_LIMIT))
+        fresh=ks_read(call)
+        if rows is None:del members[k]
+        else:members[k]=set(rows)
+        if action=='link':active[k]=''
+        if action=='unlink':del active[k]
+        observed=validate(fresh[0])
+        expect(fresh[1]==pair[1] or fresh[1]==fresh[0],KS_CHANGED)
+        pair=fresh
+        if action=='link':active[k]=observed[k]['index']
+        if k in active and ks_kind(k)=='i':verify({k:members[k]})
+    expect(set(active)==members.keys()==desired.keys() and all(members[k]==set(v) for k,v in desired.items()),KS_CHANGED)
+    final=validate(pair[0])
+    if (any(steps) and not undo) or pair[0]!=pair[1]:
+        verify({k:rows for k,rows in desired.items() if k not in checked and ks_kind(k)=='i'})
+        guard.gate('check')
+        unchanged()
+        if guard.gate('save'):unchanged()
+        guard.started=True
+        try:ks_write(call,[{'system':{'configuration':{'save':{}}}}])
+        except WriteUnconfirmed:
+            if pair[0]==pair[1]:raise
+        for delay in (1,2,4):
+            time.sleep(delay)
+            pair=ks_read(call)
+            if pair[0]==pair[1]:break
+        expect(pair[0]==pair[1] and validate(pair[0])==final,
+               'Не подтверждено сохранение Keenetic. Проверьте списки повторно.')
+    return pair,final
+
+def ks_revert(call,job,journal,pair,interface,*,startup=None):
+    # Only the exact startup snapshot observed before the first write is a
+    # rollback source. Never load a file or restore the whole device.
+    if startup is None:startup=pair[1]
+    expect(journal.get('rollback')==ks_hash(startup) and interface==journal['interface'],
+           'Сохранённая конфигурация изменилась. Сверьте списки в карточке Keenetic.')
+    outside,saved=ks_parts(startup,journal['parts'],interface)
+    foreign,current=ks_parts(pair[0],journal['parts'],interface)
+    expect(outside==foreign==journal['pending'] and all(p['index'] for p in saved.values()),KS_CHANGED)
+    for view in (saved,current):
+        for k,part in view.items():
+            allowed=journal['parts'][k]
+            expect(part['hashes'][0] in allowed['hashes'],KS_MANUAL)
+            if allowed['index'] and part['index'] and part['index']!=allowed['index']:
+                # A second interruption may follow re-creation of an old
+                # route. Adopt only a complete, already restored group. It
+                # must not need any mutation and the saved proof must match.
+                expect(view is current and k in saved and part['hashes']==saved[k]['hashes'],KS_MANUAL)
+    target={k:ks_addresses(startup[0][k]) for k in saved}
+    old={k:ks_addresses(pair[0][0][k]) for k in current}
+    expect(len(pair[0][0].keys()|target.keys())<=ks_capacity(call,pair[0][0])['slots'],KS_SPACE_ERROR)
+    guard=KSGuard(call,job,sum(map(len,ks_changes(old,target,current))),True)
+    pair,final=ks_transition(call,job,pair,interface,journal,target,guard,undo=True)
+    modes={p['exclusive'] for p in saved.values()}
+    state=dict(journal,parts=final,pending='',hold=False,auto=False,exclusive=next(iter(modes),True))
+    state.pop('rollback',None)
+    if not final:state.pop('coverage',None)
+    return dict(state=ks_validate(state),synced=ks_totals(pair[0],final),rolledBack=True)
+
 def ks_sync(call,job):
-    catalog=any('manual' in s for s in job['sources'])
     device={} if job['sources'] or not job.get('ticket') and not job.get('compare') else None
     interface,title=ks_interface(call,job,device)
     pair=ks_read(call)
-    # A transient failure to identify a known router must not trigger an
-    # automatic 1,000 -> 300 repack. Explicit cleanup is still available.
-    if job['sources'] and (job.get('sync') or {}).get('coverage',{}).get('limit')==KS_IP_LIMIT:
-        expect(device.get('model') and device.get('version'),
-               'Не удалось определить модель или версию KeeneticOS. Списки оставлены без изменений.')
-    if job['sources'] and (ks_large_groups(device) or catalog and sum(len(s['domains']) for s in job['sources'])>KS_LIMIT):
-        job=dict(job,capacity=ks_capacity(call,device,pair[0][0]))
+    if job.get('rollback'):
+        return ks_revert(call,job,ks_validate(job['sync']),pair,interface)
+    if job['sources']:
+        job=dict(job,capacity=ks_capacity(call,pair[0][0]))
     if job.get('compare'):
         return ks_conflicts(job,pair[0])
     report,journal,old,desired,steps=ks_plan(job,pair,interface,title)
@@ -1426,7 +1638,7 @@ def ks_sync(call,job):
                 # An optional change of mode must not block finishing a valid
                 # interrupted plan. Ownership and drift errors still abort.
                 report['alternate']=None
-            else:report['alternate']={k:alternate[k] for k in ('parts','ticket','changed','exclusive')}
+            else:report['alternate']={k:alternate[k] for k in ('parts','ticket','changed','exclusive','load')}
         result=dict(report=report,journal=journal)
         if device:result['device']=device
         sync=job.get('sync')
@@ -1436,54 +1648,30 @@ def ks_sync(call,job):
             result['ipError']=ks_check_ips(call,desired,wait=False)
         return result
     expect(report['canApply'] and job['ticket']==report['ticket'],KS_CHANGED)
-    old_keys=set(old)
-    new_keys=set(desired)
-    keep_both={k:set(old.get(k,()))|set(desired.get(k,())) for k in old_keys|new_keys}
-    before_routes={k for k,v in ks_owned(pair,ks_validate(job['sync'] or journal)).items() if v['index']}
-    removing=old_keys-new_keys
-    expected_members=[keep_both,keep_both,dict(desired,**{k:old[k] for k in removing}),dict(desired,**{k:old[k] for k in removing}),desired]
-    expected_routes=[before_routes,before_routes|new_keys,before_routes|new_keys,new_keys,new_keys]
-    def validate(snapshot,members,selected):
-        foreign,parts=ks_parts(snapshot,journal['parts'],interface)
-        expect(foreign==journal['pending'] and set(parts)==set(members),KS_CHANGED)
-        for k,part in parts.items():
-            idx=journal['parts'][k]['index']
-            expect(part['hashes']==[ks_hash(sorted(members[k]))] and bool(part['index'])==(k in selected) and
-                   (not idx or not part['index'] or idx==part['index']),KS_CHANGED)
-        return parts
-    retiring_ips=any(ks_kind(k)=='i' and set(rows)-set(desired.get(k,())) for k,rows in old.items())
-    for operations,before,members,selected in zip(steps,[old]+expected_members[:-1],expected_members,expected_routes):
-        if operations is steps[2] and retiring_ips:
-            # After linking, before the first trim or unlink. A 300 -> 1,000
-            # migration must not drop the old route while its successor loads.
-            problem=ks_check_ips(call,{k:keep_both[k] for k in desired})
-            if problem:raise Stop(problem+' Прежние IP не удалены. Повторите синхронизацию.')
-        if not operations:continue
-        for batch,expected in ks_batches(operations,before,members):
-            # Compare immediately before each write, including the original order of
-            # every unrelated route. Never delete by label, group prefix or position.
-            expect(ks_interface(call,job)[0]==interface and ks_read(call)==pair,KS_CHANGED)
-            try:ks_write(call,batch)
-            except WriteUnconfirmed:
-                # For additions only, an independent read can prove that
-                # the exact batch arrived. Never repeat an uncertain POST.
-                if operations is not steps[0]:raise
-                expect(ks_interface(call,job)[0]==interface,KS_CHANGED)
-            pair=ks_read(call)
-            validate(pair[0],expected,selected)
-            expect(ks_parts(pair[1],journal['parts'],interface)[0]==journal['pending'],KS_CHANGED)
-    final=validate(pair[0],desired,new_keys)
-    # RCI may already return identical views before the UI observes a
-    # save. Explicitly finish every actual change, including route-only fixes.
-    if any(steps) or pair[0]!=pair[1]:
-        expect(ks_interface(call,job)[0]==interface and ks_read(call)==pair,KS_CHANGED)
-        ks_write(call,[{'system':{'configuration':{'save':{}}}}])
-        for delay in (0.25,0.75,1.5):
-            time.sleep(delay)
-            pair=ks_read(call)
-            if pair[0]==pair[1]:break
-        expect(pair[0]==pair[1] and validate(pair[0],desired,new_keys)==final,
-               'Не подтверждено сохранение Keenetic. Проверьте списки повторно.')
+    guard=KSGuard(call,job,report['load']['steps'])
+    startup=pair[1]
+    committed=None
+    try:
+        pair,final=ks_transition(call,job,pair,interface,journal,desired,guard)
+        if guard.started:
+            # Keep the original validated view alive until the device has
+            # settled after saving. Only this worker can reverse that save.
+            committed=pair
+            guard.gate('save',settle=True)
+    except (SyncAbort,WriteUnconfirmed,OSError) as exc:
+        reason=str(exc) if isinstance(exc,Stop) else 'Прервалась связь с Keenetic.'
+        if not guard.started:return dict(untouched=True,cancelled=isinstance(exc,SyncCancelled),reason=reason)
+        try:
+            expect(ks_interface(call,job)[0]==interface,KS_CHANGED)
+            live=ks_read(call)
+            if committed is not None:
+                expect(isinstance(exc,Overloaded) and live==committed,KS_CHANGED)
+            return dict(ks_revert(call,job,journal,live,interface,
+                                  startup=startup if committed is not None else None),reason=reason)
+        except (Stop,KeyError,TypeError,ValueError,OSError):
+            return dict(recoveryNeeded=True,baselineLost=committed is not None and startup!=committed[1],
+                        reason=reason[:100]+' Откат не подтверждён. Сверьте списки после восстановления связи.')
+    journal.pop('rollback',None)
     journal.pop('coverage',None)
     if 'coverage' in report:journal['coverage']=report['coverage']
     state=ks_validate(dict(journal,parts=final,pending='',hold=False,auto=job['auto'],updated=int(time.time())))
