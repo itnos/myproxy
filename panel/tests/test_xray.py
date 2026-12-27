@@ -132,7 +132,7 @@ def api(root):
             assert failed.status_code==502 and source not in failed.text
     st=N.settings()
     d=dict(enabled=True,default='client',confirmed='client',unknown='block',
-           lists=[dict(id='test',name='Docs',domains=['example.org'],subdomains=True)],
+           lists=[dict(id='test',name='Docs',domains=['example.org','1.1.1.1'],subdomains=True)],
            rules=[dict(list='test',client='',target='node:1'),dict(list='test',client=cz,target='node:3')])
     for n in (1,3):N.health.record(n,st['nodes'][str(n)],True)
     st['domainRouting']=d;N.save(st)
@@ -142,6 +142,8 @@ def api(root):
     rules=[r for r in model['route']['rules'] if r.get('rule_set')=='mp-list-test']
     assert rules[0]['auth_user']==[a] and rules[0]['outbound']=='exit3'
     assert rules[1]['auth_user']==sorted(rows) and rules[1]['outbound']=='exit1'
+    assert [r for r in model['route']['rules'] if r.get('rule_set')=='mp-ip-test']==[
+        dict(r,rule_set='mp-ip-test') for r in rules]
     for ref,code in [(cz,'3'),(il,'1')]:
         assert run('domain_preview',config=d,ref=ref,host='www.example.org')['target']=='node:'+code
     # One selection in the editor produces one normal rule per owner. A

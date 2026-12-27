@@ -502,8 +502,8 @@ body.private{background:light-dark(#f5f7fb,#101724)}
 #mp-route-lab .mp-route-heading b{font-size:15px;font-weight:580;line-height:1.3}
 #mp-route-lab .mp-route-heading small{color:var(--soft);font-size:13px;white-space:pre-line;line-height:1.5}
 #mp-route-lab .mp-route-scope{display:flex;align-items:center;color:var(--ac);font-size:13px;font-weight:550}
-#mp-route-lab .mp-route-scope .mp-ip-question{width:34px;height:34px;min-height:34px;margin:-5px 0}
-#mp-route-lab .mp-route-scope .mp-ip-question span{width:18px;height:18px;font-size:13px}
+#mp-route-lab .mp-route-heading .mp-ip-question{width:34px;height:34px;min-height:34px;margin:-5px 0;vertical-align:middle}
+#mp-route-lab .mp-route-heading .mp-ip-question span{width:18px;height:18px;font-size:13px}
 #mp-route-lab .mp-route-count{padding:2px 8px;border-radius:7px;font-size:13px;line-height:1.45;font-weight:600;color:var(--ac);background:var(--tint);font-variant-numeric:tabular-nums}
 #mp-route-lab .mp-route-body{display:grid;grid-template-columns:minmax(0,1fr);gap:10px;padding:12px 14px 14px}
 #mp-route-lab .mp-route-body .mp-switch{min-height:39px;color:var(--ac)}

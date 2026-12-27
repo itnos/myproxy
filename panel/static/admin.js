@@ -4084,6 +4084,7 @@
 			return note
 		}
 		const clientLabel=ref=>!ref?'Все клиенты':clients.find(([id])=>id===ref)?.[1]||'Нет клиента · правило не действует'
+		const priorityHelp='Сначала MyProxy проверяет персональные правила клиента, затем общие, если они разрешены. В каждой группе сначала ищет домен. Если имя скрыто или совпадений нет, проверяет IP. Из совпадений одного типа выбирает первое включённое правило.'
 		// A committed active direct route already required explicit approval on
 		// this server. Drafts and restores are disabled and cannot grant it.
 		const setRuleOn=(rule,on)=>{
@@ -4591,7 +4592,7 @@
 			const overlap=make('details','mp-rule-overlap')
 			const orderSelect=make('select')
 			overlap.append(make('summary','','Если подходят несколько списков'),
-				txt('Сработает первое включённое правило для этого адреса. Сначала проверяем персональные правила, затем общие.'))
+				txt(priorityHelp))
 			control('Когда проверять этот список',orderSelect,overlap)
 			fields.append(overlap)
 			function priorities(){
@@ -4860,7 +4861,7 @@
 				const badge=make('span','',bad||warn?'!':'✓')
 				badge.setAttribute('aria-hidden','true')
 				heading.append(badge,make('strong','',headline()),optionHelp('Проверка маршрута',
-					'Для каждого IPv4 из DNS MyProxy проверяет домен и IP вместе. Сначала применяются персональные правила клиента, затем общие, если они разрешены. Срабатывает первое совпадение.',
+					priorityHelp,
 					'«По домену» показывает расчёт без IP. «Без домена» — какой выход возможен для HTTPS, если имя сайта скрыто. Для HTTP отдельно показан расчёт при вводе самого IP.',
 					'Сервер проверяет до четырёх адресов, начиная с разных выходов. Если вы указали IP вручную, проверяется только он. «Только расчёт» означает, что запроса к сайту не было.',
 					'Ответ на HEAD для главной страницы не гарантирует работу сайта в браузере. Перенаправление на тот же адрес может указывать на цикл.'))
@@ -5277,7 +5278,7 @@
 			title.textContent='Совпадения в списках'
 			title.after(optionHelp('Возможные конфликты маршрутизации',
 				'Показаны совпадения между разными списками MyProxy, в том числе без действующих правил. В первой строке указаны списки с самой записью. Ниже видны более широкие подсети и домены с включёнными поддоменами.',
-				'Если одному клиенту подходят разные выходы, проверьте порядок правил. Сначала учитываются персональные правила, затем общие, если они разрешены для выхода. В каждой группе срабатывает первое подходящее включённое правило.',
+				priorityHelp,
 				'Нажмите на имя списка, чтобы открыть запись. Кнопка «Выбрать списки» позволяет убрать её из одного или нескольких списков в черновике. Адреса, полученные через DNS, в сравнении не участвуют.'))
 			const tabs=make('div','mp-rule-tabs'),search=make('input'),list=make('div','mp-sync-list')
 			tabs.setAttribute('role','group')
@@ -5540,7 +5541,12 @@
 				return {wrap,head,body,caption}
 			}
 			displayLists(section('lists','Списки',d.lists.length))
-			const selected=displayRules(section('rules','Правила маршрутизации',d.rules.length),edited)
+			const ruleSection=section('rules','Правила маршрутизации',d.rules.length)
+			const priority=optionHelp('Приоритет правил',priorityHelp,
+				'Например, персональное правило по IP важнее общего по домену. Если оба правила общие, видимый домен важнее IP.')
+			priority.addEventListener('click',event=>event.preventDefault())
+			ruleSection.head.querySelector('b').append(priority)
+			const selected=displayRules(ruleSection,edited)
 			const fallback=section('fallback','Если правило не подошло')
 			const scope=make('span','mp-route-scope')
 			const label=make('span','','Только для выходов с общими правилами')

@@ -209,7 +209,7 @@ def no_common(root):
             if xray:raw,_=N.xray_config(active,links,peers,plan=plan)
             else:raw,_,_=N.domain_config(active,peers,plan)
             model=json.loads(raw)
-            assert len(model['route']['rule_set'])==2
+            assert [s['tag'] for s in model['route']['rule_set']]==['mp-list-web','mp-ip-web','mp-list-more']
             if plan:
                 resolver=plan.dns['CZ']
                 assert set(plan.groups[resolver]['outbounds'])=={'closed','exit3'}
@@ -223,9 +223,10 @@ def no_common(root):
                     tag=r.get('outbound','reject')
                     return plan.selected.get(tag,tag) if plan else tag
                 return [(r.get('rule_set',r.get('port')),label(r)) for r in rows]
-            assert tags(one,'a')==[(53,'exit3'),('mp-list-web','exit4'),(None,'exit3')]
+            assert tags(one,'a')==[(53,'exit3'),('mp-list-web','exit4'),('mp-ip-web','exit4'),(None,'exit3')]
             assert tags(two,'b')==[(53,'exit3'),(None,'exit3')]
-            assert ('mp-list-web','exit1') in tags(three,'c') and ('mp-list-more','reject') in tags(three,'c')
+            common=tags(three,'c')
+            assert common.index(('mp-list-web','exit1'))<common.index(('mp-list-more','reject'))<common.index(('mp-ip-web','exit1'))
     def isolated(state):
         return json.loads(N.domain_config(state,{two['address']:peers[two['address']]})[0])['route']
     assert 'rule_set' not in isolated(active)

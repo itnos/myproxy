@@ -197,6 +197,31 @@ class Sync(unittest.TestCase):
         self.assertNotIn('synced',C.ks_status(N.settings(),self.ref))
         self.assertEqual(self.router.original,self.router.rc)
         self.check_foreign()
+    def test_merge_preserves_router_lists_routes_and_dns(self):
+        mixed=N.settings()['domainRouting']
+        split=clone(mixed)
+        for g in split['lists'][:2]:
+            key=g['id']
+            ips=[v for v in g['domains'] if N.is_ipv4_item(v)]
+            g['domains']=[v for v in g['domains'] if not N.is_ipv4_item(v)]
+            split['lists'].append(dict(g,id=key+'ip',name=g['name']+' · IP',domains=ips))
+            split['rules']+=[dict(r,list=key+'ip') for r in split['rules'] if r['list']==key]
+        self.change(N.domain_settings(split))
+        self.apply(auto=True)
+        before=C.ks_dns_domains(C.ks_sources(N.settings(),self.ref))
+        self.assertEqual(len(self.preview()['sources']),4)
+        original=clone(self.router.rc)
+        self.router.writes.clear()
+        self.change(mixed)
+        self.assertEqual(C.ks_dns_domains(C.ks_sources(N.settings(),self.ref)),before)
+        plan=self.preview()
+        self.assertEqual([row['name'] for row in plan['sources']],['Custom','Shared'])
+        self.assertEqual((plan['domains'],plan['ips']),(6,4))
+        self.assertFalse(plan['changed'])
+        C.ks_tick({})
+        self.assertFalse(self.router.writes)
+        self.assertEqual(self.router.rc,original)
+        self.check_foreign()
     def test_counts_use_saved_entries_not_drafts_or_dns(self):
         def status():return lab.request('keenetic_progress',**self.first)['status']
         self.preview()

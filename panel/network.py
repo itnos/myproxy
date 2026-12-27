@@ -1638,33 +1638,42 @@ def domain_direct(d):
     return (direct_reserve(d['default']) or 'direct' in (d['default'],d['unknown'],d.get('confirmed')) or
             any(r['target']=='direct' and r.get('enabled',True) for r in d['rules']))
 
-def domain_matchers(d):
-    # Match the real destination address, never resolved DNS lists or a
-    # hostname that merely looks like an IP. A mixed group is a single rule.
-    result={}
+def domain_passes(d):
+    """One ordering for the live engine and the route calculator.
+
+    Personal names, personal addresses, shared names, shared addresses.
+    Both parts use the original rule (including its failover slot).
+    """
+    names_by_id={};ips_by_id={}
     for group in d['lists']:
+        key=group['id']
         names=[];networks=[]
         for value in group['domains']:
             if is_ipv4_item(value):
                 networks.append(value if '/' in value else value+'/32')
             else:names.append(value)
-        match={}
-        if names:match['domain_suffix' if group['subdomains'] else 'domain']=names
-        if networks:match['ip_cidr']=networks
-        result[group['id']]=match
-    return result
+        if names:
+            names_by_id[key]=('mp-list-'+key,{'domain_suffix' if group['subdomains'] else 'domain':names})
+        if networks:
+            tag=('mp-ip-' if names else 'mp-list-')+key
+            ips_by_id[key]=(tag,dict(ip_cidr=networks))
+    ordered=domain_order(d)
+    for personal in (True,False):
+        scope=[r for r in ordered if bool(r['client'])==personal]
+        for parts in (names_by_id,ips_by_id):
+            for rule in scope:
+                part=parts.get(rule['list'])
+                if part:yield rule,*part
 
 def domain_lookup(d,client,*,skip_shared=False):
     """One ordered set of rules per check, even for a large multi-address DNS reply."""
     groups={g['id']:g for g in d['lists']}
-    matches=domain_matchers(d)
     seen=set();ordered=[]
-    for rule in domain_order(d):
+    for rule,tag,m in domain_passes(d):
         if skip_shared and not rule['client']:continue
         if rule['client'] and rule['client']!=client:continue
-        if rule['list'] in seen:continue
-        seen.add(rule['list'])
-        m=matches[rule['list']]
+        if tag in seen:continue
+        seen.add(tag)
         nets=tuple(map(ip.IPv4Network,m.get('ip_cidr',())))
         ordered.append((m,nets,(rule['target'],groups[rule['list']]['name'],site_key(rule))))
     def lookup(hostname,destination=''):
@@ -1804,7 +1813,6 @@ def _domain_config(st,peers,plan):
     st=snapshot(st)
     d=separate_routes(domain_settings(st['domainRouting']))
     choices=assignments(st,peers)
-    matches=domain_matchers(d)
     # Потеря всех выходов группы закрывает действие «маршрут клиента».
     # Сам клиент сохраняет отдельные правила сайтов. Пауза и явный запрет
     # исключают клиента целиком, как и до появления резервов.
@@ -1861,17 +1869,14 @@ def _domain_config(st,peers,plan):
     routes('dns',network=['tcp','udp'],port=53)
     rules.extend([dict(network='tcp',action='sniff',sniffer=['http','tls'],timeout='750ms'),
                   dict(network='udp',port=443,action='sniff',sniffer=['quic'],timeout='750ms')])
-    # One inline sing-box rule set per referenced list. Client scope, priority,
-    # failover and counters remain on the ordered rules that use it.
+    # Store each entry just once, regardless of the number of recipients.
     sets={}
-    for rule in domain_order(d):
-        key=rule['list']
-        tag='mp-list-'+key
+    for rule,tag,match in domain_passes(d):
         before=len(rules)
         routes(rule['target'],rule['client'],site_key(rule),
                audience=permitted if rule['client'] else shared,rule_set=tag)
-        if len(rules)>before and key not in sets:
-            sets[key]=dict(type='inline',tag=tag,rules=[matches[key]])
+        if len(rules)>before and tag not in sets:
+            sets[tag]=dict(type='inline',tag=tag,rules=[match])
     outs=[]
     # First consume all visible names. The HTTP sniffer strips numeric hosts,
     # so absence of a name is never itself proof of an IP.

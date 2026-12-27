@@ -483,13 +483,14 @@ def route_snapshot(root,plain):
     person=next(iter(T.profile_parts(files)[1]))
     d=dict(enabled=True,default='direct',unknown='block',confirmed='node:3',
            lists=[dict(id='a',name='Пример',subdomains=True,domains=['example.org','1.1.1.1']),
-                  dict(id='b',name='Сеть',subdomains=False,domains=['1.0.0.0/24'])],
-           rules=[dict(list='a',client='',target='node:1'),dict(list='a',client=person,target='node:3'),
-                  dict(list='b',client='',target='block')])
-    # The snapshot includes each definition once even for shared + personal
-    # rules. Test the complete panel flow, including restore with routes off.
+                  dict(id='b',name='Сеть',subdomains=True,domains=['blocked.example']),
+                  dict(id='bip',name='Сеть · IP',subdomains=False,domains=['1.0.0.0/24'])],
+           rules=[dict(list='bip',client='',target='block'),dict(list='a',client=person,target='node:3'),
+                  dict(list='a',client='',target='node:1'),dict(list='b',client='',target='block')])
+    # A mixed list stays mixed; a separate pair must never merge on restore.
+    # Definitions appear once even for shared + personal rules.
     suffix=('.'+'a'*63)*3+'.'+'b'*49+'.test'
-    names=[f's{i:05d}'+suffix for i in range(9_997)]
+    names=[f's{i:05d}'+suffix for i in range(9_996)]
     assert len(names[0])==253
     d['lists'][0]['domains'].extend(names)
     old['domainRouting']=d
@@ -498,12 +499,12 @@ def route_snapshot(root,plain):
     saved=C.run(dict(op='export',rev=7,**args))
     args['archive']=saved['archive']
     assert 2*1024*1024<len(args['archive'].encode())<12*1024*1024
-    assert saved['routing']==dict(servers=3,prefixes=3,default='1',lists=2,personal=1,shared=2,enabled=True,direct=True,ech=True,dns=dict(mode='auto'))
+    assert saved['routing']==dict(servers=3,prefixes=3,default='1',lists=3,personal=1,shared=3,enabled=True,direct=True,ech=True,dns=dict(mode='auto'))
     assert T.read_archive(args)['routes']==dict(old,clientExits={})
     if plain:
         rows=json.loads(args['archive'])['overview']['Правила']
         assert rows[0]=={'Список':'Пример','Для кого':'IL-A','Выход':'CZ-03'}
-        assert args['archive'].count(names[-1])==1 and 'mp-list-' not in args['archive']
+        assert args['archive'].count(names[-1])==1 and 'mp-list-' not in args['archive'] and 'mp-ip-' not in args['archive']
     else:assert 'example.org' not in args['archive']
     def request(op,**kw):return C.run(dict(op=op,rev=N.settings()['rev'],**args,**kw))
     def plan(sel):return request('settings_plan',selection=sel)['token']
@@ -531,9 +532,13 @@ def route_snapshot(root,plain):
         assert not downloads
         apply(active,token)
         assert downloads==[True] and install.call_args.args[0]['domainRouting']==d
-    assert N.settings()['domainRouting']==d
-    assert N.domain_decision(d,person,'example.org')[0]=='node:3'
-    assert N.domain_decision(d,'f'*24,'example.org')[0]=='node:1'
+    restored=N.settings()['domainRouting']
+    assert restored==d
+    assert N.domain_decision(restored,person,'example.org','1.0.0.5')==('node:3','Пример')
+    assert N.domain_decision(restored,'f'*24,'example.org','1.0.0.5')==('node:1','Пример')
+    assert N.domain_decision(restored,person,'','1.1.1.1')==('node:3','Пример')
+    assert N.domain_decision(restored,'f'*24,'','1.0.0.5')==('block','Сеть · IP')
+    assert N.domain_decision(restored,'f'*24,'blocked.example','1.0.0.5')==('block','Сеть')
     assert N.domain_decision(N.settings()['domainRouting'],person,names[-1])[0]=='node:3'
     assert N.domain_decision(N.settings()['domainRouting'],'f'*24,names[-1])[0]=='node:1'
     print('PASS 10 000 routing entries, consent, safe default, preview binding and resume',saved['format'])

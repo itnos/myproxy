@@ -106,11 +106,11 @@ def large_lists(st):
     assert json.dumps(model).count(names[-1])==1
     raw=N.domain_config(state,peers)[0]
     route=json.loads(raw)['route']
-    assert route['rule_set']==[dict(tag='mp-list-big',type='inline',rules=[
-        dict(domain_suffix=names,ip_cidr=['1.1.1.1/32','1.0.0.0/24'])])]
+    assert route['rule_set']==[dict(tag='mp-list-big',type='inline',rules=[dict(domain_suffix=names)]),
+                               dict(tag='mp-ip-big',type='inline',rules=[dict(ip_cidr=['1.1.1.1/32','1.0.0.0/24'])])]
     refs=[r for r in route['rules'] if 'rule_set' in r]
-    assert len(refs)==21 and all(r['rule_set']=='mp-list-big' for r in refs)
-    assert [r['outbound'] for r in refs]==['exit2']*20+['exit1']
+    assert [r['rule_set'] for r in refs]==['mp-list-big']*20+['mp-ip-big']*20+['mp-list-big','mp-ip-big']
+    assert [r['outbound'] for r in refs]==['exit2']*40+['exit1']*2
     assert raw.count(names[-1])==1 and len(raw)<len(json.dumps(values))+20_000
     assert 'rule_set' not in json.loads(N.domain_config(dict(state,domainRouting=dict(policy,
         rules=[dict(r,enabled=False) for r in rules])),peers)[0])['route']
@@ -132,7 +132,7 @@ def large_lists(st):
         for host,want in [(names[0],'exit2'),('sub.'+names[0],'block')]:
             first=('HEAD / HTTP/1.1\r\nHost: '+host+'\r\nConnection: close\r\n\r\n').encode()
             assert N.probe_selection(exe,route['rules'],'10.8.1.1/32','8.8.8.8',80,first,route['rule_set'])==want
-    print('PASS 10 000 mixed records, 21 references, single definition, panel and metering',len(raw),'bytes')
+    print('PASS 10 000 mixed records, 21 recipients, single copy per entry, panel and metering',len(raw),'bytes')
     return policy
 
 def rule_recipients(st,peers,one,two):
@@ -166,6 +166,46 @@ def rule_recipients(st,peers,one,two):
     assert N.domain_decision(d,two,'www.example.org')==('block','Other')
     assert N.domain_decision(dict(d,rules=[shared,overlap,personal]),two,'www.example.org')==('node:2','Example')
     print('PASS one shared rule plus individual overrides, duplicate rejection and actual routing order')
+
+def mixed_priority(st,peers,one,two):
+    # The first address range covers the second service. One client has a
+    # personal IP override, another sees only shared rules.
+    groups=[dict(id='a',name='A',subdomains=True,domains=['a.example','11.4.6.0/24']),
+            dict(id='b',name='B',subdomains=False,domains=['b.example','11.4.6.15'])]
+    rules=[dict(list='a',client='',target='node:1'),dict(list='b',client='',target='node:2'),
+           dict(list='a',client=one,target='node:1')]
+    d=N.domain_settings(dict(enabled=True,default='block',confirmed='block',unknown='block',
+                             lists=groups,rules=rules))
+    state=dict(st,domainRouting=d)
+    ip='11.4.6.15'
+    assert N.domain_decision(d,one,'b.example',ip)==('node:1','A')
+    assert N.domain_decision(d,two,'b.example',ip)==('node:2','B')
+    assert N.domain_decision(d,two,'sub.b.example',ip)==('node:1','A')
+    assert N.domain_decision(d,two,'',ip)==('node:1','A')
+    assert N.domain_decision(d,two,'sub.a.example','11.4.7.1')==('node:1','A')
+    assert N.domain_decision(d,two,'b.example',ip,skip_shared=True)==('client',None)
+    assert N.domain_decision(d,one,'b.example',ip,skip_shared=True)==('node:1','A')
+    both=dict(d,rules=rules+[dict(list='b',client=one,target='block')])
+    assert N.domain_decision(both,one,'b.example',ip)==('block','B')
+    off=dict(d,rules=[rules[0],dict(rules[1],enabled=False)])
+    assert N.domain_decision(off,two,'b.example',ip)==('node:1','A')
+    plan=N.SwitchPlan(True)
+    route=json.loads(plan.compile(N.domain_config(state,peers,plan)[0]))['route']
+    parts=[r for r in route['rules'] if r.get('rule_set')]
+    assert [r['rule_set'] for r in parts]==['mp-list-a','mp-ip-a','mp-list-a','mp-list-b','mp-ip-a','mp-ip-b']
+    for i,j in ((0,1),(2,4),(3,5)):
+        assert parts[i]['outbound']==parts[j]['outbound']
+        assert parts[i]['source_ip_cidr']==parts[j]['source_ip_cidr']
+    assert [s['domains'] for s in C.ks_sources(state,one)]==[g['domains'] for g in groups]
+    isolated=json.loads(N.domain_config(dict(state,skipCommonRules=['CZ']),peers)[0])['route']
+    assert [r['rule_set'] for r in isolated['rules'] if 'rule_set' in r]==['mp-list-a','mp-ip-a']
+    binary=os.environ.get('MYPROXY_TEST_SING_BOX')
+    if binary:
+        route=json.loads(N.domain_config(state,peers)[0])['route']
+        for i,host,want in [(1,'b.example','exit1'),(2,'b.example','exit2'),(2,'sub.b.example','exit1')]:
+            first=('HEAD / HTTP/1.1\r\nHost: '+host+'\r\nConnection: close\r\n\r\n').encode()
+            assert N.probe_selection(Path(binary).resolve(),route['rules'],f'10.8.1.{i}/32',ip,80,first,route['rule_set'])==want
+    print('PASS mixed groups, personal IP vs shared names, selectors, isolated exits and Keenetic sources')
 
 def ip_lists(d,one,two,st,peers):
     common=N.domain_settings(dict(d,default='direct',unknown='node:2',lists=[],rules=[]))
@@ -212,7 +252,8 @@ def ip_lists(d,one,two,st,peers):
     sets={v['tag']:v['rules'] for v in json.loads(raw)['route']['rule_set']}
     r=next(r for r in rules if r.get('rule_set')=='mp-list-a')
     assert r['source_ip_cidr']==['10.8.1.1/32'] and r['outbound']=='exit2'
-    assert sets['mp-list-a']==[dict(ip_cidr=['1.1.1.1/32','1.0.0.0/24'],domain_suffix=['microsoft.com'])]
+    assert sets['mp-list-a']==[dict(domain_suffix=['microsoft.com'])]
+    assert sets['mp-ip-a']==[dict(ip_cidr=['1.1.1.1/32','1.0.0.0/24'])]
     assert sets['mp-list-ip']==[dict(ip_cidr=['1.0.0.10/32'])]
     assert sets['mp-list-b']==[dict(domain=['only.example'])]
     return dict(config,unknown='node:2')
@@ -482,7 +523,7 @@ def route_checks(st,peers,one,two):
             import ssl
             # Local sing-box listeners only. Validate both visible and absent SNI.
             route=json.loads(N.domain_config(current.return_value,peers)[0])['route']
-            for host,addr,want in [(q['host'],'8.8.8.8',1),(q['host'],'8.8.4.4',2),
+            for host,addr,want in [(q['host'],'8.8.8.8',1),(q['host'],'8.8.4.4',1),
                                    ('8.8.4.4','8.8.4.4',2),('8.8.8.8','8.8.8.8',1)]:
                 outgoing=ssl.MemoryBIO()
                 tls=ssl.create_default_context().wrap_bio(ssl.MemoryBIO(),outgoing,server_hostname=host)
@@ -492,7 +533,7 @@ def route_checks(st,peers,one,two):
                 tag=N.probe_selection(Path(binary).resolve(),route['rules'],'10.8.1.2/32',addr,443,first,route['rule_set'])
                 assert N.probe_target(tag,addr,443,first)==want
                 assert C.probe_expected(current.return_value,two,1,host,addr,'https')['target']=='node:'+str(want)
-            print('PASS TLS routing for the same domain with different IPv4 destinations and hidden names in sing-box')
+            print('PASS TLS domain priority and IPv4 fallback without SNI in sing-box')
         ips=['8.8.8.8','8.8.8.8','8.8.8.9','8.8.8.10','8.8.8.11','8.8.4.4']
         checks=[]
         def worker(ns,stage,**args):
@@ -511,14 +552,15 @@ def route_checks(st,peers,one,two):
                 answer=C.run(query)
                 rows=answer['addresses']
                 assert [v['address'] for v in rows]==list(dict.fromkeys(ips))
-                assert len(checks)==4 and len(set(checks))==4 and '8.8.4.4' in checks
+                assert len(checks)==4 and len(set(checks))==4
                 assert answer['byName']['target']==rows[0]['saved']['target']=='node:1'
-                assert rows[-1]['saved']['target']=='node:2' and rows[-1]['saved']['name']=='IP list'
-                assert rows[-1]['selfRedirect'] and rows[-1]['status']==302 and rows[0]['status']==200
-                assert rows[1]['issue']=='timeout' and rows[3]['outcome']=='calculated'
+                assert rows[-1]['saved']['target']=='node:1' and rows[-1]['saved']['name']=='Demo'
+                assert rows[-1]['byIp']['target']=='node:2' and rows[-1]['byIp']['name']=='IP list'
+                assert rows[0]['status']==200 and rows[1]['issue']=='timeout' and rows[-1]['outcome']=='calculated'
                 checks.clear()
                 answer=C.run(dict(query,destination='8.8.4.4'))
                 assert checks==['8.8.4.4'] and answer['status']==302 and answer['address']=='8.8.4.4'
+                assert answer['selfRedirect'] and answer['saved']['target']=='node:1'
                 assert all(v['outcome']=='calculated' for v in answer['addresses'][:-1])
                 checks.clear()
                 for invalid in ('127.0.0.1','10.0.0.1','9.9.9.9'):
@@ -563,6 +605,7 @@ def main():
     route_checks(st,peers,one,two)
     panel_access(st,peers,one,two)
     rule_recipients(st,peers,one,two)
+    mixed_priority(st,peers,one,two)
     d=dict(enabled=False,default='client',unknown='block',lists=[
         dict(id='a',name='Microsoft',domains='Microsoft.COM. OFFICE.com,*.microsoft.com;live.com\nпример.рф',subdomains=True),
         dict(id='b',name='Other',domains=['only.example'],subdomains=False)],
@@ -619,7 +662,7 @@ def main():
             assert C.run(dict(p,config=mixed,host='other.org',destination='1.0.0.2'))['target']=='node:2'
             with patch.object(N,'probe_run',side_effect=AssertionError('network request during calculation')):
                 comparison=C.run(dict(p,config=mixed,ref=two,destination='1.0.0.10'))
-                assert comparison['target']=='direct' and comparison['name']=='Explicit IP'
+                assert comparison['target']=='node:1' and comparison['name']=='Microsoft'
                 assert comparison['byName']['target']=='node:1' and comparison['byName']['name']=='Microsoft'
                 assert comparison['byIp']['target']=='node:1' and comparison['byHttp']['target']=='direct'
             assert C.run(dict(p,config=strict,host='1.1.1.2'))==dict(saved=off,confirmed='direct',target='node:1',name=None)
