@@ -39,7 +39,7 @@ mp_done() {
   printf 'MyProxy · %s за %02d:%02d\n' "$1" "$((elapsed/60))" "$((elapsed%60))"
 }
   trap 'mp_stop_timer' EXIT
-  local file=install.sh expected='02e282523686d4653585b4b75a3ee3a9a820f3f4f77196ef45aefc52c0ceeefe' url tmp
+  local file=install.sh expected='0c7924ae9e1e52cfde395060bbf265cc1492c5c0ae9b0689c2ad2f256f22d0ff' url tmp
   if [[ "$#" -gt 0 && "$1" == --exit ]]; then
     shift
     file=install-exit.sh

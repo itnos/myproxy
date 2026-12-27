@@ -3790,13 +3790,8 @@
 			}
 			if(!clear)card('Списки в MyProxy',()=>details(true))(base.sources.length,'Из активных правил для '+c.name)
 			const targetCard=card('Списки на Keenetic',()=>details(false))
-			const load=txt('','mp-info mp-block')
-			body.append(load)
 			const summary=()=>{
 				const parts=plan.parts
-				load.hidden=!plan.load?.review
-				if(!load.hidden)load.textContent='При замене потребуется до '+plan.load.peakGroups+' из '+plan.load.slots+
-					' мест для списков. MyProxy проверит нагрузку после каждой группы.'
 				const count=action=>parts.filter(x=>x.action===action).length
 				const changes=['create','update','link','remove'].filter(count).map(key=>
 					key==='link'?'Без маршрута — '+count(key):actions[key]+' '+count(key))

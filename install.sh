@@ -101,7 +101,7 @@ files={
   "reverse_exit.py": "bc76d2cb6467ae639e775a90f984a406b7f220199641ed0e485a1923bb080f89",
   "sshops.py": "f129d4d7dad6bf8ce36f3950ea040b7cc5b863c319f0fb527e15e49b55a5f5f9",
   "static/admin.html": "b0379f7e6b2e5282a819a50d94a143b78e0270ed145c06a1a141335c3580a42d",
-  "static/admin.js": "cea3a9cc949cda89040daa1a5af6590355c315ce302364c40b7653f2a2bdb890",
+  "static/admin.js": "4d11e7ace68481c9699ee5369a6969a34c998550c1add6ac19e628547a4de3c6",
   "static/studio.css": "e10709a7940fe303e887b7112afed7baf0a50c675f1079eac92d514608fba4ed",
   "static/studio.html": "b3f55977387a6ccaa7a36b8a03a42d1f935192d677bc0cf996e34b37d7d43d7e",
   "static/studio.js": "283186cb9997e4ef119cb5c950bba6eb9a7f4b7d30b972f3f02248cbdf5d1c8c",
