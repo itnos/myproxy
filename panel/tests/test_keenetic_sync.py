@@ -114,6 +114,24 @@ class Router:
         return {k:I.ks_addresses(v) for k,v in self.rc[0].items() if k not in self.original[0]}
 
 class Projection(unittest.TestCase):
+    def test_pacing_only_around_expensive_router_reads(self):
+        events=[]
+        reply=object()
+        def read(q):
+            events.append(q)
+            return reply
+        paced=I.ks_paced_reads(read)
+        ip=[{'show':{'object-group':{'fqdn':{'group':'test'}}}}]
+        write=[{'object-group':{'fqdn':{'test':{'include':[]}}}}]
+        link=[{'dns-proxy':{'route':{'group':'test'}}}]
+        save=[{'system':{'configuration':{'save':{}}}}]
+        with patch.object(I.time,'sleep',side_effect=events.append):
+            for q in (I.KS_VIEW_QUERY,I.KS_GROUPS_QUERY,ip,write,I.KS_LOAD_QUERY,link,save):
+                self.assertIs(paced(q),reply)
+        self.assertEqual(events,[1.5,I.KS_VIEW_QUERY,2.2,1.5,I.KS_GROUPS_QUERY,2.2,
+                                 1.1,ip,0.6,write,I.KS_LOAD_QUERY,link,save])
+        self.assertAlmostEqual(I.ks_ip_wait(5)-I.ks_ip_wait(5,paced=False),17)
+
     def test_exact_collapse_preserves_manual_and_large_blocks(self):
         fixed={'11.0.0.0/8','12.0.0.1'}
         rows=fixed|{'11.22.33.44','12.0.0.0','12.0.0.2/31','13.0.0.0/9','13.128.0.0/9'}
@@ -1444,6 +1462,36 @@ class ClientSizes(unittest.TestCase):
         self.assertEqual(self.sizes(self.router),[169]+[1000]*4)
         self.assertEqual(self.sizes(self.router,'d'),[75,300])
         self.assertFalse(self.preview()['changed'])
+    def test_paced_resize_skips_preview_and_keeps_overload_rollback(self):
+        self.large_policy([f'd{i}.example' for i in range(375)]+self.rows(4169))
+        self.resize(300)
+        self.router.writes.clear()
+        pauses=[]
+        call=self.router.call
+        hit=[]
+        def overheat(q):
+            if q==I.KS_LOAD_QUERY and len(self.router.writes)==16 and not hit:
+                hit.append(len(pauses))
+                return [{'show':{'system':dict(self.router.health,cpuload=95)}}]
+            return call(q)
+        with patch.object(I.time,'sleep',side_effect=pauses.append):
+            self.assertTrue(self.plan(1000)['changed'])
+            self.assertFalse(pauses)
+            with patch.object(self.router,'call',side_effect=overheat):
+                with self.assertRaisesRegex(C.Reject,'Откат выполнен'):self.resize(1000)
+            self.assertTrue(hit)
+            for segment in (pauses[:hit[0]],pauses[hit[0]:]):
+                for delay in (1.5,2.2,1.1,0.6):self.assertIn(delay,segment)
+            self.assertEqual(self.sizes(self.router),[269]+[300]*13)
+            self.assertEqual(self.router.rc,self.router.sc)
+            self.assertFalse(C.ks_status(N.settings(),self.ref)['auto'])
+            pauses.clear()
+            self.assertEqual(self.resize(1000)['synced'],dict(domains=375,ips=4169))
+            self.assertIn(2.2,pauses)
+            self.assertEqual(self.sizes(self.router),[169]+[1000]*4)
+            self.assertEqual(self.router.rc,self.router.sc)
+            self.check_foreign()
+
     def test_independent_limits_auto_sync_and_counters(self):
         addr=self.second['address']
         other=Router(addr,N._named_peers()[addr][1],self.files[0][T.FILES[3]].strip())

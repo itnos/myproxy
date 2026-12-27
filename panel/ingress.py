@@ -691,6 +691,9 @@ KS_GROUPS_QUERY=[{'show':{'rc':{'object-group':{}}}}]
 KS_WRITE_TIMEOUT=45
 KS_FQDN_TIMEOUT=25
 KS_AUTO_ROWS=4*KS_LIMIT
+# Seconds before and after reading a full configuration or a single active IP list.
+KS_VIEW_PAUSES=(1.5,2.2)
+KS_IP_PAUSES=(1.1,0.6)
 # One wait budget shared by all IP groups, including the second observation.
 KS_IP_WAIT=45
 KS_SAVED_PARTS=64
@@ -1375,9 +1378,9 @@ def ks_ips_ready(call,key,expected):
             if len(configured)==count and set(configured)==expected:return True
     return False
 
-def ks_ip_wait(groups):
-    # Two sequential runtime reads and their health checks per group.
-    return KS_IP_WAIT+8*groups
+def ks_ip_wait(groups,*,paced=True):
+    # Preserve the time available for two confirmations and their health checks.
+    return KS_IP_WAIT+(8+2*sum(KS_IP_PAUSES) if paced else 8)*groups
 
 def ks_check_ips(call,desired,*,wait=True,checkpoint=None):
     """Poll only unconfirmed groups. Never repeat an acknowledged write."""
@@ -1385,7 +1388,7 @@ def ks_check_ips(call,desired,*,wait=True,checkpoint=None):
     pending={k:{ip.IPv4Network(v) for v in rows} for k,rows in desired.items() if ks_kind(k)=='i'}
     if not pending:return ''
     stable=set()
-    deadline=time.monotonic()+ks_ip_wait(len(pending))
+    deadline=time.monotonic()+ks_ip_wait(len(pending),paced=wait)
     for delay in ((0,2,2,3,4,5,7,9,10) if wait else (0,2)):
         if time.monotonic()+delay>deadline:break
         if delay:time.sleep(delay)
@@ -1642,7 +1645,26 @@ def ks_revert(call,job,journal,pair,interface,*,startup=None):
     if not final:state.pop('coverage',None)
     return dict(state=ks_validate(state),synced=ks_totals(pair[0],final),rolledBack=True)
 
+def ks_paced_reads(call):
+    """Let Keenetic settle between expensive reads, including during rollback."""
+    def paced(query):
+        if query in (KS_VIEW_QUERY,KS_GROUPS_QUERY):
+            before,after=KS_VIEW_PAUSES
+        elif len(query)==1 and 'fqdn' in query[0].get('show',{}).get('object-group',{}):
+            before,after=KS_IP_PAUSES
+        else:
+            # In particular, never delay a write or the health sample following it.
+            return call(query)
+        time.sleep(before)
+        reply=call(query)
+        time.sleep(after)
+        return reply
+    return paced
+
 def ks_sync(call,job):
+    # The controller supplies a progress channel for guarded writes and recovery.
+    # Previews, periodic comparisons and DNS refreshes do not use it.
+    if job.get('notify'):call=ks_paced_reads(call)
     device={} if job['sources'] or not job.get('ticket') and not job.get('compare') else None
     interface,title=ks_interface(call,job,device)
     pair=ks_read(call)
