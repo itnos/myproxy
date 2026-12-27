@@ -367,13 +367,21 @@ def validate_keenetic_copy(data):
     peers=profile_parts(data['amnezia'])[1]
     check(type(records) is dict and records.keys()<=peers.keys(),'Проверьте клиентов Keenetic в копии.')
     for ref,item in records.items():
-        check(type(item) is dict and set(item)-{'sync'}=={'url','token'},'Повреждена запись Keenetic.')
+        check(type(item) is dict and set(item)-{'sync','ipLimit'}=={'url','token'},'Повреждена запись Keenetic.')
+        I.ks_ip_limit(item)
         keenetic_context(ref,item['url'])
         I.keenetic_token(item['token'])
         if 'sync' in item:I.ks_validate(item['sync'])
 
+def router_access(st,ref):
+    access=open_keenetic(st,ref)
+    binding=st['keenetic'][ref]
+    if 'ipLimit' in binding:access['ipLimit']=I.ks_ip_limit(binding)
+    return access
+
 def restore_router(fresh,ref,access,sync):
     store_keenetic(fresh,ref,access['url'],access['token'])
+    if 'ipLimit' in access:fresh['keenetic'][ref]['ipLimit']=I.ks_ip_limit(access)
     # A restored server or a rotated peer must be matched to the live tunnel
     # before the first write, even when automatic updates used to be enabled.
     if sync is not None:
@@ -615,7 +623,7 @@ def serial(st):
         routes['clientExits']={ref:k for ref,k in pins.items() if ref in saved}
         for ref in routers:
             if ref not in saved:continue
-            item=open_keenetic(st,ref)
+            item=router_access(st,ref)
             if 'sync' in routers[ref]:item['sync']=copy.deepcopy(I.ks_validate(routers[ref]['sync']))
             data.setdefault('keenetic',{})[ref]=item
     if routes.pop('xray',None):data['xray']=open_xray(st)
@@ -1985,7 +1993,7 @@ def edit_profile(st,current,items,head,ref,new_name,replacement=None):
             fresh['keenetic']=dict(st['keenetic'])
             del fresh['keenetic'][ref]
             if replacement:
-                restore_router(fresh,N._ref(replacement['key']),open_keenetic(st,ref),st['keenetic'][ref].get('sync'))
+                restore_router(fresh,N._ref(replacement['key']),router_access(st,ref),st['keenetic'][ref].get('sync'))
             if not fresh['keenetic']:fresh.pop('keenetic')
         if ref in st.get('clientExits',{}):
             fresh=N.with_exit(fresh,ref,None)

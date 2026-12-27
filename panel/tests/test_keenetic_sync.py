@@ -143,13 +143,13 @@ class Projection(unittest.TestCase):
         def call(cmd):
             self.assertEqual(cmd,I.KS_GROUPS_QUERY)
             return [{'show':{'rc':{'object-group':{'ip':{'b':{}},'fqdn':groups}}}}]
-        self.assertEqual(I.ks_capacity(call,groups),dict(slots=63,limit=300))
+        self.assertEqual(I.ks_capacity(call,groups),dict(slots=63))
         with self.assertRaises(I.Stop):I.ks_capacity(call,{})
 
     def test_manual_and_excluded_service(self):
         selected=['11.0.%d.%d'%(i//128,(i%128)*2) for i in range(1200)]
         job=dict(sources=[dict(domains=selected,manual=[0]),dict(domains=['11.5.0.1'])],
-                 protect=['11.0.0.3'],ips=['11.0.0.1'],sync=None,capacity=dict(slots=4,limit=300))
+                 protect=['11.0.0.3'],ips=['11.0.0.1'],sync=None,ipLimit=300,capacity=dict(slots=4))
         wanted,info,confirm=I.ks_projection(job,{'another':group('Other','11.0.0.5')},{})
         self.assertTrue({'11.0.0.0','11.5.0.1'}<=wanted['i'])
         expanded={str(v) for row in wanted['i'] for v in ipaddress.IPv4Network(row)}
@@ -157,6 +157,13 @@ class Projection(unittest.TestCase):
         self.assertTrue(set(selected)<=expanded)
         self.assertEqual(info['extra'],len(expanded)-1201)
         self.assertTrue(confirm)
+        exact,info,confirm=I.ks_projection(dict(job,ipLimit=1000),{'another':group('Other','11.0.0.5')},{})
+        self.assertEqual(exact['i'],set(selected)|{'11.5.0.1'})
+        self.assertFalse(info or confirm)
+        _,info,confirm=I.ks_projection(dict(job,ipLimit=350),{'another':group('Other','11.0.0.5')},{})
+        self.assertTrue(confirm)
+        self.assertEqual(info['limit'],350)
+        self.assertLessEqual(info['rows'],1050)
 
     def test_active_count_must_match_entries_in_the_same_enabled_policy(self):
         k='mp-'+'1'*16+'-v01'
@@ -180,13 +187,13 @@ class Projection(unittest.TestCase):
             for pins in (None,[],[0,len(rows)-1]):
                 source=dict(domains=rows)
                 if pins is not None:source['manual']=pins
-                job=dict(sources=[source],capacity=dict(slots=50,limit=1000))
+                job=dict(sources=[source],ipLimit=300,capacity=dict(slots=50,limit=1000))
                 wanted,info,confirm=I.ks_projection(job,{}, {})
                 self.assertEqual(info,{})
                 self.assertEqual(wanted['i'],set(rows))
                 self.assertFalse(confirm)
             old={str(i):rows[i:i+1000] for i in range(0,n,1000)}
-            keep,new=I.ks_split(set(rows),old)
+            keep,new=I.ks_split(set(rows),old,I.ks_ip_limit(job))
             groups=list(keep.values())+new
             self.assertCountEqual([v for g in groups for v in g],rows)
             self.assertCountEqual(list(map(len,groups)),[300]*(n//300)+([n%300] if n%300 else []))
@@ -195,9 +202,14 @@ class Sync(unittest.TestCase):
     state=base.Access.state
     save=base.Access.save
     forget=base.Access.forget
-    def setUp(self):
+    def setUp(self,ip_limit=300):
         base.Access.setUp(self)
         self.save()
+        # Keep exercising the smaller router profile, independently of defaults.
+        if ip_limit is not None:
+            st=N.settings()
+            st['keenetic'][self.ref]['ipLimit']=ip_limit
+            N.save(st)
         self.addr=self.first['address']
         server=self.files[0][T.FILES[3]].strip()
         self.router=Router(self.addr,N._named_peers()[self.addr][1],server)
@@ -1386,6 +1398,201 @@ class Sync(unittest.TestCase):
         d['confirmed']='client'
         d['rules'][0]['target']='paused'
         self.assertEqual([s['name'] for s in C.ks_sources({'domainRouting':d},self.ref)],['Custom'])
+
+class ClientSizes(unittest.TestCase):
+    def setUp(self):
+        Sync.setUp(self,ip_limit=None)
+        self.router.ip_limit=1000
+    save,forget,large_policy,change=Sync.save,Sync.forget,Sync.large_policy,Sync.change
+    check_foreign,preview,apply=Sync.check_foreign,Sync.preview,Sync.apply
+    def rows(self,n):
+        return [f'11.22.{i//256}.{i%256}' for i in range(n)]
+    def plan(self,limit,owner=None):
+        return lab.request('keenetic_preview',**(owner or self.first),clear=False,ipLimit=limit)['plan']
+    def resize(self,limit,owner=None):
+        plan=self.plan(limit,owner)
+        return lab.request('keenetic_apply',**(owner or self.first),auto=True,exclusive=plan['exclusive'],
+                           clear=False,ipLimit=limit,ticket=plan['ticket'])['status']
+    def sizes(self,router,kind='i'):
+        return sorted(len(items) for k,items in router.managed().items() if I.ks_kind(k)==kind)
+    def test_default_and_minimum_for_new_client(self):
+        self.large_policy(self.rows(1001))
+        self.assertEqual(C.ks_status(N.settings(),self.ref)['ipLimit'],1000)
+        self.assertEqual(self.preview()['ipLimit'],1000)
+        self.apply(auto=True)
+        self.assertEqual(self.sizes(self.router),[1,1000])
+        self.assertEqual(self.resize(100)['ipLimit'],100)
+        self.assertEqual(self.sizes(self.router),[1]+[100]*10)
+        self.assertEqual(self.preview()['ipLimit'],100)
+        self.assertFalse(self.preview()['changed'])
+    def test_existing_unconfigured_router_reviews_consolidation(self):
+        self.large_policy([f'd{i}.example' for i in range(375)]+self.rows(4169))
+        self.resize(300)
+        st=N.settings()
+        del st['keenetic'][self.ref]['ipLimit']
+        N.save(st)
+        self.router.writes.clear()
+        C.ks_background(st,self.ref)
+        self.assertIn('подтвердите',C.ks_status(N.settings(),self.ref)['error'])
+        plan=self.preview()
+        self.assertEqual(plan['ipLimit'],1000)
+        self.assertTrue(plan['load']['review'])
+        self.assertEqual(plan['ticket'],self.plan(1000)['ticket'])
+        self.assertFalse(self.router.writes)
+        self.assertEqual(self.sizes(self.router),[269]+[300]*13)
+        self.resize(1000)
+        self.assertEqual(self.sizes(self.router),[169]+[1000]*4)
+        self.assertEqual(self.sizes(self.router,'d'),[75,300])
+        self.assertFalse(self.preview()['changed'])
+    def test_independent_limits_auto_sync_and_counters(self):
+        addr=self.second['address']
+        other=Router(addr,N._named_peers()[addr][1],self.files[0][T.FILES[3]].strip())
+        lab.request('keenetic_store',**self.second,url='https://second.example.org',credential=self.token)
+        devices={self.ref:self.router,self.second['ref']:other}
+        self.router.ip_limit=other.ip_limit=1000
+        domains=[f'd{i}.example' for i in range(375)]
+        self.large_policy(domains+self.rows(1201))
+        with patch.object(C,'ks_worker',side_effect=lambda job:devices[job['ref']].worker(job)):
+            self.assertEqual(self.resize(1000)['synced'],dict(domains=375,ips=1201))
+            first=clone(N.settings()['keenetic'][self.ref])
+            self.assertEqual(self.plan(500,self.second)['ipLimit'],500)
+            self.assertEqual(self.resize(500,self.second)['ipLimit'],500)
+            self.assertEqual(first,N.settings()['keenetic'][self.ref])
+            self.large_policy(domains+self.rows(1202))
+            for ref in devices:C.ks_background(N.settings(),ref)
+            self.assertEqual(self.sizes(self.router),[202,1000])
+            self.assertEqual(self.sizes(other),[202,500,500])
+            for ref,router in devices.items():
+                self.assertEqual(self.sizes(router,'d'),[75,300])
+                self.assertEqual(C.ks_status(N.settings(),ref)['synced'],dict(domains=375,ips=1202))
+                self.assertEqual(router.rc,router.sc)
+            self.assertEqual(self.preview()['ipLimit'],1000)
+            self.assertFalse(self.preview()['changed'])
+    def test_repack_both_directions_keeps_all_routes(self):
+        domains=[f'd{i}.example' for i in range(375)]
+        ips=self.rows(4169)
+        self.large_policy(domains+ips)
+        self.resize(300)
+        original=N.settings()['domainRouting']
+        call=self.router.call
+        def watch(commands):
+            answer=call(commands)
+            if 'show' not in commands[0]:
+                active={r['group'] for r in self.router.rc[1]}
+                self.assertEqual({v for k,rows in self.router.managed().items() if k in active for v in rows},expected)
+                peaks.append(sum(map(len,self.router.managed().values()))-len(expected))
+            return answer
+        expected=set(domains+ips)
+        for limit,sizes in ((1000,[169]+[1000]*4),(300,[269]+[300]*13)):
+            peaks=[]
+            self.router.writes.clear()
+            with patch.object(self.router,'call',side_effect=watch):
+                plan=self.plan(limit)
+                self.assertFalse(self.router.writes)
+                self.assertEqual(plan['ips'],4169)
+                self.assertFalse(plan.get('coverage'))
+                self.assertEqual(self.resize(limit)['ipLimit'],limit)
+            self.assertLess(max(peaks),1300)
+            self.assertEqual(self.sizes(self.router),sizes)
+            self.assertEqual(self.sizes(self.router,'d'),[75,300])
+            self.assertEqual(N.settings()['domainRouting'],original)
+            self.assertFalse(self.preview()['changed'])
+            self.check_foreign()
+    def test_ticket_and_validation_even_when_no_rows_change(self):
+        self.apply(auto=True)
+        self.router.writes.clear()
+        before=N.settings()
+        plan=self.plan(700)
+        self.assertFalse(plan['changed'])
+        self.assertNotEqual(plan['ticket'],self.plan(600)['ticket'])
+        for bad in (False,True,0,-1,1,99,100.5,'500',None,1001,{},[]):
+            lab.rejected(self.plan,bad)
+            lab.rejected(lab.request,'keenetic_start',**self.first,auto=True,exclusive=True,ticket=plan['ticket'],ipLimit=bad)
+        lab.rejected(lab.request,'keenetic_apply',**self.first,auto=True,exclusive=True,
+                     clear=False,ticket=plan['ticket'],ipLimit=800)
+        lab.rejected(lab.request,'keenetic_preview',**self.first,clear=True,ipLimit=500)
+        self.assertEqual(N.settings(),before)
+        lab.request('keenetic_start',**self.first,auto=True,exclusive=True,ticket=plan['ticket'],ipLimit=700)
+        C.ks_submit(self.ref)
+        self.assertEqual(self.preview()['ipLimit'],700)
+        self.assertFalse(self.router.writes)
+        self.apply(clear=True)
+        self.assertEqual(self.preview()['ipLimit'],700)
+    def test_failed_preview_and_rollback_keep_last_limit(self):
+        self.large_policy(self.rows(1201))
+        self.resize(1000)
+        original=clone(self.router.rc)
+        self.router.writes.clear()
+        lab.rejected(self.plan,1)
+        self.assertFalse(self.router.writes)
+        call=self.router.call
+        def missing(commands):
+            result=call(commands)
+            if 'object-group' in commands[0].get('show',{}):
+                row=result[0]['show']['object-group']['fqdn']['policy'][0]['group'][0]
+                if len(row['entry'])==300:row['ipv4-addresses-count']=0
+            return result
+        with patch.object(self.router,'call',side_effect=missing):
+            with self.assertRaisesRegex(C.Reject,'Откат выполнен'):self.resize(300)
+        self.assertEqual(self.router.rc,original)
+        self.assertEqual(self.router.sc,original)
+        self.assertEqual(self.preview()['ipLimit'],1000)
+        self.assertFalse(self.preview()['changed'])
+    def test_lost_reply_during_resize_can_resume_or_undo(self):
+        ips=self.rows(1464)
+        self.large_policy(ips)
+        self.resize(300)
+        for undo in (True,False):
+            self.router.writes.clear()
+            self.router.lose=5
+            lab.rejected(self.resize,1000)
+            self.router.lose=None
+            st=C.ks_status(N.settings(),self.ref)
+            self.assertEqual(st['ipLimit'],300)
+            self.assertTrue(st['pending'])
+            self.assertTrue(st['rollback'])
+            if undo:
+                lab.request('keenetic_rollback',ticket=st['rollback'],**self.first)
+                C.ks_submit(self.ref)
+                self.assertEqual(self.preview()['ipLimit'],300)
+                self.assertEqual(self.sizes(self.router),[264,300,300,300,300])
+            else:
+                self.assertEqual(self.resize(1000)['ipLimit'],1000)
+                self.assertEqual(len(self.sizes(self.router)),2)
+            self.assertFalse(self.preview()['changed'])
+            self.assertCountEqual([v for group in self.router.managed().values() for v in group],ips)
+            self.check_foreign()
+    def test_saved_size_backup_restore_and_token_change(self):
+        self.resize(735)
+        self.save()
+        self.assertEqual(self.preview()['ipLimit'],735)
+        for params in (dict(format='json'),dict(phrase=secrets.token_urlsafe(22))):
+            params['archive']=lab.request('export',**params)['archive']
+            data=T.read_archive(params)
+            self.assertEqual(data['keenetic'][self.ref]['ipLimit'],735)
+            for invalid in (1,99,1001):
+                bad=clone(data)
+                bad['keenetic'][self.ref]['ipLimit']=invalid
+                lab.rejected(T.validate_keenetic_copy,bad)
+            self.forget()
+            with patch.object(C,'ks_worker',side_effect=AssertionError('router accessed during restore')):
+                selection=dict(servers=[],rules=[],default=False,keenetic=[self.ref])
+                plan=lab.request('settings_plan',**params,selection=selection)
+                lab.request('settings_restore',**params,selection=selection,token=plan['token'],confirm=True)
+                state=C.ks_status(N.settings(),self.ref)
+                self.assertTrue(state['hold'])
+                self.assertEqual(state['ipLimit'],735)
+            self.apply(auto=True)
+            self.assertEqual(self.preview()['ipLimit'],735)
+        # The peer fixture has no running domain router.
+        st=N.settings()
+        del st['domainRouting']
+        N.save(st)
+        change=lab.request('client_prepare',**self.first)['replacement']
+        lab.request('client_rotate',**self.first,**change,confirm=self.first['previous'])
+        migrated,=N.settings()['keenetic'].values()
+        self.assertEqual(migrated['ipLimit'],735)
+        self.assertTrue(migrated['sync']['hold'])
 
 class Protection(unittest.TestCase):
     setUp=Sync.setUp

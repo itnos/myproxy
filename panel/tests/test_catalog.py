@@ -505,9 +505,9 @@ class Catalog(unittest.TestCase):
         router.extra_groups={'ip':{'g%d'%i:{} for i in range(58)}}
         self.replace(C,'ks_worker',side_effect=router.worker)
         lab.request('keenetic_store',**owner,url='https://router.example.org:8443',credential=secrets.token_urlsafe(25))
-        def preview():return lab.request('keenetic_preview',**owner,clear=False)['plan']
+        def preview():return lab.request('keenetic_preview',**owner,clear=False,ipLimit=300)['plan']
         def apply(plan,**kw):
-            return lab.request('keenetic_apply',**owner,clear=False,auto=True,exclusive=True,ticket=plan['ticket'],**kw)
+            return lab.request('keenetic_apply',**owner,clear=False,auto=True,exclusive=True,ipLimit=300,ticket=plan['ticket'],**kw)
         apply(preview())
         prior=copy.deepcopy(router.rc)
         router.writes.clear()

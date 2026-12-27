@@ -492,6 +492,9 @@ KEENETIC_OPS={'keenetic_store':{'url','credential'},'keenetic_test':set(),'keene
 
 def keenetic_fields(q):
     fields={'op','rev','ref','previous','address'}|KEENETIC_OPS[q['op']]
+    if 'ipLimit' in q and q['op'] in ('keenetic_preview','keenetic_apply','keenetic_start','keenetic_compare') and not q.get('clear'):
+        if not valid_ip_limit(q['ipLimit']):return False
+        fields.add('ipLimit')
     if q['op']=='keenetic_start' and q.get('clear') is True:fields.add('clear')
     if q['op'] in ('keenetic_start','keenetic_apply') and q.get('allowExpansion') is True:
         fields.add('allowExpansion')
@@ -679,9 +682,10 @@ def keenetic_session(url,token,operation):
 # Sync is deliberately separate from a connection check. Only the worker has
 # network access. The browser never supplies router commands, addresses or IDs.
 KS_LIMIT=300
-# Older bindings and backups may still contain larger IPv4 groups.
-# Accept them for ownership checks only. Every new group uses KS_LIMIT.
-KS_LEGACY_IP_LIMIT=1000
+# Domains always use KS_LIMIT. IP groups have a per-client ceiling.
+KS_IP_MIN=100
+KS_IP_MAX=1000
+KS_IP_DEFAULT=1000
 KS_GROUPS=64
 KS_GROUPS_QUERY=[{'show':{'rc':{'object-group':{}}}}]
 KS_WRITE_TIMEOUT=45
@@ -709,6 +713,14 @@ class WriteUnconfirmed(Stop):pass
 def ks_hash(value):
     return hashlib.sha256(json.dumps(value,sort_keys=True,separators=(',',':')).encode()).hexdigest()
 
+def valid_ip_limit(value):
+    return type(value) is int and KS_IP_MIN<=value<=KS_IP_MAX
+
+def ks_ip_limit(record):
+    value=record.get('ipLimit',KS_IP_DEFAULT)
+    expect(valid_ip_limit(value),'Укажите от 100 до 1 000 IP-записей в списке Keenetic.')
+    return value
+
 def ks_validate(state):
     """Validate the ownership manifest both on import and before each sync."""
     expect(type(state) is dict and set(state)-{'exclusive','coverage','rollback'}=={'scope','interface','parts','auto','hold','updated','pending'},KS_BAD)
@@ -718,7 +730,7 @@ def ks_validate(state):
     if 'coverage' in state:
         c=state['coverage']
         expect(type(c) is dict and set(c)=={'source','rows','extra','limit'} and
-               all(type(x) is int for x in c.values()) and c['limit'] in (KS_LIMIT,KS_LEGACY_IP_LIMIT) and
+               all(type(x) is int for x in c.values()) and valid_ip_limit(c['limit']) and
                0<c['rows']<=c['source']<=2**32 and 0<=c['extra']<=2**32,KS_BAD)
     legacy='exclusive' not in state
     def valid(pattern,value):return type(value) is str and re.fullmatch(pattern,value)
@@ -818,7 +830,7 @@ def ks_parts(snapshot,owned,interface):
         values=ks_addresses(group)
         # Also recognise an older complete group if firmware or capacity
         # changes. The ownership hashes below still have to match exactly.
-        limit=KS_LEGACY_IP_LIMIT if ks_kind(k)=='i' else KS_LIMIT
+        limit=KS_IP_MAX if ks_kind(k)=='i' else KS_LIMIT
         expect(0<len(values)<=limit and len(set(values))==len(values),KS_MANUAL)
         index=''
         if rows:
@@ -861,11 +873,14 @@ def ks_relink_candidate(sync):
     return (any(v['index'] for v in parts) and any(not v['index'] for v in parts) and
             all(v.get('exclusive',True)==sync.get('exclusive',True) for v in parts))
 
-def ks_split(wanted,old):
+def ks_split(wanted,old,limit=KS_LIMIT,*,resize=False):
     # Keep stable slots and order. Never exceed a group's capacity during an edit.
-    limit=KS_LIMIT
     n=(len(wanted)+limit-1)//limit
-    retained={k:[v for v in rows if v in wanted] for k,rows in old.items() if len(rows)<=limit}
+    # An explicit resize fills all but the last group. Stage the replacements
+    # separately so a live group never has to be emptied to make room.
+    rebuild=resize and (n<len(old) or any(len(rows)>limit for rows in old.values()) or
+                        sum(len(rows)<limit for rows in old.values())>1)
+    retained={k:[v for v in rows if v in wanted] for k,rows in old.items() if not rebuild and len(rows)<=limit}
     # After a lost reply, an old group and its replacement can both contain
     # the same addresses. Prefer groups that need no removals, then the
     # largest ones. Assign each address to just one verified group.
@@ -882,7 +897,7 @@ def ks_split(wanted,old):
     # one new group with the next source, even if the old IPs were interleaved.
     rest=[]
     for k in sorted(old):
-        if len(old[k])<=limit:continue
+        if k in retained:continue
         chunk=remaining.intersection(old[k])
         rest.extend(sorted(chunk))
         remaining.difference_update(chunk)
@@ -984,7 +999,7 @@ def ks_difference(left,right):
         if start<end:yield start,end
 
 KS_SPACE_ERROR=('На Keenetic не хватает места для безопасной замены списков. '
-                'Уменьшите число записей или освободите группы. Списки не изменены.')
+                'Увеличьте число IP в списке или освободите группы. Списки не изменены.')
 
 def ks_cover(required,manual,protected,capacity):
     """Keep manual rows verbatim. Only catalog IPs may acquire neighbours."""
@@ -1106,7 +1121,7 @@ def ks_capacity(call,groups):
                all(isinstance(v,(dict,list)) for v in all_groups.values()),KS_CHANGED)
     except (KeyError,IndexError,TypeError):raise Stop(KS_CHANGED) from None
     other=sum(len(val) for kind,val in all_groups.items() if kind!='fqdn')
-    return dict(slots=KS_GROUPS-other,limit=KS_LIMIT)
+    return dict(slots=KS_GROUPS-other)
 
 def ks_projection(job,groups,owned):
     """The VPN endpoint is shared by all active rules of this one client."""
@@ -1121,7 +1136,7 @@ def ks_projection(job,groups,owned):
             else:wanted['d'].add(value)
     required=wanted['i']
     capacity=job.get('capacity',{})
-    limit=KS_LIMIT
+    limit=ks_ip_limit(job)
     # Packing applies to all IPv4 sources. Only catalogue rows may be
     # aggregated, and only when they do not fit without it.
     if required==manual:return wanted,{},False
@@ -1130,7 +1145,7 @@ def ks_projection(job,groups,owned):
     domain_parts=(len(wanted['d'])+KS_LIMIT-1)//KS_LIMIT
     budget=available-domain_parts
     if len(required)>budget*limit:
-        # Leave room to stage a migration from existing full 300-entry
+        # Leave room to stage a migration from existing full
         # groups. Keep that budget on subsequent syncs to avoid oscillation.
         previous=(job.get('sync') or {}).get('coverage',{})
         if previous.get('limit')==limit and previous['extra']:
@@ -1225,6 +1240,10 @@ def ks_plan(job,pair,interface,title):
     # The desired set comes entirely from this client's active rules. An
     # identical entry in another router group must survive removal of that group.
     wanted,coverage,confirm=ks_projection(job,groups,current)
+    ip_limit=ks_ip_limit(job)
+    if ((len(wanted['d'])+KS_LIMIT-1)//KS_LIMIT+
+            (len(wanted['i'])+ip_limit-1)//ip_limit>KS_SAVED_PARTS):
+        raise StagingFull(KS_SPACE_ERROR)
     sources=[]
     for src in job['sources']:
         has_names=any(not ks_is_ip(v) for v in src['domains'])
@@ -1245,7 +1264,8 @@ def ks_plan(job,pair,interface,title):
         # A change of route mode uses a fresh, verified group before the
         # previous route is retired. There is no delete-then-recreate window.
         reusable={k:v for k,v in old.items() if ks_kind(k)==kind and current[k]['exclusive']==exclusive}
-        keep,new=ks_split(wanted[kind],reusable)
+        keep,new=ks_split(wanted[kind],reusable,ip_limit if kind=='i' else KS_LIMIT,
+                          resize=kind=='i' and job.get('resize') and not sync['pending'])
         desired.update(keep)
         for values in new:
             while True:
@@ -1300,7 +1320,7 @@ def ks_plan(job,pair,interface,title):
                all(not v['index'] or current[k]['index']==v['index'] for k,v in sync['parts'].items()),
                'Не удалось подтвердить прерванную запись. Сверьте списки и маршруты в разделе «Синхронизация».')
     ticket=ks_hash([job['ref'],job['rev'],job['url'],job['address'],job['peer'],job['server'],job['sources'],
-                    job['clear'],job['sync'],interface,exclusive,desired,pair,job.get('capacity'),coverage,confirm])
+                    job['clear'],job['sync'],interface,exclusive,ip_limit,desired,pair,job.get('capacity'),coverage,confirm])
     changed=bool(adding or linking or trimming or unlinking or removing or sync['pending'] or
                  coverage!=sync.get('coverage',{}))
     # Deleting the last matching rule also cleans up its routes, without
@@ -1308,7 +1328,7 @@ def ks_plan(job,pair,interface,title):
     waiting=not desired and not job['clear']
     allowed=not waiting or not (sync['parts'] or sync['pending']) or job['rulesEnabled']
     report=dict(interface=interface,title=title,ip=job['address'],gateway=job['gateway'],sources=sources,parts=parts,
-                domains=len(wanted['d']),ips=len(wanted['i']),ipLimit=KS_LIMIT,access=warnings,changed=changed,ticket=ticket,
+                domains=len(wanted['d']),ips=len(wanted['i']),ipLimit=ip_limit,access=warnings,changed=changed,ticket=ticket,
                 exclusive=exclusive,waiting=waiting,canApply=allowed)
     if coverage:report.update(coverage=coverage,confirmExpansion=confirm)
     slots=job.get('capacity',{}).get('slots',KS_GROUPS)
@@ -1466,7 +1486,13 @@ class KSGuard:
             if not self.undo and (critical or bad>=2):break
         raise Overloaded(f'Высокая нагрузка на Keenetic. ЦП {cpu}%, память {mem:g}%, свободно {free//1024} МиБ, отклик {ms} мс.')
 
-def ks_sequence(old,desired,steps):
+def ks_repacking(old,desired,steps):
+    adding,linking,trimming,_,removing=steps
+    return (bool(removing) and not trimming and all(ks_kind(k)=='i' for k in removing)
+            and adding<=linking
+            and {v for rows in old.values() for v in rows}=={v for rows in desired.values() for v in rows})
+
+def ks_sequence(old,desired,steps,repack):
     """Yield one complete operation at a time, with its expected membership."""
     adding,linking,trimming,unlinking,removing=steps
     prepared=set()
@@ -1480,19 +1506,16 @@ def ks_sequence(old,desired,steps):
     def retire(k):
         if k in unlinking:yield 'unlink',k,old[k]
         yield 'remove',k,None
-    # Bound overlap for an unchanged legacy table, even if two retired
+    # Bound overlap when repacking in either direction, even if two retired
     # groups contribute to one new group. Other changes use make-before-break.
-    legacy=(removing and not trimming and all(ks_kind(k)=='i' and len(old[k])>KS_LIMIT for k in removing)
-            and all(k in linking for k in adding)
-            and {v for rows in old.values() for v in rows}=={v for rows in desired.values() for v in rows})
-    if legacy:
+    if repack:
         owner={v:k for k,rows in desired.items() for v in rows}
         for k in sorted(removing):
             for new in sorted({owner[v] for v in old[k]}):yield from prepare(new)
             yield from retire(k)
     for k in sorted(adding|linking):yield from prepare(k)
     for k in sorted(trimming):yield 'trim',k,desired[k]
-    if not legacy:
+    if not repack:
         for k in sorted(removing):yield from retire(k)
 
 def ks_transition(call,job,pair,interface,journal,desired,guard,*,undo=False):
@@ -1525,19 +1548,18 @@ def ks_transition(call,job,pair,interface,journal,desired,guard,*,undo=False):
         return parts
 
     retiring=False
-    for action,k,rows in ks_sequence(old,desired,steps):
+    repack=ks_repacking(old,desired,steps)
+    for action,k,rows in ks_sequence(old,desired,steps,repack):
         drop=action in ('remove','unlink','trim')
-        if drop and not retiring and not (undo and action=='trim'):
-            # The first replacement may have been activated minutes ago.
-            # Recheck it at cutover. For a legacy migration only re-read
-            # groups carrying addresses of this particular old group.
-            legacy=k in old and len(old[k])>KS_LIMIT and not undo
-            verify({n:members[n] for n in desired if n in active and ks_kind(n)=='i' and
-                    (not legacy or not members[n].isdisjoint(old[k]))})
+        if repack and action=='unlink':
+            # Only recheck the replacements carrying this group's rows.
+            verify({n:members[n] for n in desired if n in active and not members[n].isdisjoint(old[k])})
+        elif not repack and drop and not retiring and not (undo and action=='trim'):
+            verify({n:members[n] for n in desired if n in active and ks_kind(n)=='i'})
         retiring=drop
         if action in ('add','trim'):
             values=(set(rows)-members.get(k,set()) if action=='add' else members[k]-set(rows))
-            limit=KS_LEGACY_IP_LIMIT if undo and ks_kind(k)=='i' else KS_LIMIT
+            limit=(KS_IP_MAX if undo else ks_ip_limit(job)) if ks_kind(k)=='i' else KS_LIMIT
             expect(values and len(rows)<=limit,KS_BAD)
             change={'include':[dict(address=v,no=True) if drop else dict(address=v) for v in sorted(values)]}
             if k not in members:change['description']=ks_label(k)

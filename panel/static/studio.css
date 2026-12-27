@@ -883,6 +883,9 @@ html:has(#mpl-editor[open]){overflow:hidden}
   #mp-route-lab .mp-keenetic-totals .mp-ip-question{margin-left:-8px}
 }
 #mp-route-lab .mp-router-menu{display:grid;grid-template-columns:minmax(0,1fr);gap:7px}
+#mp-route-lab .mp-router-size{display:flex;align-items:center;gap:4px;font-size:14px;font-weight:560}
+#mp-route-lab .mp-router-size input{margin:0 0 0 auto;min-width:0;width:86px;height:40px;padding:6px 8px;text-align:center;font:inherit;font-size:16px;font-variant-numeric:tabular-nums}
+#mp-route-lab .mp-router-size input:invalid{border-color:var(--bad)}
 #mp-route-lab .mp-router-row{display:grid;grid-template-columns:minmax(0,1fr) 44px;align-items:center;column-gap:5px}
 #mp-route-lab .mp-router-menu .mp-router-action{
   --mark:var(--ac);min-height:44px;justify-content:flex-start;gap:10px;padding:9px 12px;

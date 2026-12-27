@@ -612,21 +612,22 @@ def ks_submit(ref):
             del _ks_requests[ref]
             _ks_results[ref]=(box,completion)
 
-def ks_synced(info,sync):
+def ks_synced(record,info=None):
     """Only display the two verified counters. Missing metadata must not block a sync."""
-    totals=info.get('synced')
+    totals=(record if info is None else info).get('synced')
+    sync=record.get('sync')
     if not sync or sync['hold'] or sync['pending'] or not isinstance(totals,dict):return {}
     if set(totals)!={'domains','ips'}:return {}
     for key,kind in (('domains','d'),('ips','i')):
         parts=sum(I.ks_kind(k)==kind for k in sync['parts'])
-        limit=sync.get('coverage',{}).get('limit',I.KS_LIMIT) if kind=='i' else I.KS_LIMIT
+        limit=sync.get('coverage',{}).get('limit',I.ks_ip_limit(record)) if kind=='i' else I.KS_LIMIT
         if type(totals[key]) is not int or not parts<=totals[key]<=parts*limit:return {}
     return dict(synced=totals)
 
 def ks_status(st,ref):
     record=st['keenetic'][ref]
     sync=record.get('sync',{})
-    status=dict(auto=sync.get('auto',False),exclusive=sync.get('exclusive',True),hold=sync.get('hold',False),updated=sync.get('updated',0),
+    status=dict(ipLimit=I.ks_ip_limit(record),auto=sync.get('auto',False),exclusive=sync.get('exclusive',True),hold=sync.get('hold',False),updated=sync.get('updated',0),
                 count=len(sync.get('parts',{})),pending=bool(sync.get('pending')))
     device=ks_device_read(ref,record)
     if device:status['device']=device
@@ -645,7 +646,7 @@ def ks_status(st,ref):
     if _ks_results.get(ref,(None,))[0]==record['box']:status.update(_ks_results[ref][1])
     if any(status.get(k) for k in ('hold','pending','applying','error','applyError')):
         status.pop('synced',None)
-    elif 'synced' not in status:status.update(ks_synced(record,sync))
+    elif 'synced' not in status:status.update(ks_synced(record))
     if 'synced' in status and sync.get('coverage',{}).get('rows')==status['synced']['ips']:
         status['coverage']=sync['coverage']
     data=ks_dns_read(record,ref)
@@ -703,7 +704,8 @@ def ks_job(st,ref,address,clear,*,sources=None):
             try:protect.add(str(ip.IPv4Address(value.partition(':')[0])))
             except ValueError:pass
     return dict(**T.open_keenetic(st,ref),ref=ref,address=address,gateway=gateway,peer=pair[1],server=server,rev=st['rev'],
-                sync=record.get('sync'),scope=I.ks_hash([ref,record['box']])[:16],clear=clear,
+                sync=record.get('sync'),scope=I.ks_hash([ref,record['box']])[:16],clear=clear,ipLimit=I.ks_ip_limit(record),
+                resize='ipLimit' not in record and bool(record.get('sync',{}).get('parts')),
                 rulesEnabled=N.domain_enabled(st),sources=sources,protect=sorted(protect),
                 hosts=sorted(h for h in hosts if h),ips=sorted(ips))
 
@@ -830,7 +832,7 @@ def ks_recovered(current,ref,journal,result,*,explicit=False):
         record.pop('synced',None)
         if restored['parts']:
             record['sync']=restored
-            record.update(ks_synced(result,restored))
+            record.update(ks_synced(record,result))
         else:record.pop('sync',None)
         if explicit:st['rev']+=1
         N.save(st)
@@ -931,6 +933,9 @@ def ks_execute(q,current,background=False,queued=False):
             require(previous and previous['auto'] and not previous['hold'] and
                     (not previous['pending'] or I.ks_relink_candidate(previous)),I.KS_BAD)
     job=ks_job(st,ref,q['address'],clear)
+    if 'ipLimit' in q:
+        limit=I.ks_ip_limit(q)
+        job.update(ipLimit=limit,resize=job['resize'] or limit!=job['ipLimit'])
     if background and previous['pending']:job['relink']=True
     last=_ks_status.get(ref)
     if (last and last[0]==before['box'] and last[1].get('ipError') or
@@ -971,8 +976,8 @@ def ks_commit(q,current,job,before,preview,background):
         if q['op']=='keenetic_preview':
             # Older bindings have only hashes. Keep the verified counts in
             # memory after a read, without saving settings or applying the plan.
-            counts=ks_synced(preview,previous)
-            if counts and not ks_synced(record,previous):
+            counts=ks_synced(record,preview)
+            if counts and not ks_synced(record):
                 last=_ks_status.get(ref)
                 info=last[1] if last and last[0]==record['box'] else {}
                 _ks_status[ref]=(record['box'],dict(info,**counts))
@@ -984,7 +989,7 @@ def ks_commit(q,current,job,before,preview,background):
                 'Большое изменение списков. Проверьте объём в разделе «Синхронизация» и подтвердите вручную.')
         require(report['canApply'],'Маршрутизация в MyProxy выключена. Списки на роутере сохранены.')
         if background and not report['changed']:
-            info=dict(checked=int(time.time()),**ks_synced(preview,previous))
+            info=dict(checked=int(time.time()),**ks_synced(record,preview))
             if 'ipError' in preview:info['ipError']=preview['ipError']
             _ks_status[ref]=(record['box'],info)
             ks_dns_checkpoint(record,ref,job,False)
@@ -1035,12 +1040,15 @@ def ks_commit(q,current,job,before,preview,background):
         st=current()
         record=st['keenetic'][ref]
         require(record.get('sync')==(journal if report['changed'] else previous),I.KS_CHANGED)
+        # A preview, cancellation or rollback must keep the last committed limit.
+        # It belongs to the client, even when its managed groups are cleared.
+        if not clear:record['ipLimit']=job['ipLimit']
         record.pop('synced',None)
         if clear or (report['waiting'] and not q['auto']):
             record.pop('sync',None)
         else:
             record['sync']=finished
-            record.update(ks_synced(result,finished))
+            record.update(ks_synced(record,result))
         if result.get('ipError'):_ks_status[ref]=(record['box'],dict(checked=int(time.time()),ipError=result['ipError']))
         else:_ks_status.pop(ref,None)
         if not background:st['rev']+=1
@@ -1060,7 +1068,7 @@ def ks_due(st,schedule,now):
         if sync['pending'] and not (I.ks_relink_candidate(sync) and N.domain_enabled(st)):continue
         live.add(ref)
         # Only saved, relevant rule changes reset this timer.
-        signature=I.ks_hash([ks_sources(st,ref),N.domain_enabled(st),st.get('endpoint'),
+        signature=I.ks_hash([ks_sources(st,ref),I.ks_ip_limit(record),N.domain_enabled(st),st.get('endpoint'),
                              st.get('clientEntries',{}).get(ref),record['box'],sync.get('exclusive',True),sync['pending']])
         if ref not in schedule or schedule[ref][0]!=signature:
             schedule[ref]=(signature,now)
@@ -1205,7 +1213,7 @@ def manage_keenetic(q,queued=False):
             if op=='keenetic_pause':
                 record=st['keenetic'][ref]
                 require(record.get('sync'),'Синхронизация ещё не настроена.')
-                record.update(ks_synced(ks_status(st,ref),record['sync']))
+                record.update(ks_synced(record,ks_status(st,ref)))
                 record['sync']['auto']=False
                 if not record['sync']['parts'] and not record['sync']['pending']:
                     record.pop('sync')
@@ -1240,8 +1248,9 @@ def manage_keenetic(q,queued=False):
     with lock:
         st=current()
         if op=='keenetic_store':
-            counts=ks_synced(ks_status(st,ref),prior['sync']) if prior.get('sync') else {}
+            counts=ks_synced(prior,ks_status(st,ref)) if prior.get('sync') else {}
             T.store_keenetic(st,ref,**access)
+            if 'ipLimit' in prior:st['keenetic'][ref]['ipLimit']=I.ks_ip_limit(prior)
             if prior.get('sync'):st['keenetic'][ref].update(sync=prior['sync'],**counts)
             _ks_status.pop(ref,None)
             st['rev']+=1

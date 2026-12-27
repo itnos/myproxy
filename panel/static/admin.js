@@ -3567,9 +3567,29 @@
 				menu.append(line)
 				return button
 			}
-			const sync=action('Синхронизация','settings-icon',()=>preview(false),
+			const size=make('div','mp-router-size')
+			const label=make('label','','IP в одном списке')
+			const limit=make('input')
+			limit.id=label.htmlFor='mpl-keenetic-limit'
+			limit.type='number';limit.min='100';limit.max='1000';limit.step='1'
+			limit.required=true;limit.inputMode='numeric';limit.autocomplete='off'
+			limit.value=String(c.keeneticSync?.ipLimit??1000)
+			const help=optionHelp(label.textContent,
+				'Максимум IPv4-адресов и подсетей в одном списке этого роутера. Каждая подсеть занимает одну строку. Домены остаются в отдельных списках по 300.',
+				'По умолчанию в списке до 1 000 записей. Чтобы изменить размер, введите число от 100 до 1 000 и нажмите «Проверить изменения». После подтверждения этот размер будет использоваться и при автосинхронизации.',
+				'Веб-интерфейс Keenetic может ограничивать ручное редактирование списков длиннее 300 строк.')
+			size.append(label,help,limit)
+			menu.append(size)
+			const sync=action('Синхронизация','settings-icon',()=>{
+				if(!limit.reportValidity())return
+				preview(false,limit.valueAsNumber)
+			},
 				'Покажет, какие списки нужны этому клиенту, какой VPN они будут использовать и что изменится на Keenetic.',
 				'Здесь можно настроить автосинхронизацию и эксклюзивный маршрут. Запись на роутер начнётся после подтверждения.')
+			const syncLabel=sync.lastElementChild
+			limit.oninput=()=>{
+				syncLabel.textContent=limit.valueAsNumber===(c.keeneticSync?.ipLimit??1000)?'Синхронизация':'Проверить изменения'
+			}
 			const cancel=action('Остановить и откатить','pause-icon',()=>task(async()=>{
 				const run=c.keeneticSync?.run
 				if(!run)return
@@ -3652,7 +3672,11 @@
 				}
 				error.textContent=state.applying?'':state.applyError||state.error||state.ipError||''
 				error.hidden=!error.textContent
-				for(const button of [sync,dns,check,replace,pause,clear,unlink])button.disabled=!!state.applying
+				if(state.applying||limit.disabled){
+					limit.value=String(state.ipLimit??1000)
+					limit.oninput()
+				}
+				for(const button of [limit,sync,dns,check,replace,pause,clear,unlink])button.disabled=!!state.applying
 				cancel.parentElement.hidden=!state.applying||!state.run
 				cancel.disabled=stale||!state.run
 				rollback.parentElement.hidden=!!state.applying||!state.rollback
@@ -3663,21 +3687,24 @@
 			}
 			followDns()
 		}
-		function preview(clear){
+		function preview(clear,ipLimit){
 			return task(async()=>{
-				const result=await api({op:'keenetic_preview',...identity(c),clear})
+				const result=await api({op:'keenetic_preview',...identity(c),clear,...(clear?{}:{ipLimit})})
 				c.keeneticSync=result.status
 				syncForm(result.plan,clear)
 			},'Проверяю VPN и списки MyProxy…')
 		}
 		function syncForm(base,clear){
 			const state=c.keeneticSync
+			const resize=!clear&&base.ipLimit!==(state.ipLimit??1000)
 			let plan=base
 			const body=openEditor(clear?'Удалить списки и маршруты с Keenetic?':'Синхронизация',c.name+' · Keenetic')
 			const tunnel=make('dl','mp-sync-tunnel')
 			for(const [label,value] of [['VPN на Keenetic',base.title],['IP клиента в VPN',base.ip],['Вход MyProxy',base.gateway]]){
 				tunnel.append(make('dt','',label),make('dd','',value))
 			}
+			if(!clear)tunnel.append(make('dt','','IP в одном списке'),make('dd','',
+				(resize?(state.ipLimit??1000)+' → ':'')+base.ipLimit.toLocaleString('ru-RU')))
 			body.append(tunnel)
 			const lists=make('div','mp-sync-cards')
 			body.append(lists)
@@ -3726,7 +3753,7 @@
 						const change=p.action==='update'?' · +'+p.added+' / −'+p.removed:''
 						line(p.name,(p.kind==='i'?'IPv4 и подсети':'Домены')+' · '+actions[p.action]+change,p.action==='remove'?p.removed:p.count)
 					}
-					if(!clear&&plan.parts.length)footer.append(txt('В группе до 300 доменов или до '+(plan.ipLimit||300).toLocaleString('ru-RU')+' IP-записей.'))
+					if(!clear&&plan.parts.length)footer.append(txt('В группе до 300 доменов или до '+(plan.ipLimit||1000).toLocaleString('ru-RU')+' IP-записей.'))
 				}
 				if(!list.childElementCount)list.append(txt('Списков пока нет.'))
 				const request=new AbortController()
@@ -3735,7 +3762,7 @@
 					button.disabled=true
 					button.textContent='Проверяю…'
 					try{
-						const data=await api({op:'keenetic_compare',...identity(c)},undefined,request.signal)
+						const data=await api({op:'keenetic_compare',...identity(c),ipLimit:base.ipLimit},undefined,request.signal)
 						if(!dialog.open)return
 						title.textContent='Совпадения на Keenetic'
 						subtitle.textContent=data.total?'MyProxy сохранит все свои адреса. После синхронизации ненужные повторы можно убрать вручную. Сначала проверьте, где ещё они используются.':'MyProxy сохранит все свои адреса.'
@@ -3768,7 +3795,8 @@
 			const summary=()=>{
 				const parts=plan.parts
 				load.hidden=!plan.load?.review
-				if(!load.hidden)load.textContent='Большое изменение. MyProxy будет проверять нагрузку после каждой группы.'
+				if(!load.hidden)load.textContent='При замене потребуется до '+plan.load.peakGroups+' из '+plan.load.slots+
+					' мест для списков. MyProxy проверит нагрузку после каждой группы.'
 				const count=action=>parts.filter(x=>x.action===action).length
 				const changes=['create','update','link','remove'].filter(count).map(key=>
 					key==='link'?'Без маршрута — '+count(key):actions[key]+' '+count(key))
@@ -3816,7 +3844,7 @@
 			const submit=bt('',()=>task(async()=>{
 				let saved
 				try{
-					saved=await api({op:'keenetic_start',...(clear?{clear:true}:{}),...identity(c),
+					saved=await api({op:'keenetic_start',...(clear?{clear:true}:{ipLimit:base.ipLimit}),...identity(c),
 						ticket:plan.ticket,auto:!!auto.checked,exclusive:plan.exclusive,...(expansion?.checked?{allowExpansion:true}:{})})
 				}catch(error){
 					show()
@@ -3832,7 +3860,7 @@
 					summary()
 				}
 				warning.hidden=!plan.changed&&!auto.checked
-				const unchanged=!clear&&!plan.changed&&!state.hold&&auto.checked===state.auto&&exclusive.checked===state.exclusive
+				const unchanged=!clear&&!resize&&!plan.changed&&!state.hold&&auto.checked===state.auto&&exclusive.checked===state.exclusive
 				const resume=unchanged&&(state.dns?.stopped||state.dnsError)
 				submit.disabled=!!(expansion&&!expansion.checked)||unchanged&&!resume&&!state.applyError
 				submit.textContent=clear?'Удалить с Keenetic':plan.changed?'Применить на Keenetic':resume?'Продолжить обновление DNS':submit.disabled&&!plan.waiting?'Уже совпадает':'Сохранить'
